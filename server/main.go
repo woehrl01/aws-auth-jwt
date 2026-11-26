@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"time"
@@ -41,14 +43,33 @@ var (
 	})
 )
 
+func newSigner() (signer, error) {
+	switch settings.signer {
+	case signerFile:
+		keyMaterial, err := getKeyMaterial()
+		if err != nil {
+			return nil, err
+		}
+		return newLocalSigner(keyMaterial), nil
+	case signerKMS:
+		api, err := newKMSClient(settings.kmsRegion)
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return newKMSSigner(ctx, api, settings.kmsKeyID)
+	default:
+		return nil, fmt.Errorf("unknown SIGNER %q, expected %s or %s", settings.signer, signerFile, signerKMS)
+	}
+}
+
 func startServer() {
-	keyMaterial, err := getKeyMaterial()
+	signer, err := newSigner()
 	if err != nil {
-		log.Fatalf("Could not get key material: %s", err)
+		log.Fatalf("Could not create signer: %s", err)
 		return
 	}
-
-	signer := newLocalSigner(keyMaterial)
 
 	loginHandler := &loginHandler{
 		signer:    signer,

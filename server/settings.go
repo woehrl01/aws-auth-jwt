@@ -14,9 +14,17 @@ type Settings struct {
 	publicKeyFile           string
 	issuer                  string
 	tokenExpirationDuration time.Duration
+	signer                  string
+	kmsKeyID                string
+	kmsRegion               string
 }
 
 var settings Settings
+
+const (
+	signerFile = "file"
+	signerKMS  = "kms"
+)
 
 func initSettings() {
 	settings = Settings{
@@ -26,6 +34,9 @@ func initSettings() {
 		publicKeyFile:           "",
 		issuer:                  "aws-auth-jwt",
 		tokenExpirationDuration: 1 * time.Hour,
+		signer:                  signerFile,
+		kmsKeyID:                "",
+		kmsRegion:               os.Getenv("AWS_REGION"),
 	}
 
 	if os.Getenv("LOG_LEVEL") != "" {
@@ -56,6 +67,18 @@ func initSettings() {
 		settings.tokenExpirationDuration, _ = time.ParseDuration(os.Getenv("TOKEN_EXPIRATION_DURATION"))
 	} else if os.Getenv("TOKEN_EXPIRATION_HOURS") != "" {
 		settings.tokenExpirationDuration, _ = time.ParseDuration(os.Getenv("TOKEN_EXPIRATION_HOURS") + "h")
+	}
+
+	if os.Getenv("SIGNER") != "" {
+		settings.signer = os.Getenv("SIGNER")
+	}
+
+	if os.Getenv("KMS_KEY_ID") != "" {
+		settings.kmsKeyID = os.Getenv("KMS_KEY_ID")
+	}
+
+	if os.Getenv("KMS_REGION") != "" {
+		settings.kmsRegion = os.Getenv("KMS_REGION")
 	}
 
 }
