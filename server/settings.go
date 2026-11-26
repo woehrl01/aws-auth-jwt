@@ -17,6 +17,13 @@ type Settings struct {
 	signer                  string
 	kmsKeyID                string
 	kmsRegion               string
+	k8sOIDCIssuer           string
+	k8sTokenAudience        string
+	k8sJWTAudience          string
+	k8sNamespaceRegex       string
+	k8sTenantClaim          string
+	k8sRoles                string
+	k8sTokenTTL             time.Duration
 }
 
 var settings Settings
@@ -37,6 +44,13 @@ func initSettings() {
 		signer:                  signerFile,
 		kmsKeyID:                "",
 		kmsRegion:               os.Getenv("AWS_REGION"),
+		k8sOIDCIssuer:           "",
+		k8sTokenAudience:        "plenty-token-svc",
+		k8sJWTAudience:          "generic",
+		k8sNamespaceRegex:       `^p([0-9]{1,12})$`,
+		k8sTenantClaim:          "plenty_id",
+		k8sRoles:                "",
+		k8sTokenTTL:             0,
 	}
 
 	if os.Getenv("LOG_LEVEL") != "" {
@@ -81,10 +95,50 @@ func initSettings() {
 		settings.kmsRegion = os.Getenv("KMS_REGION")
 	}
 
+	if os.Getenv("K8S_OIDC_ISSUER") != "" {
+		settings.k8sOIDCIssuer = os.Getenv("K8S_OIDC_ISSUER")
+	}
+
+	if os.Getenv("K8S_TOKEN_AUDIENCE") != "" {
+		settings.k8sTokenAudience = os.Getenv("K8S_TOKEN_AUDIENCE")
+	}
+
+	if os.Getenv("K8S_JWT_AUDIENCE") != "" {
+		settings.k8sJWTAudience = os.Getenv("K8S_JWT_AUDIENCE")
+	}
+
+	if os.Getenv("K8S_NAMESPACE_REGEX") != "" {
+		settings.k8sNamespaceRegex = os.Getenv("K8S_NAMESPACE_REGEX")
+	}
+
+	if os.Getenv("K8S_TENANT_CLAIM") != "" {
+		settings.k8sTenantClaim = os.Getenv("K8S_TENANT_CLAIM")
+	}
+
+	if os.Getenv("K8S_ROLES") != "" {
+		settings.k8sRoles = os.Getenv("K8S_ROLES")
+	}
+
+	if os.Getenv("K8S_TOKEN_TTL") != "" {
+		settings.k8sTokenTTL, _ = time.ParseDuration(os.Getenv("K8S_TOKEN_TTL"))
+	}
+
 }
 
 func (s *Settings) hasCustomPolicy() bool {
 	return s.policyFolder != ""
+}
+
+func (s *Settings) hasK8sLogin() bool {
+	return s.k8sOIDCIssuer != ""
+}
+
+// getK8sTokenTTL returns the lifetime of tokens issued by the Kubernetes login.
+func (s *Settings) getK8sTokenTTL() time.Duration {
+	if s.k8sTokenTTL > 0 {
+		return s.k8sTokenTTL
+	}
+	return s.tokenExpirationDuration
 }
 
 func (s *Settings) hasCustomKeys() bool {

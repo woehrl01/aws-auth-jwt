@@ -36,6 +36,18 @@ var (
 		Help:    "The duration of policy evaluation",
 		Buckets: prometheus.LinearBuckets(0.1, 0.1, 10),
 	})
+	k8sLoginRequestsTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "aws_auth_jwt_k8s_login_requests_total",
+		Help: "The total number of kubernetes service account login requests",
+	})
+	k8sSuccessfulLoginsTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "aws_auth_jwt_k8s_successful_login_total",
+		Help: "The total number of successful kubernetes service account login requests",
+	})
+	k8sFailedLoginsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "aws_auth_jwt_k8s_failed_login_total",
+		Help: "The total number of failed kubernetes service account login requests",
+	}, []string{"reason"})
 	stsBackendDuration = promauto.NewHistogram(prometheus.HistogramOpts{
 		Name:    "aws_auth_jwt_sts_backend_duration_seconds",
 		Help:    "The duration of the STS backend call",
@@ -83,6 +95,16 @@ func startServer() {
 
 	http.Handle("/v1/auth/aws/login", loginHandler)
 	http.Handle("/.well-known/jwks.json", wellKnownHandler)
+
+	if settings.hasK8sLogin() {
+		cfg, err := newK8sLoginConfig(settings)
+		if err != nil {
+			log.Fatalf("Invalid kubernetes login settings: %s", err)
+			return
+		}
+		http.Handle("/v1/auth/k8s/login", newK8sLoginHandler(cfg, signer, nil))
+		log.Infof("Kubernetes service account login enabled for issuer %s", cfg.oidcIssuer)
+	}
 	http.Handle("/metrics", promhttp.Handler())
 	http.Handle("/healthz", healthcheck.Handler(healthcheck.WithTimeout(5*time.Second)))
 
