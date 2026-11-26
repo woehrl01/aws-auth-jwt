@@ -13,9 +13,18 @@ import (
 )
 
 type loginHandler struct {
+	// keyMaterial is used for signing when no signer is set (kept for compatibility).
 	keyMaterial *keyMaterialPrivate
+	signer      signer
 	upstream    upstream
 	validator   validator
+}
+
+func (h *loginHandler) getSigner() signer {
+	if h.signer != nil {
+		return h.signer
+	}
+	return &localSigner{private: h.keyMaterial}
 }
 
 type upstream interface {
@@ -80,7 +89,7 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !upstreamResponse.LoginSucceeded {
 		handleFailedLogin(upstreamResponse.Error, w)
 	} else if validationResult := h.validator.HasAccess(requestData, upstreamResponse.Success); validationResult.Allowed {
-		handleSuccessfulLogin(upstreamResponse.Success, w, requestData, h.keyMaterial, validationResult.AdditionalClaims)
+		handleSuccessfulLogin(r.Context(), upstreamResponse.Success, w, requestData, h.getSigner(), validationResult.AdditionalClaims)
 	} else {
 		handleFailedLogin(&UpstreamResponseError{
 			ErrorMessage: "User is not allowed to receive a JWT token based on policy evaluation",
@@ -99,7 +108,7 @@ func handleFailedLogin(upstreamResponse *UpstreamResponseError, w http.ResponseW
 	}
 }
 
-func handleSuccessfulLogin(upstreamResponse *UpstreamResponseSuccess, w http.ResponseWriter, requestData map[string]interface{}, keyMaterial *keyMaterialPrivate, claims map[string]interface{}) {
+func handleSuccessfulLogin(ctx context.Context, upstreamResponse *UpstreamResponseSuccess, w http.ResponseWriter, requestData map[string]interface{}, signer signer, claims map[string]interface{}) {
 	audience := "generic"
 	if requestData["audience"] != nil {
 		audience = requestData["audience"].(string)
@@ -117,7 +126,7 @@ func handleSuccessfulLogin(upstreamResponse *UpstreamResponseSuccess, w http.Res
 		"account_id":   upstreamResponse.AccountId,
 		"user_id":      upstreamResponse.UserId,
 		"display_name": upstreamResponse.DisplayName,
-		"kid":          keyMaterial.keyID,
+		"kid":          signer.keyID(),
 		"iat":          time.Now().Unix(),
 		"exp":          time.Now().Add(settings.tokenExpirationDuration).Unix(),
 		"nbf":          time.Now().Unix(),
@@ -132,12 +141,13 @@ func handleSuccessfulLogin(upstreamResponse *UpstreamResponseSuccess, w http.Res
 		jwtClaims[key] = value
 	}
 
-	// Create the JWT token with the claims
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwtClaims)
-
-	token.Header["kid"] = keyMaterial.keyID
-
-	signedToken, _ := token.SignedString(keyMaterial.key)
+	// Create and sign the JWT token with the claims
+	signedToken, err := signJWT(ctx, signer, jwtClaims)
+	if err != nil {
+		log.Errorf("Could not sign token: %s", err)
+		http.Error(w, "could not sign token", http.StatusInternalServerError)
+		return
+	}
 
 	secret := &vault.Secret{
 		Auth: &vault.SecretAuth{

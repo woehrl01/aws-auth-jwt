@@ -10,7 +10,7 @@ import (
 )
 
 type wellKnownHandler struct {
-	keyMaterial *keyMaterialPublic
+	signer signer
 }
 
 func (h *wellKnownHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -24,19 +24,25 @@ func (h *wellKnownHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	json.NewEncoder(w).Encode(jwksFor(h.signer))
+}
+
+// jwksFor returns the JWKS document that publishes the public key of the signer.
+func jwksFor(s signer) map[string]interface{} {
+	key := s.publicKey()
+	return map[string]interface{}{
 		"keys": []map[string]interface{}{
 			{
 				"kty": "RSA",
-				"kid": h.keyMaterial.keyID,
+				"kid": s.keyID(),
 				"alg": "RS256",
 				"use": "sig",
-				"n":   base64.RawURLEncoding.EncodeToString(h.keyMaterial.key.N.Bytes()),
-				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(h.keyMaterial.key.E)).Bytes()),
+				"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
 				"x5c": []string{
-					base64.StdEncoding.EncodeToString(h.keyMaterial.pem),
+					base64.StdEncoding.EncodeToString(s.publicKeyPEM()),
 				},
 			},
 		},
-	})
+	}
 }

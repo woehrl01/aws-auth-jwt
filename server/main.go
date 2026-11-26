@@ -48,14 +48,16 @@ func startServer() {
 		return
 	}
 
+	signer := newLocalSigner(keyMaterial)
+
 	loginHandler := &loginHandler{
-		keyMaterial: &keyMaterial.private,
-		upstream:    NewVaultUpstream(),
-		validator:   NewAccessValidator(),
+		signer:    signer,
+		upstream:  NewVaultUpstream(),
+		validator: NewAccessValidator(),
 	}
 
 	wellKnownHandler := &wellKnownHandler{
-		keyMaterial: &keyMaterial.public,
+		signer: signer,
 	}
 
 	http.Handle("/v1/auth/aws/login", loginHandler)
