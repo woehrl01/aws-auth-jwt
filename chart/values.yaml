@@ -89,6 +89,23 @@ jwt:
   privateKeyFile: ""
   tokenExpirationDuration: 1h
 
+# signing key: "file" (key files / generated key) or "kms" (AWS KMS key, needs kms:Sign and kms:GetPublicKey, e.g. via IRSA in serviceAccount.annotations)
+signer:
+  type: ""
+  kms:
+    keyId: ""
+    region: ""
+
+# kubernetes service account login (/v1/auth/k8s/login), enabled when oidcIssuer is set. Empty values use the service defaults.
+k8sLogin:
+  oidcIssuer: ""
+  tokenAudience: ""
+  jwtAudience: ""
+  namespaceRegex: ""
+  tenantClaim: ""
+  roles: ""
+  tokenTTL: ""
+
 opa:
   # content of the policy file, will be mounted as a volume at /policy/policy.rego
   policyInline: |

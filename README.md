@@ -41,11 +41,68 @@ AWS Auth JWT is a service that allows you to authenticate via an IAM role and re
 - `TOKEN_EXPIRATION_HOURS`: This is the number of hours that the token will be valid for, after which it will expire and a new token will need to be generated. Default, is set to "1", which means that the token will be valid for one hour.
 - `OPA_POLICY_FILE`: This is the path to the Open Policy Agent (OPA) policy file. The policy file contains the authorization rules and additional claims that will be added to the token. If this is not set, then the token will only contain the IAM role and the default claims.
 - `LOG_LEVEL`: This is the log level. The log level can be set to `debug`, `info`, `warn`, or `error`. Default, is set to `info`.
+- `SIGNER`: `file` (default, RSA key from `PRIVATE_KEY_FILE`/`PUBLIC_KEY_FILE` or generated at start) or `kms` (AWS KMS key, see [Signing with AWS KMS](#signing-with-aws-kms)).
+- `KMS_KEY_ID`, `KMS_REGION`: KMS key (id, ARN or alias) and region for `SIGNER=kms`. The region defaults to `AWS_REGION`.
+- `K8S_*`: settings of the Kubernetes service account login, see [Kubernetes service account login](#kubernetes-service-account-login).
 
 ## Endpoints
 
 - `/v1/auth/aws/login`: This is the endpoint that is used to authenticate via IAM role and generate a signed token.
 - `/.well-known/jwks.json`: This is the endpoint that is used to verify the token. This endpoint returns the public key that was used to sign the token.
+- `/v1/auth/k8s/login`: Trades a Kubernetes service account token for a JWT (only when `K8S_OIDC_ISSUER` is set).
+
+## Signing with AWS KMS
+
+With `SIGNER=kms` the tokens are signed by an asymmetric AWS KMS key, so the private key never sits in a Kubernetes secret or in the process memory. The key must be `RSA_2048` (or larger) with key usage `SIGN_VERIFY`; tokens stay RS256 (`RSASSA_PKCS1_V1_5_SHA_256`, message type `RAW`). The public key is read once at start with `kms:GetPublicKey` and published at `/.well-known/jwks.json`; the `kid` is the base64url SHA-256 of the DER encoded public key. An alias is resolved to the key ARN at start, so a changed alias needs a restart.
+
+The service needs the following IAM permissions, preferably through IRSA (`serviceAccount.annotations` with `eks.amazonaws.com/role-arn` in the chart). Restrict `kms:Sign` in the key policy to this role: whoever can sign decides the claims.
+
+```json
+{
+    "Effect": "Allow",
+    "Action": ["kms:Sign", "kms:GetPublicKey"],
+    "Resource": "arn:aws:kms:eu-central-1:123456789012:key/<key-id>"
+}
+```
+
+## Kubernetes service account login
+
+`POST /v1/auth/k8s/login` with `Authorization: Bearer <service account token>` returns a short lived JWT whose tenant comes from the namespace of the service account. It is meant for per-tenant JWTs, e.g. for OpenSearch JWT authentication with document level security on the tenant claim: a pod in namespace `p12345` gets `plenty_id: "12345"` and cannot choose another tenant. Body and query parameters are ignored, the caller cannot influence any claim.
+
+The service account token is verified against the cluster OIDC keys (`<issuer>/keys` as served by EKS, with a fallback to `jwks_uri` of `<issuer>/.well-known/openid-configuration`; cached for one hour and refetched once on an unknown `kid`): RS256 signature, `iss`, `aud`, `exp` and `nbf`. The namespace and service account are read from the `kubernetes.io` claim. The namespace must match `K8S_NAMESPACE_REGEX` completely, otherwise the request is rejected with 403 (401 for an invalid token).
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `K8S_OIDC_ISSUER` | (unset) | OIDC issuer of the cluster, e.g. `https://oidc.eks.eu-central-1.amazonaws.com/id/<id>`. Enables the endpoint. |
+| `K8S_TOKEN_AUDIENCE` | `plenty-token-svc` | Required audience of the service account token. |
+| `K8S_JWT_AUDIENCE` | `generic` | `aud` of the issued JWT. |
+| `K8S_NAMESPACE_REGEX` | `^p([0-9]{1,12})$` | Namespaces allowed to log in; capture group 1 is the tenant id. |
+| `K8S_TENANT_CLAIM` | `plenty_id` | Name of the tenant claim (string value). |
+| `K8S_ROLES` | (unset) | Value of the `roles` claim, e.g. `tenant_reader`. Omitted when unset. |
+| `K8S_TOKEN_TTL` | `TOKEN_EXPIRATION_DURATION` | Lifetime of the issued JWT, e.g. `10m`. |
+
+Issued claims: `sub` (`system:serviceaccount:<namespace>:<name>`), `iss` (`ISSUER`), `aud`, the tenant claim, `roles` (when set), `iat`, `nbf`, `exp`; the header carries `alg: RS256` and `kid`. Response: `{"token": "<jwt>", "expires": <unix seconds>}`. A token is reused for the same service account while more than half of its lifetime is left, which keeps the number of KMS calls low.
+
+The pod mounts a projected service account token with the audience:
+
+```yaml
+volumes:
+  - name: token
+    projected:
+      sources:
+        - serviceAccountToken:
+            audience: plenty-token-svc
+            expirationSeconds: 3600
+            path: token
+```
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $(cat /var/run/secrets/tokens/token)" http://aws-auth-jwt/v1/auth/k8s/login
+```
+
+For OpenSearch, configure the JWT authentication backend with the JWKS of this service (or its public key), `subject_key: sub`, `roles_key: roles`, and a role with document level security on the tenant claim. Run a dedicated instance (own `ISSUER`, own KMS key) for this purpose: OpenSearch does not check `iss` or `aud`, so a key shared with other consumers would make their tokens valid on OpenSearch too. Anyone who can create a namespace matching `K8S_NAMESPACE_REGEX` can get a token for that tenant, so namespace creation must be restricted.
+
+Metrics: `aws_auth_jwt_k8s_login_requests_total`, `aws_auth_jwt_k8s_successful_login_total`, `aws_auth_jwt_k8s_failed_login_total{reason}`.
 
 ## Usage with OPA
 
