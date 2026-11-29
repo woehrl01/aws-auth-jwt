@@ -30,7 +30,7 @@ categories:
   - type: version-resolver
     semver-increment: patch
 
-change-template: "- $CHANGE_TITLE ($CHANGE_REFERENCE) $CHANGE_AUTHORS"
+change-template: "- $TITLE (#$NUMBER) $AUTHORS"
 change-title-escapes: '\<*_&'
 
 template: |
