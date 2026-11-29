@@ -31,6 +31,7 @@ import (
 //   - Call the GetCallerIdentity method to obtain information about the caller's identity.
 //   - Call the GetSessionToken method to obtain a session token.
 //   - Generate a GetCallerIdentity request using the session token. Add any additional headers that are required by the target service.
+//     If the server is configured with IAM_SERVER_ID, add the header "X-Vault-AWS-IAM-Server-ID" with that value (it must be signed).
 //   - Sign the request using the session token. (Don't execute the request)
 //   - Extract the HTTP Method, URL, Body and Headers from the signed request.
 //   - Create a JSON object with the following fields:
@@ -47,9 +48,14 @@ import (
 func doLogin(ctx context.Context, config *Config) (string, error) {
 	vaultConfig := vault.DefaultConfig()
 	vaultConfig.Address = config.Addr
-	client, _ := vault.NewClient(vaultConfig)
+	client, err := vault.NewClient(vaultConfig)
+	if err != nil {
+		return "", err
+	}
+	// NewClient picks up VAULT_TOKEN from the environment; never send it to this server
+	client.ClearToken()
 
-	loginData, err := awsLoginPrep(ctx)
+	loginData, err := awsLoginPrep(ctx, config.IAMServerID)
 	if err != nil {
 		return "", err
 	}
@@ -73,17 +79,20 @@ func doLogin(ctx context.Context, config *Config) (string, error) {
 }
 
 type Config struct {
-	Addr   string   `mapstructure:"addr"`
-	Role   string   `mapstructure:"role"`
-	Claims []string `mapstructure:"claims"`
+	Addr        string   `mapstructure:"addr"`
+	Role        string   `mapstructure:"role"`
+	Claims      []string `mapstructure:"claims"`
+	IAMServerID string   `mapstructure:"iam-server-id"`
 }
 
 func main() {
 	pflag.String("addr", "http://localhost:8081", "Vault server address")
 	pflag.String("role", "generic", "Vault role")
 	pflag.StringSlice("claims", []string{}, "JWT claims")
+	pflag.String("iam-server-id", "", "Value of the signed X-Vault-AWS-IAM-Server-ID header, must match the server's IAM_SERVER_ID (env AWS_AUTH_JWT_IAM_SERVER_ID)")
 	pflag.Parse()
 	viper.BindPFlags(pflag.CommandLine)
+	viper.BindEnv("iam-server-id", "AWS_AUTH_JWT_IAM_SERVER_ID")
 
 	// logs go to stderr so that stdout only contains the token
 	log.SetOutput(os.Stderr)
@@ -110,7 +119,7 @@ const (
 	stsLoginBody = "Action=GetCallerIdentity&Version=2011-06-15"
 )
 
-func awsLoginPrep(ctx context.Context) (map[string]interface{}, error) {
+func awsLoginPrep(ctx context.Context, iamServerID string) (map[string]interface{}, error) {
 	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(stsRegion))
 	if err != nil {
 		return nil, fmt.Errorf("failed to load AWS config: %w", err)
@@ -121,17 +130,25 @@ func awsLoginPrep(ctx context.Context) (map[string]interface{}, error) {
 		return nil, fmt.Errorf("failed to retrieve credentials from credential chain: %w", err)
 	}
 
-	return generateLoginData(ctx, creds, time.Now())
+	return generateLoginData(ctx, creds, time.Now(), iamServerID)
 }
+
+// iamServerIDHeader binds a signed login request to a server (see IAM_SERVER_ID).
+const iamServerIDHeader = "X-Vault-AWS-IAM-Server-ID"
 
 // generateLoginData builds a signed (but not executed) STS GetCallerIdentity request and
 // returns its parts in the format expected by the vault aws auth login endpoint.
-func generateLoginData(ctx context.Context, creds aws.Credentials, signingTime time.Time) (map[string]interface{}, error) {
+// If iamServerID is not empty, it is added as signed X-Vault-AWS-IAM-Server-ID header.
+func generateLoginData(ctx context.Context, creds aws.Credentials, signingTime time.Time, iamServerID string) (map[string]interface{}, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, stsEndpoint, strings.NewReader(stsLoginBody))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+	if iamServerID != "" {
+		// set before signing, so the header is part of the signature
+		req.Header.Set(iamServerIDHeader, iamServerID)
+	}
 
 	payloadHash := sha256.Sum256([]byte(stsLoginBody))
 	signer := v4.NewSigner()
