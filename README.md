@@ -114,7 +114,7 @@ The workload never hands over its AWS credentials. It only sends a **pre-signed*
 }
 ```
 
-`aud` is taken from the requested `audience` (or `role`) and defaults to `generic`. Any additional claims (such as `team` above) come from your OPA policy.
+`aud` is taken from the requested `audience` (or `role`) and defaults to `generic`. A request that sets both `audience` and `role` to different values is rejected with `400`. Any additional claims (such as `team` above) come from your OPA policy.
 
 ## Quick start
 
@@ -187,12 +187,13 @@ These only apply when `KEY_ROTATION_ENABLED=true` (the Helm chart's default). Se
 
 Authentication tells you **who** is calling. A policy decides **whether** they get a token and **what** goes in it. The policy runs *after* STS has verified the caller, so `input.sts` holds verified data. `input.requested` is client-supplied and should be treated as untrusted.
 
-The package name must be `awsauthjwt.authz`.
+The package name must be `awsauthjwt.authz`. Policies are compiled as Rego v1 (OPA 1.x). Logins are **denied by default**: without a policy folder, the built-in policy denies everything, and a policy must define `allow` to issue tokens.
 
 ### Input
 
 ```json
 {
+  "audience": "awesome-role",
   "requested": {
     "role": "awesome-role",
     "someclaim": "ABC"
@@ -205,44 +206,43 @@ The package name must be `awsauthjwt.authz`.
 }
 ```
 
+- `audience`: the audience the token is issued for, i.e. the value its `aud` claim will have: the requested `audience`, otherwise the requested `role`, otherwise `generic`. **Write audience checks against `input.audience`**, not `input.requested.role`; a request that sets `audience` and `role` to different values is rejected before the policy runs.
+- `requested`: everything the client sent (`role`, `audience`, custom claims), unverified.
+- `sts`: the identity verified by STS.
+
 ### Output
 
-- `allow` (boolean): whether a token is issued. If `false`, the request is denied.
-- `claims` (object): additional claims added to the token. Built-in claims (`sub`, `iss`, `aud`, …) can't be overridden.
+- `allow` (boolean): whether a token is issued. If `false` or undefined, the request is denied.
+- `claims` (object, optional): additional claims added to the token. If undefined, no claims are added. Built-in claims (`sub`, `iss`, `aud`, …) can't be overridden.
+
+Claims whose value comes from `input.requested` ("pass-through" claims) are chosen by the caller. Consumers must not use them for authorization decisions unless the policy restricts the allowed values.
 
 ### Example
 
 ```rego
 package awsauthjwt.authz
 
-import future.keywords.if
-
+# Deny unless a rule below allows the request
 default allow := false
-default claims := {}
 
-# Only issue tokens to identities from our AWS account
+# Only issue tokens to identities from our AWS account, and only for known audiences
 allow if {
-    {"123456789012"}[input.sts.account_id]
+    input.sts.account_id == "123456789012"
+    input.audience in {"payments-api", "orders-api"}
 }
 
-# Role-based flags
-claims[name] if {
+# Claim based on the verified caller
+claims["admin"] := true if {
     input.sts.arn == "arn:aws:iam::123456789012:role/admin"
-    name := "admin"
 }
 
-# Static claim based on the requested role
-claims[name] = val if {
-    input.requested.role == "awesome-role"
-    name := "customerid"
-    val := 1234
+# Static claim based on the audience
+claims["customerid"] := 1234 if {
+    input.audience == "payments-api"
 }
 
-# Pass through a claim from the request
-claims[name] = val if {
-    name := "someclaim"
-    val := input.requested.someclaim
-}
+# Pass through a claim from the request: the caller chooses its value
+claims["someclaim"] := input.requested.someclaim
 ```
 
 ## Deploying on Kubernetes
