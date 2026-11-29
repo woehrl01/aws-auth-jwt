@@ -93,7 +93,10 @@ jwt:
   # path to the public key file. If empty, the key pair is generated
   publicKeyFile: ""
   privateKeyFile: ""
+  # token lifetime as a Go duration
   tokenExpirationDuration: 1h
+  # DEPRECATED: token lifetime in hours. If set, it is used instead of tokenExpirationDuration.
+  # tokenExpirationHours: 1
 
 # Automatic rotation of the signing keys. Keys are stored as secrets named
 # <fullname>-signing-key-<timestamp> and read via an informer (nothing is mounted).

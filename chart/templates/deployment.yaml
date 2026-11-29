@@ -64,13 +64,12 @@ spec:
             - name: PRIVATE_KEY_FILE
               value: {{ . }}
           {{- end }}
-          {{- with .Values.jwt.tokenExpirationHours }}
+          {{- if .Values.jwt.tokenExpirationHours }}
             - name: TOKEN_EXPIRATION_HOURS
-              value: {{ . | quote }}
-          {{- end }}
-          {{- with .Values.jwt.tokenExpirationDuration }}
+              value: {{ .Values.jwt.tokenExpirationHours | quote }}
+          {{- else if .Values.jwt.tokenExpirationDuration }}
             - name: TOKEN_EXPIRATION_DURATION
-              value: {{ . | quote }}
+              value: {{ .Values.jwt.tokenExpirationDuration | quote }}
           {{- end }}
           {{- if .Values.opa.policyInline }}
             - name: OPA_POLICY_FOLDER
