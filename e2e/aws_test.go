@@ -293,14 +293,6 @@ func provisionIdentities(flociURL string) error {
 	return nil
 }
 
-// resetNamespaces deletes everything a previous run left in a reused cluster:
-// the releases with their signing key secrets, and floci with its IAM state
-// and the proxy certificate of the previous CA. cert-manager stays installed.
-func resetNamespaces(ctx context.Context) error {
-	return k.run(ctx, "kubectl", "delete", "namespace", "--ignore-not-found", "--wait", "--timeout=180s",
-		flociNamespace, appNamespace, rotationNamespace, migrationNamespace)
-}
-
 // prepareNamespace creates a namespace for a release, including the CA bundle
 // that makes the pods trust the STS proxy.
 func prepareNamespace(ctx context.Context, ns string) error {

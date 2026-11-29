@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -33,8 +34,6 @@ func TestKeyRotation(t *testing.T) {
 	if err := installRelease(suiteCtx, ns, filepath.Join(repoRoot, "chart"), values); err != nil {
 		t.Fatal(err)
 	}
-	// A long interval keeps pre-publishing hours away until bootstrap is verified.
-	install("3h")
 	pods := forwardPods(t, ns, 2)
 
 	// Bootstrap: two replicas, one leader, exactly one key.
@@ -114,8 +113,8 @@ func TestKeyRotation(t *testing.T) {
 	activated = time.Now().Add(-(tokenTTL + 10*time.Minute))
 	setActiveAt(t, ns, k1.name, activated.Add(-time.Hour))
 	setActiveAt(t, ns, k2.name, activated)
-	eventually(t, 3*time.Minute, "retired key secret to be deleted", func() error {
-		keys, err := keySecrets(suiteCtx, ns)
+	eventually(t, 3*time.Minute, "retired key secret to be deleted", func(ctx context.Context) error {
+		keys, err := keySecrets(ctx, ns)
 		if err != nil {
 			return err
 		}
@@ -142,7 +141,7 @@ func TestKeyRotation(t *testing.T) {
 func assertAllPods(t *testing.T, pods map[string]target, wantKids []string, signingKid string) {
 	t.Helper()
 	for pod, tg := range pods {
-		eventually(t, time.Minute, fmt.Sprintf("%s to publish %v and sign with %s", pod, wantKids, signingKid), func() error {
+		eventually(t, time.Minute, fmt.Sprintf("%s to publish %v and sign with %s", pod, wantKids, signingKid), func(ctx context.Context) error {
 			set, err := tryReadyJWKS(t, tg)
 			if err != nil {
 				return err
@@ -162,7 +161,7 @@ func assertAllPods(t *testing.T, pods map[string]target, wantKids []string, sign
 func assertAllPodsPublish(t *testing.T, pods map[string]target, ns string, wantKids, absentKids []string, signingKid string) {
 	t.Helper()
 	for pod, tg := range pods {
-		eventually(t, time.Minute, fmt.Sprintf("%s to publish %v but not %v and sign with %s", pod, wantKids, absentKids, signingKid), func() error {
+		eventually(t, time.Minute, fmt.Sprintf("%s to publish %v but not %v and sign with %s", pod, wantKids, absentKids, signingKid), func(ctx context.Context) error {
 			set, err := tryReadyJWKS(t, tg)
 			if err != nil {
 				return err
@@ -235,7 +234,7 @@ func findKey(ns, kid string) (keySecret, error) {
 func waitForLeader(t *testing.T, ns string, pods map[string]target) string {
 	t.Helper()
 	var leader string
-	eventually(t, 2*time.Minute, "exactly one leader", func() error {
+	eventually(t, 2*time.Minute, "exactly one leader", func(ctx context.Context) error {
 		var leaders []string
 		for pod, tg := range pods {
 			resp, err := tg.request(t, http.MethodGet, "/metrics", "", nil)
@@ -249,7 +248,7 @@ func waitForLeader(t *testing.T, ns string, pods map[string]target) string {
 		if len(leaders) != 1 {
 			return fmt.Errorf("leaders: %v", leaders)
 		}
-		holder, err := k.output(suiteCtx, "kubectl", "-n", ns, "get", "lease", releaseName+"-key-rotation", "-o", "jsonpath={.spec.holderIdentity}")
+		holder, err := k.output(ctx, "kubectl", "-n", ns, "get", "lease", releaseName+"-key-rotation", "-o", "jsonpath={.spec.holderIdentity}")
 		if err != nil {
 			return err
 		}

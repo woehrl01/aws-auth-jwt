@@ -258,9 +258,9 @@ func keyID(publicPEM []byte) string {
 
 // eventually retries f until it succeeds or the timeout is reached. f must not
 // fail the test itself: use the try* helpers, which return errors.
-func eventually(t *testing.T, timeout time.Duration, what string, f func() error) {
+func eventually(t *testing.T, timeout time.Duration, what string, f func(ctx context.Context) error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(suiteCtx, timeout)
 	defer cancel()
 	for {
 		err := f(ctx)
@@ -269,12 +269,10 @@ func eventually(t *testing.T, timeout time.Duration, what string, f func() error
 		}
 		select {
 		case <-ctx.Done():
+			if suiteCtx.Err() != nil {
+				t.Fatalf("aborted waiting for %s (%v): %v", what, context.Cause(suiteCtx), err)
+			}
 			t.Fatalf("timed out after %s waiting for %s: %v", timeout, what, err)
-		case <-time.After(2 * time.Second):
-		}
-		select {
-		case <-suiteCtx.Done():
-			t.Fatalf("aborted waiting for %s (%v): %v", what, context.Cause(suiteCtx), err)
 		case <-time.After(2 * time.Second):
 		}
 	}
