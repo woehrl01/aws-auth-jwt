@@ -174,8 +174,9 @@ func TestRecordTokenTTLOnlyGrows(t *testing.T) {
 	if _, err := longer.signingKey(); err == nil {
 		t.Fatal("expected signing to be refused before the token lifetime is recorded")
 	}
-	if err := longer.ready(); err == nil {
-		t.Fatal("expected not ready before the token lifetime is recorded")
+	// it still serves the JWKS meanwhile
+	if err := longer.ready(); err != nil {
+		t.Fatalf("expected ready before the token lifetime is recorded: %s", err)
 	}
 	if err := longer.recordTokenTTL(ctx); err != nil {
 		t.Fatal(err)
@@ -183,7 +184,7 @@ func TestRecordTokenTTLOnlyGrows(t *testing.T) {
 	if got := recordedTTL(); got != "24h0m0s" {
 		t.Fatalf("expected recorded lifetime 24h, got %q", got)
 	}
-	waitFor(t, "longer instance can sign", func() bool { return longer.ready() == nil })
+	waitFor(t, "longer instance can sign", func() bool { _, err := longer.signingKey(); return err == nil })
 
 	// an instance with a shorter lifetime never lowers it
 	waitFor(t, "updated annotation in cache", func() bool {
@@ -515,8 +516,8 @@ func TestKubernetesKeyProviderImportFailsOnInvalidSecret(t *testing.T) {
 }
 
 // An instance whose cache could not be confirmed for too long must not sign tokens
-// (another instance may already sign with a key it does not know) and must not be ready
-// (its JWKS may lack that key).
+// (another instance may already sign with a key it does not know). It keeps serving the
+// JWKS for longer, but must not be ready once its JWKS may lack the current signing key.
 func TestKubernetesKeyProviderStaleCacheStopsSigning(t *testing.T) {
 	ctx := context.Background()
 	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
@@ -533,18 +534,31 @@ func TestKubernetesKeyProviderStaleCacheStopsSigning(t *testing.T) {
 		t.Fatalf("must still sign within max staleness: %s", err)
 	}
 
+	// stale by more than prePublish/4: no signing, but still serving the JWKS
 	clock.Advance(time.Second)
 	if _, err := p.signingKey(); err == nil {
 		t.Fatal("must not sign with a stale key cache")
 	}
-	if err := p.ready(); err == nil {
-		t.Fatal("must not be ready with a stale key cache")
+	if err := p.ready(); err != nil {
+		t.Fatalf("must stay ready while stale by at most prePublish/2: %s", err)
 	}
 	if err := p.reconcile(ctx); err == nil {
 		t.Fatal("must not create or delete keys based on a stale key cache")
 	}
 	if len(p.verificationKeys()) != 1 {
 		t.Fatal("JWKS keeps serving the known keys")
+	}
+
+	clock.Advance(p.maxReadyStaleness() - p.maxStaleness() - time.Second)
+	if err := p.ready(); err != nil {
+		t.Fatalf("must be ready at exactly prePublish/2: %s", err)
+	}
+	clock.Advance(time.Second)
+	if err := p.ready(); err == nil {
+		t.Fatal("must not be ready when stale by more than prePublish/2")
+	}
+	if _, err := p.signingKey(); err == nil {
+		t.Fatal("must not sign with a stale key cache")
 	}
 
 	// recovers once the cache is confirmed again
@@ -600,6 +614,44 @@ func TestKeyRotationSettingsValidate(t *testing.T) {
 	}
 }
 
+// Readiness means "can serve a correct JWKS", signing additionally requires the token
+// lifetime to be recorded on the key.
+func TestKubernetesKeyProviderReadyWithoutRecordedTTL(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	private, public, err := getPrivateKeysGenerated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := newKeySecret(testRotationSettings.secretPrefix, clock.now, clock.now, 0, private, public)
+	delete(secret.Annotations, keySecretAnnotationTokenTTL)
+	secret.Namespace = testNamespace
+	client := fake.NewSimpleClientset(secret)
+
+	p := startTestProvider(t, client, clock, testRotationSettings)
+	waitFor(t, "key in ring", func() bool { return len(p.verificationKeys()) == 1 })
+	if err := p.ready(); err != nil {
+		t.Fatalf("expected ready without a recorded token lifetime: %s", err)
+	}
+	if _, err := p.signingKey(); err == nil {
+		t.Fatal("must not sign before the token lifetime is recorded")
+	}
+}
+
+func TestKubernetesKeyProviderNotReadyWithEmptyRing(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	p := startTestProvider(t, fake.NewSimpleClientset(), clock, testRotationSettings)
+	if err := p.ready(); err == nil {
+		t.Fatal("must not be ready without any key, even with a fresh cache")
+	}
+
+	// before the informer ever synced, the cache counts as unconfirmed
+	unstarted := newKubernetesKeyProvider(fake.NewSimpleClientset(), testRotationSettings, testTokenTTL)
+	unstarted.ring.Store(&keyRing{testKey(t, "k1", clock.now)})
+	if err := unstarted.ready(); err == nil {
+		t.Fatal("must not be ready before the key cache was confirmed")
+	}
+}
+
 func TestKubernetesKeyProviderIgnoresInvalidSecrets(t *testing.T) {
 	invalid := newKeySecret(testRotationSettings.secretPrefix, time.Now(), time.Now(), testTokenTTL, []byte("nope"), []byte("nope"))
 	invalid.Namespace = testNamespace
@@ -628,8 +680,10 @@ func TestKubernetesKeyProviderRunWithLeaderElection(t *testing.T) {
 	}
 	a, b := newProvider("pod-a"), newProvider("pod-b")
 
-	waitFor(t, "both instances to see the bootstrap key", func() bool {
-		return a.ready() == nil && b.ready() == nil
+	waitFor(t, "both instances to sign with the bootstrap key", func() bool {
+		_, errA := a.signingKey()
+		_, errB := b.signingKey()
+		return errA == nil && errB == nil
 	})
 	ka, _ := a.signingKey()
 	kb, _ := b.signingKey()

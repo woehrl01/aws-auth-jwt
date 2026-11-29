@@ -326,27 +326,48 @@ func (p *kubernetesKeyProvider) verificationKeys() []*keyMaterialPublic {
 	return keys
 }
 
-// ready reports whether this instance can sign tokens: a signing key is available,
-// the key set is up to date and the token lifetime is recorded on the key.
+// ready reports whether this instance can serve a correct JWKS: it knows at least
+// one key and the key set was confirmed against the API server within
+// maxReadyStaleness.
+//
+// Readiness deliberately does not require that this instance can sign: the JWKS
+// endpoint is served by the same pods, so taking all of them out of the Service
+// while e.g. the token lifetime is not yet recorded (or the control plane is briefly
+// unreachable) would take the JWKS offline for every relying party. Logins fail with
+// 503 in that case instead, see signingKey.
 func (p *kubernetesKeyProvider) ready() error {
-	_, err := p.signingKey()
-	return err
+	if len(*p.ring.Load()) == 0 {
+		return fmt.Errorf("no signing key known yet")
+	}
+	age := p.cacheAge()
+	if age > p.maxReadyStaleness() {
+		return fmt.Errorf("signing key cache not confirmed against the API server for %s (max %s)", age.Round(time.Second), p.maxReadyStaleness())
+	}
+	return nil
 }
 
 // maxStaleness is how long the key cache may go without being confirmed against the
-// API server before this instance stops signing and reports not ready.
+// API server before this instance stops signing.
 //
 // A new key is published prePublish before it is activated. An instance that is
 // confirmed fresh within maxStaleness (< prePublish) therefore always knows a key
-// before any instance signs with it, i.e. a ready instance never serves a JWKS that
-// lacks the current signing key and never signs with a key others already removed.
+// before any instance signs with it, so it never signs with a key others already
+// removed or that is missing from the JWKS of other ready instances.
 // It is a fraction of prePublish rather than a short timeout, so that a brief control
 // plane outage (during which no keys can change anyway) does not take down logins.
 func (p *kubernetesKeyProvider) maxStaleness() time.Duration {
 	return p.cfg.prePublish / 4
 }
 
-// stale returns an error if the key cache has not been confirmed recently.
+// maxReadyStaleness is how long the key cache may go unconfirmed before this
+// instance reports not ready. It is larger than maxStaleness, so an instance keeps
+// serving the JWKS for a while after it stopped signing, but still < prePublish, so
+// a ready instance always publishes a key before any instance signs with it.
+func (p *kubernetesKeyProvider) maxReadyStaleness() time.Duration {
+	return p.cfg.prePublish / 2
+}
+
+// stale returns an error if the key cache has not been confirmed recently enough to sign.
 func (p *kubernetesKeyProvider) stale() error {
 	age := p.cacheAge()
 	if age > p.maxStaleness() {
@@ -464,8 +485,10 @@ func (p *kubernetesKeyProvider) maintain(ctx context.Context) {
 		if err == nil {
 			continue
 		}
-		if staleErr := p.stale(); staleErr != nil {
-			log.Errorf("%s, not signing tokens and reporting not ready: %s", staleErr, err)
+		if readyErr := p.ready(); readyErr != nil {
+			log.Errorf("%s, not signing tokens and reporting not ready: %s", readyErr, err)
+		} else if staleErr := p.stale(); staleErr != nil {
+			log.Errorf("%s, not signing tokens: %s", staleErr, err)
 		} else {
 			log.Warnf("Could not confirm signing key cache: %s", err)
 		}
