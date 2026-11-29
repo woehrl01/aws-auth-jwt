@@ -28,11 +28,17 @@
 <span>|</span>
 <a href="#policies-with-opa">Policies with OPA</a>
 <span>|</span>
-<a href="#deploying-on-kubernetes">Kubernetes</a>
+<a href="#deploying-on-kubernetes">Deploying on Kubernetes</a>
 <span>|</span>
 <a href="#client-usage">Client usage</a>
 <span>|</span>
 <a href="#observability">Observability</a>
+<span>|</span>
+<a href="#local-development">Local development</a>
+<span>|</span>
+<a href="#prior-art">Prior art</a>
+<span>|</span>
+<a href="#disclaimer">Disclaimer</a>
 </p>
 
 <!-- END doctoc generated TOC please keep comment here to allow auto update -->
