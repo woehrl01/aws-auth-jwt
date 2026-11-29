@@ -626,6 +626,11 @@ func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 //  1. the secret configured via KEY_ROTATION_IMPORT_SECRET
 //  2. the files configured via PRIVATE_KEY_FILE / PUBLIC_KEY_FILE
 //
+// The import only runs if the namespace holds no managed key secret at all (of any
+// key set). Otherwise the migration already happened, and importing again would bring
+// back a key that was rotated out (e.g. after all managed keys were deleted, or for a
+// second key set in the same namespace); a fresh key is generated instead.
+//
 // A configured import source must succeed: if it is missing, unreadable or invalid,
 // an error is returned and the bootstrap retried, rather than silently persisting a
 // different key that pre-upgrade tokens cannot be verified with. To start with a fresh
@@ -634,32 +639,62 @@ func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 func (p *kubernetesKeyProvider) initialKeyPair(ctx context.Context) ([]byte, []byte, error) {
 	const hint = "remove the import configuration to start with a newly generated key instead"
 
+	importFiles := p.cfg.importPrivateKeyFile != "" && p.cfg.importPublicKeyFile != ""
+	if p.cfg.importSecret == "" && !importFiles {
+		return getPrivateKeysGenerated()
+	}
+
+	existing, err := p.managedKeySecretNames(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(existing) > 0 {
+		log.Warnf("Not importing the legacy key pair: namespace %s already contains managed signing key secrets (%v), generating a new key instead; remove the import configuration to silence this warning", p.cfg.namespace, existing)
+		return getPrivateKeysGenerated()
+	}
+
 	if name := p.cfg.importSecret; name != "" {
 		secret, err := p.client.CoreV1().Secrets(p.cfg.namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return nil, nil, fmt.Errorf("could not read import secret %s (%s): %w", name, hint, err)
 		}
 		private, public := secret.Data[p.cfg.importPrivateKey], secret.Data[p.cfg.importPublicKey]
-		if _, err := getKeyMaterialFromKeys(private, public); err != nil {
+		material, err := getKeyMaterialFromKeys(private, public)
+		if err != nil {
 			return nil, nil, fmt.Errorf("import secret %s (keys %s, %s) is invalid (%s): %w", name, p.cfg.importPrivateKey, p.cfg.importPublicKey, hint, err)
 		}
-		log.Infof("Importing existing key pair from secret %s as initial signing key", name)
+		log.Infof("Importing existing key pair from secret %s as initial signing key, kid %s", name, material.public.keyID)
 		return private, public, nil
 	}
 
-	if p.cfg.importPrivateKeyFile != "" && p.cfg.importPublicKeyFile != "" {
-		private, public, err := getPrivateKeysFromFile(p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile)
-		if err != nil {
-			return nil, nil, fmt.Errorf("could not read key files for import (%s): %w", hint, err)
-		}
-		if _, err := getKeyMaterialFromKeys(private, public); err != nil {
-			return nil, nil, fmt.Errorf("key files %s, %s are invalid (%s): %w", p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile, hint, err)
-		}
-		log.Infof("Importing existing key pair from %s as initial signing key", p.cfg.importPrivateKeyFile)
-		return private, public, nil
+	private, public, err := getPrivateKeysFromFile(p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("could not read key files for import (%s): %w", hint, err)
 	}
+	material, err := getKeyMaterialFromKeys(private, public)
+	if err != nil {
+		return nil, nil, fmt.Errorf("key files %s, %s are invalid (%s): %w", p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile, hint, err)
+	}
+	log.Infof("Importing existing key pair from %s as initial signing key, kid %s", p.cfg.importPrivateKeyFile, material.public.keyID)
+	return private, public, nil
+}
 
-	return getPrivateKeysGenerated()
+// managedKeySecretNames lists the names of all managed key secrets in the namespace,
+// of any key set, directly from the API server. The import secret itself is never
+// counted, even if it happens to carry the managed-by label.
+func (p *kubernetesKeyProvider) managedKeySecretNames(ctx context.Context) ([]string, error) {
+	selector := labels.SelectorFromSet(labels.Set{keySecretLabelManagedBy: keySecretManagedByValue})
+	list, err := p.client.CoreV1().Secrets(p.cfg.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil {
+		return nil, fmt.Errorf("could not list managed signing key secrets: %w", err)
+	}
+	names := make([]string, 0, len(list.Items))
+	for _, s := range list.Items {
+		if s.Name != p.cfg.importSecret {
+			names = append(names, s.Name)
+		}
+	}
+	return names, nil
 }
 
 // planningRing returns the keys known from the informer cache plus keys this instance

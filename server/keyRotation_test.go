@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -11,11 +12,13 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -451,6 +454,155 @@ func TestKubernetesKeyProviderImportsLegacySecret(t *testing.T) {
 	}
 	if n := len(listKeySecrets(t, client)); n != 1 {
 		t.Fatalf("expected 1 managed key secret, got %d", n)
+	}
+}
+
+// captureLog redirects the global logger into a buffer for the duration of the test.
+func captureLog(t *testing.T) *syncBuffer {
+	t.Helper()
+	buf := &syncBuffer{}
+	out, level := log.StandardLogger().Out, log.GetLevel()
+	log.SetOutput(buf)
+	log.SetLevel(log.InfoLevel)
+	t.Cleanup(func() {
+		log.SetOutput(out)
+		log.SetLevel(level)
+	})
+	return buf
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestKubernetesKeyProviderLogsImportedKeyID(t *testing.T) {
+	private, public, err := getPrivateKeysGenerated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, _ := getKeyMaterialFromKeys(private, public)
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/tls.key", private, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/tls.crt", public, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, cfg := range map[string]keyRotationSettings{
+		"secret": func() keyRotationSettings { c := testRotationSettings; c.importSecret = "issuer-certificate"; return c }(),
+		"files": func() keyRotationSettings {
+			c := testRotationSettings
+			c.importPrivateKeyFile, c.importPublicKeyFile = dir+"/tls.key", dir+"/tls.crt"
+			return c
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := fake.NewSimpleClientset(&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "issuer-certificate", Namespace: testNamespace},
+				Data:       map[string][]byte{"tls.key": private, "tls.crt": public},
+			})
+			logs := captureLog(t)
+			p := startTestProvider(t, client, &fakeClock{now: time.Now()}, cfg)
+			if err := p.reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "imported key", func() bool { return p.ready() == nil })
+			if k, _ := p.signingKey(); k == nil || k.keyID != legacy.private.keyID {
+				t.Fatal("imported key must keep its key id")
+			}
+			if !strings.Contains(logs.String(), "kid "+legacy.public.keyID) {
+				t.Fatalf("expected the imported kid to be logged, got:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+// Once the namespace holds any managed key secret, the legacy key pair must not be
+// imported (again): it may have been rotated out long ago.
+func TestKubernetesKeyProviderDoesNotReimportLegacyKey(t *testing.T) {
+	private, public, err := getPrivateKeysGenerated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, _ := getKeyMaterialFromKeys(private, public)
+	legacySecret := func() *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "issuer-certificate", Namespace: testNamespace},
+			Data:       map[string][]byte{"tls.key": private, "tls.crt": public},
+		}
+	}
+	otherPrivate, otherPublic, err := getPrivateKeysGenerated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedSecret := func(prefix string, private, public []byte) *corev1.Secret {
+		// active in the past, so the name does not collide with the bootstrap key
+		activeAt := time.Now().Add(-time.Hour)
+		s := newKeySecret(prefix, activeAt, activeAt, testTokenTTL, private, public)
+		s.Namespace = testNamespace
+		return s
+	}
+
+	withSecret := testRotationSettings
+	withSecret.importSecret = "issuer-certificate"
+	withFiles := testRotationSettings
+	withFiles.importPrivateKeyFile = t.TempDir() + "/missing.key" // never read
+	withFiles.importPublicKeyFile = t.TempDir() + "/missing.crt"
+
+	tests := []struct {
+		name     string
+		cfg      keyRotationSettings
+		existing *corev1.Secret
+	}{
+		{
+			name:     "import secret, key of another key set in the namespace",
+			cfg:      withSecret,
+			existing: managedSecret("other", otherPrivate, otherPublic),
+		},
+		{
+			name:     "import files, key of another key set in the namespace",
+			cfg:      withFiles,
+			existing: managedSecret("other", otherPrivate, otherPublic),
+		},
+		{
+			name: "import secret, invalid managed key of the own key set",
+			cfg:  withSecret,
+			// ignored by the key ring, so the provider bootstraps, but it proves
+			// the key set was managed before
+			existing: managedSecret(testRotationSettings.secretPrefix, []byte("broken"), []byte("broken")),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset(legacySecret(), tt.existing)
+			logs := captureLog(t)
+			p := startTestProvider(t, client, &fakeClock{now: time.Now()}, tt.cfg)
+			if err := p.reconcile(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "bootstrap key", func() bool { _, err := p.signingKey(); return err == nil })
+			k, _ := p.signingKey()
+			if k.keyID == legacy.private.keyID {
+				t.Fatal("legacy key must not be imported when managed keys already exist")
+			}
+			if !strings.Contains(logs.String(), "Not importing the legacy key pair") {
+				t.Fatalf("expected a warning, got:\n%s", logs.String())
+			}
+		})
 	}
 }
 
