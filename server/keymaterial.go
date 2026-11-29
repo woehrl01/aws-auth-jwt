@@ -75,6 +75,10 @@ type keyMaterialPublic struct {
 	pem   []byte
 	key   *rsa.PublicKey
 	keyID string
+	// certificates is the DER encoded X.509 certificate chain (leaf first) if the
+	// public material is a certificate chain, e.g. cert-manager's tls.crt. It is
+	// empty for a bare PUBLIC KEY.
+	certificates [][]byte
 }
 
 type keyMaterialPrivate struct {
@@ -98,6 +102,11 @@ func getKeyMaterialFromKeys(pemDataPrivate []byte, pemDataPublic []byte) (*keyMa
 		return nil, fmt.Errorf("public key does not match private key")
 	}
 
+	certificates, err := certificateChain(pemDataPublic, publicKey)
+	if err != nil {
+		return nil, err
+	}
+
 	thumbprint := sha256.Sum256(pemDataPublic)
 	kid := base64.RawURLEncoding.EncodeToString(thumbprint[:])
 
@@ -108,11 +117,42 @@ func getKeyMaterialFromKeys(pemDataPrivate []byte, pemDataPublic []byte) (*keyMa
 			keyID: kid,
 		},
 		public: keyMaterialPublic{
-			pem:   pemDataPublic,
-			key:   publicKey,
-			keyID: kid,
+			pem:          pemDataPublic,
+			key:          publicKey,
+			keyID:        kid,
+			certificates: certificates,
 		},
 	}, nil
+}
+
+// certificateChain returns the DER bytes of the certificates in pemData if it is
+// an X.509 certificate chain whose leaf (first certificate) holds publicKey.
+// It returns nil if pemData contains anything other than certificates, such as a
+// bare PUBLIC KEY.
+func certificateChain(pemData []byte, publicKey *rsa.PublicKey) ([][]byte, error) {
+	var chain [][]byte
+	for rest := pemData; ; {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			return nil, nil
+		}
+		chain = append(chain, block.Bytes)
+	}
+	if len(chain) == 0 {
+		return nil, nil
+	}
+	leaf, err := x509.ParseCertificate(chain[0])
+	if err != nil {
+		return nil, fmt.Errorf("error parsing certificate: %w", err)
+	}
+	if !publicKey.Equal(leaf.PublicKey) {
+		return nil, fmt.Errorf("public key does not match the first certificate")
+	}
+	return chain, nil
 }
 
 func getKeyMaterial() (*keyMaterial, error) {
