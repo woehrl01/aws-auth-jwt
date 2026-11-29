@@ -23,6 +23,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -249,6 +250,8 @@ type kubernetesKeyProvider struct {
 	ring        atomic.Pointer[keyRing]
 	reconcileCh chan struct{}
 	reconcileMu sync.Mutex
+	// recordCh triggers recordTokenTTL when the key set changes
+	recordCh chan struct{}
 
 	// lastConfirmed is the time (unix nanos) at which the informer cache was last
 	// confirmed to match the API server. See checkFreshness.
@@ -282,6 +285,7 @@ func newKubernetesKeyProvider(client kubernetes.Interface, cfg keyRotationSettin
 		lister:      secrets.Lister().Secrets(cfg.namespace),
 		synced:      secrets.Informer().HasSynced,
 		reconcileCh: make(chan struct{}, 1),
+		recordCh:    make(chan struct{}, 1),
 		parsed:      map[string]*managedKey{},
 		created:     map[string]*managedKey{},
 	}
@@ -304,6 +308,11 @@ func (p *kubernetesKeyProvider) signingKey() (*keyMaterialPrivate, error) {
 	if key == nil {
 		return nil, fmt.Errorf("no signing key available yet")
 	}
+	// Cleanup retains a key only for its recorded token lifetime. Never issue tokens
+	// that could outlive it; recordTokenTTL raises it as soon as the key appears.
+	if key.maxTokenTTL < p.tokenTTL {
+		return nil, fmt.Errorf("token lifetime %s not yet recorded on signing key %s (recorded %s)", p.tokenTTL, key.name, key.maxTokenTTL)
+	}
 	return &key.material.private, nil
 }
 
@@ -317,12 +326,11 @@ func (p *kubernetesKeyProvider) verificationKeys() []*keyMaterialPublic {
 	return keys
 }
 
-// ready reports whether a signing key is available and the key set is up to date.
+// ready reports whether this instance can sign tokens: a signing key is available,
+// the key set is up to date and the token lifetime is recorded on the key.
 func (p *kubernetesKeyProvider) ready() error {
-	if len(*p.ring.Load()) == 0 {
-		return fmt.Errorf("no signing key available yet")
-	}
-	return p.stale()
+	_, err := p.signingKey()
+	return err
 }
 
 // maxStaleness is how long the key cache may go without being confirmed against the
@@ -387,19 +395,41 @@ func (p *kubernetesKeyProvider) checkFreshness(ctx context.Context) error {
 	return nil
 }
 
-// recordTokenTTL raises the max-token-ttl annotation of the current signing key if
-// this instance issues tokens with a longer lifetime than recorded. Every instance
-// does this (not only the leader), so instances with a different configuration, e.g.
-// during a rollout, are accounted for. The update is guarded by the resource version,
-// so the recorded value can never decrease.
+// recordTokenTTL raises the max-token-ttl annotation of the current and all pending
+// signing keys if this instance issues tokens with a longer lifetime than recorded.
+// Every instance does this (not only the leader), so instances with a different
+// configuration, e.g. during a rollout, are accounted for. Pending keys are recorded
+// as soon as they appear, so the bound is in place long before they start signing.
+//
+// The value can never decrease: it is compared against the annotation of the exact
+// secret version that is updated, and the update is guarded by its resource version.
 func (p *kubernetesKeyProvider) recordTokenTTL(ctx context.Context) error {
-	key := (*p.ring.Load()).current(p.now())
-	if key == nil || key.maxTokenTTL >= p.tokenTTL {
+	ring := *p.ring.Load()
+	current := ring.current(p.now())
+	var errs []error
+	for i := len(ring) - 1; i >= 0; i-- {
+		if err := p.recordTokenTTLOn(ctx, ring[i]); err != nil {
+			errs = append(errs, err)
+		}
+		if ring[i] == current {
+			break // older keys no longer sign
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (p *kubernetesKeyProvider) recordTokenTTLOn(ctx context.Context, key *managedKey) error {
+	if key.maxTokenTTL >= p.tokenTTL {
 		return nil
 	}
 	secret, err := p.lister.Get(key.name)
 	if err != nil {
 		return err
+	}
+	// the cache may already be newer than the parsed ring, e.g. if another instance
+	// recorded a longer lifetime in the meantime
+	if recorded, _ := time.ParseDuration(secret.Annotations[keySecretAnnotationTokenTTL]); recorded >= p.tokenTTL {
+		return nil
 	}
 	updated := secret.DeepCopy()
 	if updated.Annotations == nil {
@@ -414,7 +444,7 @@ func (p *kubernetesKeyProvider) recordTokenTTL(ctx context.Context) error {
 }
 
 // maintain periodically confirms the informer cache against the API server and
-// records the token lifetime used with the current signing key.
+// records the token lifetime used with the current and pending signing keys.
 func (p *kubernetesKeyProvider) maintain(ctx context.Context) {
 	ticker := time.NewTicker(freshnessCheckInterval)
 	defer ticker.Stop()
@@ -425,6 +455,8 @@ func (p *kubernetesKeyProvider) maintain(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-p.recordCh:
+			continue
 		case <-ticker.C:
 		}
 		err := p.checkFreshness(ctx)
@@ -625,9 +657,11 @@ func (p *kubernetesKeyProvider) planningRing() keyRing {
 
 func (p *kubernetesKeyProvider) onChange() {
 	p.rebuild()
-	select {
-	case p.reconcileCh <- struct{}{}:
-	default:
+	for _, ch := range []chan struct{}{p.reconcileCh, p.recordCh} {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 

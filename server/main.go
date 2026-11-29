@@ -104,17 +104,24 @@ func startServer(ctx context.Context) {
 	))
 
 	server := &http.Server{Addr: ":8081", Handler: mux}
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		server.Shutdown(shutdownCtx)
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			log.Warnf("Graceful shutdown did not complete: %s", err)
+		}
 	}()
 
 	log.Info("Starting server on port 8081")
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Server failed: %s", err)
 	}
+	// ListenAndServe returns as soon as the listener is closed; wait for in-flight
+	// requests to drain
+	<-shutdownDone
 }
 
 func initLogging() {

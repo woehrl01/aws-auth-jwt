@@ -170,12 +170,20 @@ func TestRecordTokenTTLOnlyGrows(t *testing.T) {
 	// an instance with a longer lifetime (e.g. new config during a rollout) raises it
 	longer := startTestProvider(t, client, clock, testRotationSettings)
 	longer.tokenTTL = 24 * time.Hour
+	// until its lifetime is recorded, it must not issue tokens that could outlive the key
+	if _, err := longer.signingKey(); err == nil {
+		t.Fatal("expected signing to be refused before the token lifetime is recorded")
+	}
+	if err := longer.ready(); err == nil {
+		t.Fatal("expected not ready before the token lifetime is recorded")
+	}
 	if err := longer.recordTokenTTL(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := recordedTTL(); got != "24h0m0s" {
 		t.Fatalf("expected recorded lifetime 24h, got %q", got)
 	}
+	waitFor(t, "longer instance can sign", func() bool { return longer.ready() == nil })
 
 	// an instance with a shorter lifetime never lowers it
 	waitFor(t, "updated annotation in cache", func() bool {
@@ -187,6 +195,20 @@ func TestRecordTokenTTLOnlyGrows(t *testing.T) {
 	}
 	if got := recordedTTL(); got != "24h0m0s" {
 		t.Fatalf("recorded lifetime must not shrink, got %q", got)
+	}
+
+	// not even if its parsed ring still has the old value while the cache is newer
+	shorter := startTestProvider(t, client, clock, testRotationSettings)
+	shorter.tokenTTL = 2 * time.Hour
+	waitFor(t, "ring of shorter instance", func() bool { return len(*shorter.ring.Load()) == 1 })
+	outdated := *(*shorter.ring.Load())[0]
+	outdated.maxTokenTTL = time.Hour
+	shorter.ring.Store(&keyRing{&outdated})
+	if err := shorter.recordTokenTTL(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := recordedTTL(); got != "24h0m0s" {
+		t.Fatalf("recorded lifetime must not shrink based on an outdated ring, got %q", got)
 	}
 }
 

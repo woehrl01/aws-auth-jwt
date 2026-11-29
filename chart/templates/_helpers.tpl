@@ -69,25 +69,41 @@ previous setup signed with other files (e.g. from additionalVolumes, which stay 
 and those are imported via PRIVATE_KEY_FILE / PUBLIC_KEY_FILE instead.
 */}}
 {{- define "aws-auth-jwt.keyRotationImportSecret" -}}
+{{- $private := include "aws-auth-jwt.privateKeyFile" . }}
+{{- $public := include "aws-auth-jwt.publicKeyFile" . }}
 {{- if .Values.keyRotation.importSecret }}
 {{- .Values.keyRotation.importSecret }}
-{{- else if and .Values.certificateSecretName (hasPrefix "/certs/" .Values.jwt.privateKeyFile) (hasPrefix "/certs/" .Values.jwt.publicKeyFile) }}
+{{- else if and .Values.certificateSecretName (hasPrefix "/certs/" $private) (hasPrefix "/certs/" $public) }}
 {{- .Values.certificateSecretName }}
 {{- end }}
 {{- end }}
 
 {{/*
-Data keys of the import secret. Fall back to the file names of the deprecated
-jwt.privateKeyFile / jwt.publicKeyFile values, then to the cert-manager defaults.
+Key file paths the container actually uses. Entries in env are rendered after
+jwt.*, so they take precedence for duplicate variable names.
+*/}}
+{{- define "aws-auth-jwt.privateKeyFile" -}}
+{{- get (.Values.env | default dict) "PRIVATE_KEY_FILE" | default .Values.jwt.privateKeyFile }}
+{{- end }}
+
+{{- define "aws-auth-jwt.publicKeyFile" -}}
+{{- get (.Values.env | default dict) "PUBLIC_KEY_FILE" | default .Values.jwt.publicKeyFile }}
+{{- end }}
+
+{{/*
+Data keys of the import secret. Fall back to the file names of the effective key
+paths (jwt.privateKeyFile / jwt.publicKeyFile or env), then to the cert-manager defaults.
 */}}
 {{- define "aws-auth-jwt.keyRotationImportPrivateKey" -}}
+{{- $file := include "aws-auth-jwt.privateKeyFile" . }}
 {{- if .Values.keyRotation.importPrivateKey }}{{ .Values.keyRotation.importPrivateKey }}
-{{- else if .Values.jwt.privateKeyFile }}{{ base .Values.jwt.privateKeyFile }}
+{{- else if $file }}{{ base $file }}
 {{- else }}tls.key{{ end }}
 {{- end }}
 
 {{- define "aws-auth-jwt.keyRotationImportPublicKey" -}}
+{{- $file := include "aws-auth-jwt.publicKeyFile" . }}
 {{- if .Values.keyRotation.importPublicKey }}{{ .Values.keyRotation.importPublicKey }}
-{{- else if .Values.jwt.publicKeyFile }}{{ base .Values.jwt.publicKeyFile }}
+{{- else if $file }}{{ base $file }}
 {{- else }}tls.crt{{ end }}
 {{- end }}
