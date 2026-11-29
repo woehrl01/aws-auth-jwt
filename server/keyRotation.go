@@ -495,17 +495,40 @@ func (p *kubernetesKeyProvider) maintain(ctx context.Context) {
 	}
 }
 
-// Run starts the informer and the leader election. It blocks until ctx is cancelled.
+// Run starts the informer and the leader election. It blocks until ctx is cancelled,
+// the lease is released and all goroutines it started have returned.
 func (p *kubernetesKeyProvider) Run(ctx context.Context) error {
 	p.factory.Start(ctx.Done())
+	defer p.factory.Shutdown()
 	if !cache.WaitForCacheSync(ctx.Done(), p.synced) {
 		return fmt.Errorf("failed to sync signing key secrets informer")
 	}
 	p.rebuild()
 	// the initial sync is a fresh list from the API server
 	p.lastConfirmed.Store(p.now().UnixNano())
-	go p.maintain(ctx)
-	log.Infof("Watching signing key secrets in namespace %s with selector %s", p.cfg.namespace, keySecretSelector(p.cfg.secretPrefix))
+
+	// The elector runs OnStartedLeading in a goroutine it does not wait for, so track
+	// it here. Once stopped is set no new goroutine is added, so Wait cannot miss one.
+	var wg sync.WaitGroup
+	var wgMu sync.Mutex
+	stopped := false
+	defer func() {
+		wgMu.Lock()
+		stopped = true
+		wgMu.Unlock()
+		wg.Wait()
+	}()
+	lead := func(ctx context.Context) {
+		wgMu.Lock()
+		if stopped {
+			wgMu.Unlock()
+			return
+		}
+		wg.Add(1)
+		wgMu.Unlock()
+		defer wg.Done()
+		p.lead(ctx)
+	}
 
 	lock := &resourcelock.LeaseLock{
 		LeaseMeta:  metav1.ObjectMeta{Name: p.cfg.leaseName, Namespace: p.cfg.namespace},
@@ -520,7 +543,7 @@ func (p *kubernetesKeyProvider) Run(ctx context.Context) error {
 		ReleaseOnCancel: true,
 		Name:            p.cfg.leaseName,
 		Callbacks: leaderelection.LeaderCallbacks{
-			OnStartedLeading: p.lead,
+			OnStartedLeading: lead,
 			OnStoppedLeading: func() {
 				isLeaderGauge.Set(0)
 				log.Info("Stopped managing signing keys")
@@ -531,11 +554,17 @@ func (p *kubernetesKeyProvider) Run(ctx context.Context) error {
 		return err
 	}
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		p.maintain(ctx)
+	}()
+	log.Infof("Watching signing key secrets in namespace %s with selector %s", p.cfg.namespace, keySecretSelector(p.cfg.secretPrefix))
+
 	// Run returns when leadership is lost; keep competing until shutdown.
 	for ctx.Err() == nil {
 		elector.Run(ctx)
 	}
-	p.factory.Shutdown()
 	return nil
 }
 
@@ -543,6 +572,22 @@ func (p *kubernetesKeyProvider) Run(ctx context.Context) error {
 func (p *kubernetesKeyProvider) lead(ctx context.Context) {
 	isLeaderGauge.Set(1)
 	log.Infof("Instance %s is now managing signing keys", p.cfg.identity)
+
+	// The previous leader may have created or deleted keys right before it lost the
+	// lease. Plan only once the cache is confirmed to reflect them, otherwise a key it
+	// just created, but whose watch event has not arrived yet, would be created again.
+	for {
+		err := p.checkFreshness(ctx)
+		if err == nil {
+			break
+		}
+		log.Warnf("Waiting for the signing key cache to catch up before managing keys: %s", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(p.timings.retryPeriod):
+		}
+	}
 
 	ticker := time.NewTicker(reconcileInterval)
 	defer ticker.Stop()
