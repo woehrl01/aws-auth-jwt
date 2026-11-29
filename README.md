@@ -325,8 +325,14 @@ Earlier versions mounted a secret configured via `certificateSecretName`, typica
 
 - On first start, the existing key pair is imported **byte for byte** as the first managed key. The key id stays the same, so tokens issued before the upgrade stay valid, and old and new pods sign with the same key during the rolling update.
 - The chart imports from `certificateSecretName` if `jwt.privateKeyFile` and `jwt.publicKeyFile` point into its `/certs` mount, using their file names as data keys. Key files from `additionalVolumes` stay mounted and are imported from there. To configure it explicitly, use `keyRotation.importSecret`, `keyRotation.importPrivateKey` and `keyRotation.importPublicKey`. Outside of the chart, set `KEY_ROTATION_IMPORT_SECRET`, or keep `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`.
-- The import happens only once, while no managed key exists. Afterwards the imported key is rotated like any other, and the original secret is never modified or deleted. Once a `<fullname>-signing-key-*` secret exists, you can remove the cert-manager `Certificate` and its secret.
+- The import happens only while the namespace has **no** managed key secret at all (of any release). If one exists, a fresh key is generated instead and a warning is logged, so a stale secret is never imported again. The kid of the imported key is logged at `info`. Afterwards the imported key is rotated like any other, and the original secret is never modified or deleted.
 - If a configured import source is missing, unreadable or invalid, no key is generated. The error is logged and the import retried, so you never silently end up with a different key. To start with a fresh key instead, remove the import configuration.
+
+Before and after the upgrade:
+
+- **Restart the old pods after the last cert-manager renewal, before upgrading.** Old versions read the key files only at startup, so after a renewal the running pods still sign with the previous key while the secret already holds the new one. The upgrade imports what is in the secret, and the kid would change: tokens signed by the old pods during the rollout would not verify.
+- **Remove `certificateSecretName`** (and `keyRotation.importSecret`) from your values once a `<fullname>-signing-key-*` secret exists. Then you can delete the cert-manager `Certificate` and its secret.
+- Use a **dedicated namespace**: the Role covers all secrets in the namespace, and the import guard looks at every managed key secret in it.
 
 To keep the old behaviour (mounted secret, no rotation), set `keyRotation.enabled=false`.
 
