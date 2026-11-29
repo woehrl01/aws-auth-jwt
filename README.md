@@ -277,7 +277,7 @@ No pod ever signs with a key that another pod's JWKS doesn't contain:
 
 Because a ready pod may lag by up to `prePublish / 4`, consumers should cache the JWKS for less than `¾ × prePublish` (18h by default).
 
-The chart creates the required permissions (`rbac.create`): `secrets` get/list/watch/create/update/delete and `leases` get/create/update. Key secrets are not removed by `helm uninstall`; delete them via the label above if needed.
+The chart creates the required permissions (`rbac.create`): `secrets` get/list/watch/create/update/delete, `leases` create, and get/update on the Lease `<fullname>-key-rotation` only. Kubernetes RBAC can't restrict access by label, so the secret permissions cover **every** secret in the namespace. **Install the chart into a dedicated namespace** that holds nothing else. With `serviceAccount.create=false`, `serviceAccount.name` must be set; the chart refuses to bind the Role to the namespace's `default` ServiceAccount. Key secrets are not removed by `helm uninstall`; delete them via the label above if needed.
 
 ### Migrating from a mounted secret (e.g. cert-manager)
 

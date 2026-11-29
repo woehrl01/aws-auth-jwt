@@ -116,7 +116,10 @@ keyRotation:
   importPublicKey: ""
 
 rbac:
-  # create a Role/RoleBinding allowing to manage the signing key secrets and the leader election lease
+  # create a Role/RoleBinding allowing to manage the signing key secrets and the leader election lease.
+  # The Role grants get/list/watch/create/update/delete on ALL secrets in the release namespace,
+  # because Kubernetes RBAC can't be scoped by label. Install the chart into a dedicated namespace.
+  # Requires serviceAccount.create=true or serviceAccount.name to be set.
   create: true
 
 opa:

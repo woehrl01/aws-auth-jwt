@@ -107,3 +107,11 @@ paths (jwt.privateKeyFile / jwt.publicKeyFile or env), then to the cert-manager 
 {{- else if $file }}{{ base $file }}
 {{- else }}tls.crt{{ end }}
 {{- end }}
+
+{{/*
+Name of the leader election Lease. Matches the server default
+(<KEY_ROTATION_SECRET_PREFIX>-key-rotation) unless overridden via env.
+*/}}
+{{- define "aws-auth-jwt.keyRotationLeaseName" -}}
+{{- get (.Values.env | default dict) "KEY_ROTATION_LEASE_NAME" | default (printf "%s-key-rotation" (include "aws-auth-jwt.fullname" .)) }}
+{{- end }}
