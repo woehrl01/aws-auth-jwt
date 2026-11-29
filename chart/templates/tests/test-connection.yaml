@@ -11,5 +11,5 @@ spec:
     - name: wget
       image: busybox
       command: ['wget']
-      args: ['{{ include "aws-auth-jwt.fullname" . }}:{{ .Values.service.port }}']
+      args: ['-qO-', 'http://{{ include "aws-auth-jwt.fullname" . }}:{{ .Values.service.port }}/healthz']
   restartPolicy: Never
