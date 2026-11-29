@@ -319,15 +319,24 @@ func prepareNamespace(ctx context.Context, ns string) error {
 	return k.apply(ctx, nsYAML+"\n---\n"+cmYAML)
 }
 
+// image is the server image a release runs.
+type image struct {
+	repository, tag, pullPolicy string
+}
+
+// localImage is the image built from the working tree and loaded into kind.
+var localImage = image{repository: serverImageRepo, tag: serverImageTag, pullPolicy: "Never"}
+
 // releaseValues returns the Helm values shared by every release. They work
 // with the current chart as well as with the legacy chart of the migration test.
-func releaseValues(imageTag string, replicas int) map[string]any {
+func releaseValues(img image, replicas int) map[string]any {
 	return map[string]any{
-		"replicaCount": replicas,
-		"image":        map[string]any{"repository": serverImageRepo, "tag": imageTag, "pullPolicy": "Never"},
-		"jwt":          map[string]any{"issuer": issuer, "tokenExpirationDuration": tokenTTL.String()},
-		"logLevel":     "debug",
-		"env":          map[string]any{"SSL_CERT_FILE": "/etc/sts-ca/ca.crt"},
+		"replicaCount":   replicas,
+		"image":          map[string]any{"repository": img.repository, "tag": img.tag, "pullPolicy": img.pullPolicy},
+		"podAnnotations": map[string]any{runIDAnnotation: runID},
+		"jwt":            map[string]any{"issuer": issuer, "tokenExpirationDuration": tokenTTL.String()},
+		"logLevel":       "debug",
+		"env":            map[string]any{"SSL_CERT_FILE": "/etc/sts-ca/ca.crt"},
 		"additionalVolumes": []any{
 			map[string]any{"name": "sts-ca", "configMap": map[string]any{"name": "sts-ca"}},
 		},

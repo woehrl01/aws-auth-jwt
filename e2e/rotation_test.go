@@ -3,7 +3,6 @@
 package e2e
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -26,17 +25,14 @@ import (
 // else (leader election, informers, JWKS, signing) is the real thing.
 func TestKeyRotation(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := suiteCtx
 	const ns = rotationNamespace
 
 	setupReleaseNamespace(t, ns)
-	install := func(interval string) {
-		t.Helper()
-		values := releaseValues(serverImageTag, 2)
-		values["keyRotation"] = map[string]any{"interval": interval, "prePublish": "1h", "retentionGrace": "1m"}
-		if err := installRelease(ctx, ns, filepath.Join(repoRoot, "chart"), values); err != nil {
-			t.Fatal(err)
-		}
+	values := releaseValues(localImage, 2)
+	values["keyRotation"] = map[string]any{"interval": "61m", "prePublish": "1h", "retentionGrace": "1m"}
+	if err := installRelease(ctx, ns, filepath.Join(repoRoot, "chart"), values); err != nil {
+		t.Fatal(err)
 	}
 	// A long interval keeps pre-publishing hours away until bootstrap is verified.
 	install("3h")
@@ -111,8 +107,11 @@ func TestKeyRotation(t *testing.T) {
 		return nil
 	})
 	for pod, tg := range pods {
-		eventually(t, time.Minute, pod+" to drop the retired key from its JWKS", func(ctx context.Context) error {
-			set := tg.jwks(t)
+		eventually(t, time.Minute, pod+" to drop the retired key from its JWKS", func() error {
+			set, err := tg.tryJWKS(t)
+			if err != nil {
+				return err
+			}
 			if set.has(k1.kid) {
 				return fmt.Errorf("jwks still contains %s: %v", k1.kid, set.kids())
 			}
@@ -139,7 +138,10 @@ func assertAllPods(t *testing.T, pods map[string]target, wantKids []string, sign
 			if resp, err := tg.request(t, http.MethodGet, "/readyz", "", nil); err != nil || resp.status != http.StatusOK {
 				return fmt.Errorf("not ready: %v %d", err, resp.status)
 			}
-			set := tg.jwks(t)
+			set, err := tg.tryJWKS(t)
+			if err != nil {
+				return err
+			}
 			if !slices.Equal(set.kids(), wantKids) {
 				return fmt.Errorf("jwks kids = %v", set.kids())
 			}
@@ -163,7 +165,7 @@ func assertAllPods(t *testing.T, pods map[string]target, wantKids []string, sign
 func setActiveAt(t *testing.T, ns, secret string, at time.Time) {
 	t.Helper()
 	ts := at.UTC().Format(time.RFC3339)
-	if err := k.run(context.Background(), "kubectl", "-n", ns, "annotate", "secret", secret, "--overwrite",
+	if err := k.run(suiteCtx, "kubectl", "-n", ns, "annotate", "secret", secret, "--overwrite",
 		activeAtAnnotation+"="+ts, createdAnnotation+"="+ts); err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +174,7 @@ func setActiveAt(t *testing.T, ns, secret string, at time.Time) {
 // setupReleaseNamespace prepares ns and dumps its state if the test fails.
 func setupReleaseNamespace(t *testing.T, ns string) {
 	t.Helper()
-	if err := prepareNamespace(context.Background(), ns); err != nil {
+	if err := prepareNamespace(suiteCtx, ns); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {

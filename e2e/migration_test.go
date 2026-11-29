@@ -4,7 +4,6 @@ package e2e
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"fmt"
 	"os"
@@ -36,7 +35,7 @@ const (
 //     guide allows, and restart: the imported key must still be used.
 func TestMigration(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := suiteCtx
 	const ns = migrationNamespace
 
 	legacyChart, legacyTag := buildLegacyRelease(t)
@@ -82,7 +81,9 @@ spec:
 	legacyKid := keyID(certBefore.data["tls.crt"])
 
 	values := func(imageTag string) map[string]any {
-		v := releaseValues(imageTag, 2)
+		img := localImage
+		img.tag = imageTag
+		v := releaseValues(img, 2)
 		jwt := v["jwt"].(map[string]any)
 		jwt["publicKeyFile"] = "/certs/tls.crt"
 		jwt["privateKeyFile"] = "/certs/tls.key"
@@ -97,7 +98,10 @@ spec:
 	}
 	var legacyToken string
 	for pod, tg := range forwardPods(t, ns, 2) {
-		set := tg.jwks(t)
+		set, err := tg.tryLegacyJWKS(t)
+		if err != nil {
+			t.Fatalf("%s: %v", pod, err)
+		}
 		if got := set.kids(); len(got) != 1 || got[0] != legacyKid {
 			t.Fatalf("%s: legacy jwks kids = %v, want [%s]", pod, got, legacyKid)
 		}
@@ -175,7 +179,7 @@ func assertMigrated(t *testing.T, ns, legacyKid, legacyToken string) {
 // released, on any architecture.
 func buildLegacyRelease(t *testing.T) (chartDir, imageTag string) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := suiteCtx
 	ref := envOr("E2E_LEGACY_REF", defaultLegacyRef)
 	archive, err := exec.CommandContext(ctx, "git", "-C", repoRoot, "archive", "--format=tar", ref).Output()
 	if err != nil {
@@ -204,7 +208,7 @@ func buildLegacyRelease(t *testing.T) (chartDir, imageTag string) {
 
 func installCertManager(t *testing.T) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := suiteCtx
 	t.Logf("installing cert-manager %s", certManagerVersion)
 	url := fmt.Sprintf("https://github.com/cert-manager/cert-manager/releases/download/%s/cert-manager.yaml", certManagerVersion)
 	if err := k.run(ctx, "kubectl", "apply", "--server-side", "-f", url); err != nil {
@@ -228,7 +232,7 @@ func getSecret(t *testing.T, ns, name string) secret {
 		} `json:"metadata"`
 		Data map[string]string `json:"data"`
 	}
-	if err := k.getJSON(context.Background(), &s, "-n", ns, "get", "secret", name); err != nil {
+	if err := k.getJSON(suiteCtx, &s, "-n", ns, "get", "secret", name); err != nil {
 		t.Fatal(err)
 	}
 	out := secret{resourceVersion: s.Metadata.ResourceVersion, data: map[string][]byte{}}

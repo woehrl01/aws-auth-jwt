@@ -11,8 +11,9 @@
 // migration test relies on.
 //
 // TestMain creates the cluster, deploys floci, provisions IAM identities and
-// installs a fresh release that most tests talk to. The key rotation and
-// migration tests install their own releases in separate namespaces.
+// installs a fresh release that most tests talk to. The key rotation,
+// migration and IAM server ID tests install their own releases in separate
+// namespaces.
 //
 // Requirements: docker, kind, kubectl, helm and git (with tags) on PATH.
 //
@@ -20,15 +21,24 @@
 //
 //	E2E_CLUSTER_NAME   kind cluster name (default: aws-auth-jwt-e2e)
 //	E2E_KEEP_CLUSTER   if "true", the cluster is not deleted after the run
-//	E2E_REUSE_CLUSTER  if "true", an existing cluster with the same name is reused
+//	E2E_REUSE_CLUSTER  if "true", an existing cluster with the same name is reused: the
+//	                   test namespaces are deleted before the run and the cluster is kept
 //	E2E_SKIP_BUILD     if "true", the aws-auth-jwt image is not rebuilt (must exist locally)
-//	E2E_LEGACY_REF     git ref of the release the migration test upgrades from (default: v0.10.3)
+//	E2E_LEGACY_REF     release tag the migration test upgrades from (default: v0.10.3); its
+//	                   chart is taken from git, its image is pulled from ghcr.io
+//
+// The suite stops on SIGINT/SIGTERM and a few minutes before the go test
+// -timeout, so that diagnostics are printed and the cluster is cleaned up.
 package e2e
 
 import (
 	"context"
+	"flag"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -37,11 +47,13 @@ import (
 
 const (
 	// appNamespace hosts the fresh install used by most tests.
-	appNamespace = "aws-auth-jwt-e2e"
-	// rotationNamespace and migrationNamespace host the releases of TestKeyRotation and TestMigration.
-	rotationNamespace  = "aws-auth-jwt-rotation"
-	migrationNamespace = "aws-auth-jwt-migration"
-	flociNamespace     = "floci"
+	appNamespace   = "aws-auth-jwt-e2e"
+	flociNamespace = "floci"
+	// namespaces of the tests that install their own releases
+	rotationNamespace   = "aws-auth-jwt-rotation"
+	migrationNamespace  = "aws-auth-jwt-migration"
+	fileImportNamespace = "aws-auth-jwt-file-import"
+	serverIDNamespace   = "aws-auth-jwt-server-id"
 	// releaseName contains the chart name, so it is also the chart's fullname in every namespace.
 	releaseName = "aws-auth-jwt"
 
@@ -51,6 +63,10 @@ const (
 	stsProxyImage      = "nginx:1.29-alpine"
 	certManagerVersion = "v1.21.3"
 	defaultLegacyRef   = "v0.10.3"
+	// legacyImageRepo is where the release workflow publishes the server image.
+	legacyImageRepo = "ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt"
+	// legacyImageDigest pins the multi-arch index of the default legacy release.
+	legacyImageDigest = "sha256:1e09a527e07298c7c28dcb06457712cd6e46bf5835b1256336ce715959cee844"
 
 	issuer    = "e2e-issuer"
 	awsRegion = "us-east-1"
@@ -62,7 +78,15 @@ const (
 	keySetLabel        = "aws-auth-jwt.woehrl01.github.io/key-set"
 	activeAtAnnotation = "aws-auth-jwt.woehrl01.github.io/active-at"
 	createdAnnotation  = "aws-auth-jwt.woehrl01.github.io/created-at"
+
+	// runIDAnnotation is set on every pod with a per-run value, so that a reused
+	// cluster never keeps pods (and their in-memory state) of an earlier run.
+	runIDAnnotation = "e2e/run-id"
 )
+
+// testNamespaces are owned by the suite. They are deleted before the run when
+// a cluster is reused.
+var testNamespaces = []string{appNamespace, flociNamespace, rotationNamespace, migrationNamespace, fileImportNamespace, serverIDNamespace}
 
 // policy is the OPA policy deployed with every release. It is valid for the
 // current and the legacy server; input.audience is undefined on the latter.
@@ -113,6 +137,12 @@ claims["exp"] := 1 if {
 `
 
 var (
+	// suiteCtx is cancelled on SIGINT/SIGTERM and shortly before the go test
+	// timeout. Everything the tests do derives from it.
+	suiteCtx context.Context
+	// runID is unique per run, see runIDAnnotation.
+	runID string
+
 	k        *kube
 	cluster  string
 	repoRoot string
@@ -141,8 +171,16 @@ func TestMain(m *testing.M) {
 }
 
 func run(m *testing.M) int {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
-	defer cancel()
+	flag.Parse()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if d := suiteTimeout(); d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
+	suiteCtx = ctx
+	runID = strconv.FormatInt(time.Now().UnixNano(), 36)
 
 	cluster = envOr("E2E_CLUSTER_NAME", "aws-auth-jwt-e2e")
 	var err error
@@ -155,17 +193,21 @@ func run(m *testing.M) int {
 	defer os.RemoveAll(workDir)
 
 	k = &kube{kubeconfig: filepath.Join(workDir, "kubeconfig")}
-	if err := setupCluster(ctx, k.kubeconfig); err != nil {
-		return fail(err)
-	}
-	if os.Getenv("E2E_KEEP_CLUSTER") != "true" {
+	created, err := setupCluster(ctx, k.kubeconfig)
+	// a reused cluster is never deleted
+	if created && os.Getenv("E2E_KEEP_CLUSTER") != "true" {
 		defer func() {
 			logf("deleting kind cluster %s", cluster)
 			_ = execCmd(context.Background(), "", nil, nil, "kind", "delete", "cluster", "--name", cluster)
 		}()
 	}
-	if err := resetNamespaces(ctx); err != nil {
+	if err != nil {
 		return fail(err)
+	}
+	if !created {
+		if err := deleteNamespaces(ctx, testNamespaces...); err != nil {
+			return fail(err)
+		}
 	}
 
 	serverImage := serverImageRepo + ":" + serverImageTag
@@ -180,7 +222,7 @@ func run(m *testing.M) int {
 	}
 
 	if err := setupFakeAWS(ctx); err != nil {
-		k.diagnostics(flociNamespace)
+		k.diagnostics(flociNamespace, "kube-system")
 		return fail(err)
 	}
 	flociAddr, stopFloci, err := k.portForward(ctx, flociNamespace, "svc/floci", 4566)
@@ -198,8 +240,8 @@ func run(m *testing.M) int {
 	if err := prepareNamespace(ctx, appNamespace); err != nil {
 		return fail(err)
 	}
-	if err := installRelease(ctx, appNamespace, filepath.Join(repoRoot, "chart"), releaseValues(serverImageTag, 1)); err != nil {
-		k.diagnostics(appNamespace, flociNamespace)
+	if err := installRelease(ctx, appNamespace, filepath.Join(repoRoot, "chart"), releaseValues(localImage, 1)); err != nil {
+		k.diagnostics(appNamespace, flociNamespace, "kube-system")
 		return fail(err)
 	}
 	// Not bound to the setup deadline: the forward must outlive it while the tests run.
@@ -211,13 +253,36 @@ func run(m *testing.M) int {
 	defer stopApp()
 	app = target{url: "http://" + addr}
 	if err := waitForHTTP(ctx, app.url+"/readyz"); err != nil {
-		k.diagnostics(appNamespace)
+		k.diagnostics(appNamespace, flociNamespace, "kube-system")
 		return fail(err)
 	}
 
 	code := m.Run()
+	if ctx.Err() != nil {
+		logf("aborted: %v", context.Cause(ctx))
+		code = 1
+	}
 	if code != 0 {
-		k.diagnostics(appNamespace, flociNamespace)
+		k.diagnostics(appNamespace, flociNamespace, "kube-system", "cert-manager")
 	}
 	return code
+}
+
+// suiteTimeout returns how long the suite may run: the go test -timeout minus
+// time for diagnostics and cluster cleanup, which a test binary panicking on
+// its timeout would skip. 0 means no limit.
+func suiteTimeout() time.Duration {
+	f := flag.Lookup("test.timeout")
+	if f == nil {
+		return 0
+	}
+	d, err := time.ParseDuration(f.Value.String())
+	if err != nil || d <= 0 {
+		return 0
+	}
+	const reserve = 3 * time.Minute
+	if d <= 2*reserve {
+		return d / 2
+	}
+	return d - reserve
 }
