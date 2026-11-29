@@ -2,6 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "aws-auth-jwt.fullname" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "aws-auth-jwt.labels" . | nindent 4 }}
 spec:
@@ -61,14 +62,14 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           env:
             - name: ISSUER
-              value: {{ .Values.jwt.issuer }}
+              value: {{ .Values.jwt.issuer | quote }}
           {{- with .Values.jwt.publicKeyFile }}
             - name: PUBLIC_KEY_FILE
-              value: {{ . }}
+              value: {{ . | quote }}
           {{- end }}
           {{- with .Values.jwt.privateKeyFile }}
             - name: PRIVATE_KEY_FILE
-              value: {{ . }}
+              value: {{ . | quote }}
           {{- end }}
           {{- if .Values.jwt.tokenExpirationHours }}
             - name: TOKEN_EXPIRATION_HOURS
@@ -91,14 +92,14 @@ spec:
           {{- end }}
           {{- with .Values.logLevel }}
             - name: LOG_LEVEL
-              value: {{ . }}
+              value: {{ . | quote }}
           {{- end }}
           {{- with .Values.keyRotation }}
           {{- if .enabled }}
             - name: KEY_ROTATION_ENABLED
               value: "true"
             - name: KEY_ROTATION_SECRET_PREFIX
-              value: {{ include "aws-auth-jwt.fullname" $ }}
+              value: {{ include "aws-auth-jwt.fullname" $ | quote }}
             - name: KEY_ROTATION_INTERVAL
               value: {{ .interval | quote }}
             - name: KEY_ROTATION_PREPUBLISH
@@ -107,11 +108,11 @@ spec:
               value: {{ .retentionGrace | quote }}
             {{- with include "aws-auth-jwt.keyRotationImportSecret" $ }}
             - name: KEY_ROTATION_IMPORT_SECRET
-              value: {{ . }}
+              value: {{ . | quote }}
             - name: KEY_ROTATION_IMPORT_PRIVATE_KEY
-              value: {{ include "aws-auth-jwt.keyRotationImportPrivateKey" $ }}
+              value: {{ include "aws-auth-jwt.keyRotationImportPrivateKey" $ | quote }}
             - name: KEY_ROTATION_IMPORT_PUBLIC_KEY
-              value: {{ include "aws-auth-jwt.keyRotationImportPublicKey" $ }}
+              value: {{ include "aws-auth-jwt.keyRotationImportPublicKey" $ | quote }}
             {{- end }}
             - name: POD_NAME
               valueFrom:
@@ -158,7 +159,7 @@ spec:
         {{- if and .Values.certificateSecretName (not .Values.keyRotation.enabled) }}
         - name: certificate
           secret:
-            secretName: {{ .Values.certificateSecretName }}
+            secretName: {{ .Values.certificateSecretName | quote }}
         {{- end }}
         {{- with .Values.additionalVolumes }}
           {{- toYaml . | nindent 8 }}
