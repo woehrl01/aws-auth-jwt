@@ -19,9 +19,12 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -285,10 +288,12 @@ func (c *fakeClock) Advance(d time.Duration) {
 func startTestProvider(t *testing.T, client *fake.Clientset, clock *fakeClock, cfg keyRotationSettings) *kubernetesKeyProvider {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 
 	p := newKubernetesKeyProvider(client, cfg, testTokenTTL)
 	p.now = clock.Now
+	// cleanups run in reverse order: stop the informers, then wait for them
+	t.Cleanup(p.factory.Shutdown)
+	t.Cleanup(cancel)
 	p.factory.Start(ctx.Done())
 	if !cache.WaitForCacheSync(ctx.Done(), p.synced) {
 		t.Fatal("cache did not sync")
@@ -817,20 +822,194 @@ func TestKubernetesKeyProviderIgnoresInvalidSecrets(t *testing.T) {
 	}
 }
 
+// runningProvider is a provider whose Run (informer and leader election) is running.
+type runningProvider struct {
+	*kubernetesKeyProvider
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// runTestProvider starts Run for the given identity. Run is stopped and joined when
+// the test ends, so no goroutine outlives it.
+func runTestProvider(t *testing.T, client *fake.Clientset, now func() time.Time, identity string) *runningProvider {
+	t.Helper()
+	cfg := testRotationSettings
+	cfg.identity = identity
+	p := newKubernetesKeyProvider(client, cfg, testTokenTTL)
+	p.now = now
+	p.timings = leaderElectionTimings{leaseDuration: 2 * time.Second, renewDeadline: time.Second, retryPeriod: 100 * time.Millisecond}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &runningProvider{kubernetesKeyProvider: p, cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(r.done)
+		if err := p.Run(ctx); err != nil && ctx.Err() == nil {
+			t.Errorf("Run of %s failed: %s", identity, err)
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-r.done:
+		case <-time.After(10 * time.Second):
+			t.Errorf("Run of %s did not return after cancel", identity)
+		}
+	})
+	return r
+}
+
+func leaseHolder(t *testing.T, client *fake.Clientset) string {
+	t.Helper()
+	lease, err := client.CoordinationV1().Leases(testNamespace).Get(context.Background(), testRotationSettings.leaseName, metav1.GetOptions{})
+	if err != nil || lease.Spec.HolderIdentity == nil {
+		return ""
+	}
+	return *lease.Spec.HolderIdentity
+}
+
+// The leader loses the lease while it reconciles (its context is cancelled after it
+// created the next key and before it deleted the retired one). The other instance
+// takes over: no key it still needs is deleted, no duplicate key is created, and both
+// instances agree on exactly one signing key.
+func TestKubernetesKeyProviderLeaseLossDuringReconcile(t *testing.T) {
+	cfg := testRotationSettings
+	// rotation is due at t0: k1 has been active for interval - prePublish
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	k1Active := t0.Add(-(cfg.interval - cfg.prePublish))
+	k0Active := k1Active.Add(-cfg.interval)
+	// k0 may be deleted from t0 on (but not before), because of its recorded lifetime
+	k0TTL := t0.Sub(k1Active) - cfg.retentionGrace
+
+	seed := func(activeAt time.Time, ttl time.Duration) *corev1.Secret {
+		private, public, err := getPrivateKeysGenerated()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := newKeySecret(cfg.secretPrefix, activeAt, activeAt, ttl, private, public)
+		s.Namespace = testNamespace
+		return s
+	}
+	k0, k1 := seed(k0Active, k0TTL), seed(k1Active, testTokenTTL)
+	client := fake.NewSimpleClientset(k0, k1)
+
+	clock := &fakeClock{now: t0.Add(-time.Minute)}
+	providers := map[string]*runningProvider{}
+	var providersMu sync.Mutex
+	var lostLease sync.Once
+	var lostBy string
+	// The first key created by a leader makes it lose the lease: its context is
+	// cancelled while reconcile continues with the deletion, like a request that was
+	// already sent when the lease was lost.
+	client.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		lostLease.Do(func() {
+			obj, err := client.Tracker().Get(coordinationv1.SchemeGroupVersion.WithResource("leases"), testNamespace, cfg.leaseName)
+			if err != nil {
+				t.Errorf("no lease while creating a key: %s", err)
+				return
+			}
+			providersMu.Lock()
+			defer providersMu.Unlock()
+			lostBy = *obj.(*coordinationv1.Lease).Spec.HolderIdentity
+			providers[lostBy].cancel()
+		})
+		return false, nil, nil
+	})
+
+	providersMu.Lock()
+	for _, id := range []string{"pod-a", "pod-b"} {
+		providers[id] = runTestProvider(t, client, clock.Now, id)
+	}
+	providersMu.Unlock()
+	waitFor(t, "a leader and both instances signing with k1", func() bool {
+		for _, p := range providers {
+			if k, err := p.signingKey(); err != nil || k.keyID != (*p.ring.Load())[1].material.private.keyID {
+				return false
+			}
+		}
+		return leaseHolder(t, client) != ""
+	})
+	if n := len(listKeySecrets(t, client)); n != 2 {
+		t.Fatalf("nothing must change before rotation is due, got %d secrets", n)
+	}
+
+	// rotation becomes due; wake up the leader
+	clock.Advance(time.Minute)
+	for _, p := range providers {
+		select {
+		case p.reconcileCh <- struct{}{}:
+		default:
+		}
+	}
+
+	waitFor(t, "the leader to lose the lease", func() bool {
+		providersMu.Lock()
+		defer providersMu.Unlock()
+		return lostBy != ""
+	})
+	old := providers[lostBy]
+	select {
+	case <-old.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run of the old leader did not return")
+	}
+	var successor *runningProvider
+	for id, p := range providers {
+		if id != lostBy {
+			successor = p
+		}
+	}
+	waitFor(t, "the other instance to take over the lease", func() bool { return leaseHolder(t, client) == successor.cfg.identity })
+	// reconcile is serialized, so this also waits for the reconcile the new leader started
+	if err := successor.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond) // let any further triggered reconcile run
+
+	secrets := listKeySecrets(t, client)
+	names := map[string]bool{}
+	for _, s := range secrets {
+		names[s.Name] = true
+	}
+	if len(secrets) != 2 || !names[k1.Name] || names[k0.Name] {
+		t.Fatalf("expected k1 and exactly one new key, k0 deleted, got %v", names)
+	}
+	var creates, deletes []string
+	for _, a := range client.Actions() {
+		if a.GetResource().Resource != "secrets" {
+			continue
+		}
+		switch a := a.(type) {
+		case k8stesting.CreateAction:
+			creates = append(creates, a.GetObject().(*corev1.Secret).Name)
+		case k8stesting.DeleteAction:
+			deletes = append(deletes, a.GetName())
+		}
+	}
+	if len(creates) != 1 {
+		t.Fatalf("expected exactly one key to be created, got %v", creates)
+	}
+	for _, name := range deletes {
+		if name != k0.Name {
+			t.Fatalf("wrong key deleted: %s (deletes %v)", name, deletes)
+		}
+	}
+
+	// both instances still sign with k1 and publish k1 and the pending key
+	waitFor(t, "successor sees the final key set", func() bool { return len(successor.verificationKeys()) == 2 })
+	key, err := successor.signingKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1Material, _ := parseKeySecret(k1)
+	if key.keyID != k1Material.material.private.keyID {
+		t.Fatal("the pending key must not sign yet, k1 is still the only signing key")
+	}
+}
+
 func TestKubernetesKeyProviderRunWithLeaderElection(t *testing.T) {
 	client := fake.NewSimpleClientset()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	newProvider := func(identity string) *kubernetesKeyProvider {
-		cfg := testRotationSettings
-		cfg.identity = identity
-		p := newKubernetesKeyProvider(client, cfg, testTokenTTL)
-		p.timings = leaderElectionTimings{leaseDuration: 2 * time.Second, renewDeadline: time.Second, retryPeriod: 100 * time.Millisecond}
-		go p.Run(ctx)
-		return p
-	}
-	a, b := newProvider("pod-a"), newProvider("pod-b")
+	a := runTestProvider(t, client, time.Now, "pod-a")
+	b := runTestProvider(t, client, time.Now, "pod-b")
 
 	waitFor(t, "both instances to sign with the bootstrap key", func() bool {
 		_, errA := a.signingKey()
