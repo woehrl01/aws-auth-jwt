@@ -1,0 +1,41 @@
+name-template: "v$RESOLVED_VERSION"
+tag-template: "v$RESOLVED_VERSION"
+
+# Changes are classified by their Conventional Commit title (PRs are squash-merged),
+# so no labels are needed on pull requests.
+categories:
+  - title: "💥 Breaking Changes"
+    semver-increment: major
+    exclusive: true
+    when:
+      conventional:
+        breaking: true
+  - title: "🚀 Features"
+    semver-increment: minor
+    exclusive: true
+    when:
+      conventional:
+        type: feat
+  - title: "🐛 Bug Fixes"
+    exclusive: true
+    when:
+      conventional:
+        types: [fix, perf]
+  - title: "🧰 Maintenance"
+    exclusive: true
+    when:
+      conventional:
+        types: [build, chore, ci, deps, docs, refactor, revert, style, test]
+  - title: "Other Changes"
+  - type: version-resolver
+    semver-increment: patch
+
+change-template: "- $CHANGE_TITLE ($CHANGE_REFERENCE) $CHANGE_AUTHORS"
+change-title-escapes: '\<*_&'
+
+template: |
+  ## What's Changed
+
+  $CHANGES
+
+  **Full Changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...$RESOLVED_TAG

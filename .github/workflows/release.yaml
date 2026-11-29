@@ -73,3 +73,5 @@ jobs:
           artifacts: "linux-client-amd64,linux-client-arm64"
           generateReleaseNotes: true
           allowUpdates: true
+          omitBodyDuringUpdate: true
+          omitNameDuringUpdate: true
