@@ -165,6 +165,8 @@ All configuration is done via environment variables.
 | `TOKEN_EXPIRATION_HOURS`    | -              | Legacy: token lifetime in hours. Ignored when `TOKEN_EXPIRATION_DURATION` is set.                            |
 | `OPA_POLICY_FOLDER`         | -              | Path to a folder of `.rego` policies. If unset, the built-in policy denies every login.                      |
 | `OPA_POLICY_FILE`           | -              | Legacy alias for `OPA_POLICY_FOLDER`.                                                                        |
+| `IAM_SERVER_ID`             | -              | If set, the signed login request must contain this value in the `X-Vault-AWS-IAM-Server-ID` header (like Vault's `iam_server_id_header_value`). Prevents a request signed for another service from being replayed here. |
+| `SHUTDOWN_DELAY`            | `5s`           | On `SIGTERM`, `/readyz` fails immediately and the server keeps serving for this long (Go duration) before it shuts down, so load balancers stop sending traffic first. |
 | `LOG_LEVEL`                 | `info`         | One of `debug`, `info`, `warn`, `error`. `debug` also enables `print()` output from Rego policies and verbose Kubernetes client logs. |
 
 ### Key rotation variables
@@ -192,7 +194,7 @@ These only apply when `KEY_ROTATION_ENABLED=true` (the Helm chart's default). Se
 | `GET /.well-known/jwks.json` | Public keys (JWKS) for verifying issued tokens.                      |
 | `GET /metrics`               | Prometheus metrics.                                                  |
 | `GET /healthz`               | Liveness probe.                                                      |
-| `GET /readyz`                | Readiness probe. Fails until a signing key is available, or while the key cache is [stale](#how-replicas-stay-consistent). |
+| `GET /readyz`                | Readiness probe: the pod can serve a correct JWKS. Fails while no key is available, while the key cache is [stale](#how-replicas-stay-consistent) for more than `prePublish / 2`, and during the shutdown delay. |
 
 ## Policies with OPA
 
@@ -313,9 +315,9 @@ One replica, elected via the Lease `<fullname>-key-rotation`, manages the lifecy
 No pod ever signs with a key that another pod's JWKS doesn't contain:
 
 - **Pre-publishing.** A new key is in every pod's JWKS for `prePublish` (at least `1h`) before any pod signs with it. Activation is based on the key's `active-at` time, so a pod that heard about the key late still switches at the same moment as the others. A pod that is late in the other direction keeps signing with the previous key, which stays published everywhere until its tokens have expired.
-- **Stale cache protection.** A broken watch looks exactly like a quiet one, so every pod lists the key secrets from the API server once a minute and compares them with its informer cache. If a pod hasn't been able to confirm its cache for longer than `prePublish / 4` (6h by default), it stops signing (`503`) and fails `/readyz`, which takes it out of the Service until it recovers. The leader also stops creating or deleting keys while its cache is stale. The threshold is deliberately generous: during a control plane outage no keys can change anyway, so a short outage doesn't affect logins.
+- **Stale cache protection.** A broken watch looks exactly like a quiet one, so every pod lists the key secrets from the API server once a minute and compares them with its informer cache. If a pod hasn't been able to confirm its cache for longer than `prePublish / 4` (6h by default), it stops signing (logins get `503`). After `prePublish / 2` (12h by default) it also fails `/readyz`, which takes it out of the Service until it recovers. Until then it keeps serving the JWKS, so consumers can still verify tokens. The leader also stops creating or deleting keys while its cache is stale. The threshold is deliberately generous: during a control plane outage no keys can change anyway, so a short outage doesn't affect logins.
 
-Because a ready pod may lag by up to `prePublish / 4`, consumers should cache the JWKS for less than `¾ × prePublish` (18h by default).
+Because a ready pod may serve a JWKS that lags by up to `prePublish / 2`, consumers should cache the JWKS for less than `½ × prePublish` (12h by default).
 
 The chart creates the required permissions (`rbac.create`): `secrets` get/list/watch/create/update/delete, `leases` create, and get/update on the Lease `<fullname>-key-rotation` only. Kubernetes RBAC can't restrict access by label, so the secret permissions cover **every** secret in the namespace. **Install the chart into a dedicated namespace** that holds nothing else. With `serviceAccount.create=false`, `serviceAccount.name` must be set; the chart refuses to bind the Role to the namespace's `default` ServiceAccount. Key secrets are not removed by `helm uninstall`; delete them via the label above if needed.
 
@@ -347,6 +349,8 @@ curl -sLo aws_auth_jwt_client https://github.com/woehrl01/aws-auth-jwt/releases/
 chmod +x aws_auth_jwt_client
 ./aws_auth_jwt_client --addr https://auth.example.com --role my-api --claims someclaim=ABC
 ```
+
+If the server sets `IAM_SERVER_ID`, pass the same value with `--iam-server-id` (or `AWS_AUTH_JWT_IAM_SERVER_ID`).
 
 The token is printed to stdout, so it's easy to use in scripts:
 
@@ -393,7 +397,7 @@ Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request 
 | Metric                                            | Type      | Description                         |
 | ------------------------------------------------- | --------- | ----------------------------------- |
 | `aws_auth_jwt_login_requests_total`               | counter   | All login attempts                  |
-| `aws_auth_jwt_successful_login_total`             | counter   | Tokens issued (by audience)         |
+| `aws_auth_jwt_successful_login_total`             | counter   | Tokens issued (by audience; after 50 distinct audiences, further ones are counted as `_other`) |
 | `aws_auth_jwt_failed_login_total`                 | counter   | Rejected logins                     |
 | `aws_auth_jwt_jwks_total`                         | counter   | JWKS requests                       |
 | `aws_auth_jwt_policy_evaluation_duration_seconds` | histogram | OPA policy evaluation latency       |
