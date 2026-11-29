@@ -16,7 +16,7 @@ type AccessValidatior struct {
 }
 
 type validator interface {
-	HasAccess(requestData map[string]interface{}, upstreamResponse *UpstreamResponseSuccess) ValidatorResult
+	HasAccess(requestData map[string]interface{}, audience string, upstreamResponse *UpstreamResponseSuccess) ValidatorResult
 }
 
 type ValidatorResult struct {
@@ -48,9 +48,12 @@ func NewAccessValidatorInternal(moduleLoader func(r *rego.Rego)) *AccessValidati
 	ctx := context.Background()
 
 	query, err := rego.New(
+		// allow and claims are evaluated independently: a policy without (or with an
+		// undefined) claims rule only means "no additional claims" and must not deny.
+		// The comprehension collects claims into an array that is empty when undefined.
 		rego.Query(`
-		allow = data.awsauthjwt.authz.allow; 
-		claims = data.awsauthjwt.authz.claims
+		allow = data.awsauthjwt.authz.allow
+		claims = [c | c := data.awsauthjwt.authz.claims]
 		`),
 		moduleLoader,
 		rego.EnablePrintStatements(settings.getLogLevel() == log.DebugLevel),
@@ -91,20 +94,19 @@ func NewAccessValidatorFromFile(filePath string) *AccessValidatior {
 }
 
 func NewAccessValidatorFromDefault() *AccessValidatior {
-	log.Infoln("Loaded default rego policy")
+	log.Warn("No OPA policy configured, the built-in default policy denies every login")
 
 	return NewAccessValidatorInternal(rego.Module("awsauthjwt.rego", `
 	package awsauthjwt.authz
 
-	default allow := true
-	default claims := {}
+	default allow := false
 	`))
 }
 
-func (v *AccessValidatior) HasAccess(requestData map[string]interface{}, upstreamResponse *UpstreamResponseSuccess) ValidatorResult {
-	defer measureTime(policyEvaluationDuration)
+func (v *AccessValidatior) HasAccess(requestData map[string]interface{}, audience string, upstreamResponse *UpstreamResponseSuccess) ValidatorResult {
+	defer measureTime(policyEvaluationDuration)()
 
-	input := buildValidationInput(requestData, upstreamResponse)
+	input := buildValidationInput(requestData, audience, upstreamResponse)
 
 	results, err := v.rego.Eval(v.context, rego.EvalInput(input))
 
@@ -117,7 +119,7 @@ func (v *AccessValidatior) HasAccess(requestData map[string]interface{}, upstrea
 	} else if !allowResult {
 		log.Debug("Access denied by policy")
 		return Deny()
-	} else if additionalClaimsResult, ok := results[0].Bindings["claims"].(map[string]interface{}); ok {
+	} else if additionalClaimsResult, ok := firstClaims(results[0].Bindings["claims"]); ok {
 		log.Debugf("Access allowed by policy, additional claims: %v", additionalClaimsResult)
 		return Allow(additionalClaimsResult)
 	} else {
@@ -126,7 +128,20 @@ func (v *AccessValidatior) HasAccess(requestData map[string]interface{}, upstrea
 	}
 }
 
-func buildValidationInput(requestData map[string]interface{}, upstreamResponse *UpstreamResponseSuccess) map[string]interface{} {
+// firstClaims extracts the claims object from the claims binding of the query, which
+// is an array holding the value of the claims rule, or empty if the rule is undefined.
+func firstClaims(binding interface{}) (map[string]interface{}, bool) {
+	values, ok := binding.([]interface{})
+	if !ok || len(values) == 0 {
+		return nil, false
+	}
+	claims, ok := values[0].(map[string]interface{})
+	return claims, ok
+}
+
+// buildValidationInput builds the policy input. audience is the effective audience,
+// i.e. the value the token's aud claim will have.
+func buildValidationInput(requestData map[string]interface{}, audience string, upstreamResponse *UpstreamResponseSuccess) map[string]interface{} {
 	inputRequested := map[string]interface{}{}
 	for key, value := range requestData {
 		switch key {
@@ -138,6 +153,7 @@ func buildValidationInput(requestData map[string]interface{}, upstreamResponse *
 	}
 
 	input := map[string]interface{}{
+		"audience":  audience,
 		"requested": inputRequested,
 		"sts": map[string]interface{}{
 			"arn":        upstreamResponse.RoleArn,

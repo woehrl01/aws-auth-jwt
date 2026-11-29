@@ -1,23 +1,20 @@
 package main
 
 import (
-	"bytes"
-	"context"
 	"testing"
 
 	"github.com/open-policy-agent/opa/v1/rego"
-	log "github.com/sirupsen/logrus"
 )
 
 func TestAccessValidatior_HasAccess(t *testing.T) {
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
+	captureLogs(t)
 
 	testCases := []struct {
 		name string
 		// The input data for the rego query
 		rule        string
 		requestData map[string]interface{}
+		audience    string
 		// The expected result
 		expectedResult bool
 		expectedClaims map[string]interface{}
@@ -116,20 +113,78 @@ func TestAccessValidatior_HasAccess(t *testing.T) {
 			expectedResult: false,
 			expectedClaims: map[string]interface{}{},
 		},
+		{
+			name: "Allow without claims rule",
+			rule: `
+				allow = true
+			`,
+			expectedResult: true,
+			expectedClaims: map[string]interface{}{},
+		},
+		{
+			name: "Allow with undefined claims",
+			rule: `
+				allow = true
+				claims = {"foo": "bar"} if { input.requested.foo == "nope" }
+			`,
+			requestData:    map[string]interface{}{"foo": "bar"},
+			expectedResult: true,
+			expectedClaims: map[string]interface{}{},
+		},
+		{
+			name: "Undefined allow",
+			rule: `
+				allow if { input.requested.foo == "nope" }
+				claims = {"foo": "bar"}
+			`,
+			requestData:    map[string]interface{}{"foo": "bar"},
+			expectedResult: false,
+			expectedClaims: map[string]interface{}{},
+		},
+		{
+			name: "Evaluation error denies",
+			rule: `
+				allow = true
+				allow = false
+			`,
+			expectedResult: false,
+			expectedClaims: map[string]interface{}{},
+		},
+		{
+			name: "Allow based on effective audience",
+			rule: `
+				allow if { input.audience == "my-audience" }
+				claims = {"aud_seen": input.audience}
+			`,
+			requestData:    map[string]interface{}{"role": "my-audience"},
+			audience:       "my-audience",
+			expectedResult: true,
+			expectedClaims: map[string]interface{}{"aud_seen": "my-audience"},
+		},
+		{
+			name: "Deny based on effective audience",
+			rule: `
+				allow if { input.audience == "my-audience" }
+			`,
+			audience:       "other",
+			expectedResult: false,
+			expectedClaims: map[string]interface{}{},
+		},
+		{
+			name: "Signed request is not part of the input",
+			rule: `
+				allow if { not input.requested.iam_request_headers; input.sts.account_id == "123456789012" }
+			`,
+			requestData:    map[string]interface{}{"iam_request_headers": "secret"},
+			expectedResult: true,
+			expectedClaims: map[string]interface{}{},
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 
-			rule, _ := rego.New(
-				rego.Query("allow = data.test.allow; claims = data.test.claims"),
-				rego.Module("test.rego", "package test\n"+tc.rule+"\n"),
-			).PrepareForEval(context.TODO())
-
-			v := &AccessValidatior{
-				context: context.Background(),
-				rego:    &rule,
-			}
+			v := NewAccessValidatorInternal(rego.Module("test.rego", "package awsauthjwt.authz\n"+tc.rule+"\n"))
 
 			requestData := tc.requestData
 			upstreamResponse := &UpstreamResponseSuccess{
@@ -137,7 +192,7 @@ func TestAccessValidatior_HasAccess(t *testing.T) {
 				AccountId: "123456789012",
 				UserId:    "AIDAJQABLZS4A3QDU576Q",
 			}
-			result := v.HasAccess(requestData, upstreamResponse)
+			result := v.HasAccess(requestData, tc.audience, upstreamResponse)
 			if result.Allowed != tc.expectedResult {
 				t.Errorf("Unexpected result: %v", result)
 			}
@@ -151,5 +206,18 @@ func TestAccessValidatior_HasAccess(t *testing.T) {
 			}
 		})
 	}
+}
 
+func TestDefaultPolicyDeniesEverything(t *testing.T) {
+	captureLogs(t)
+
+	v := NewAccessValidatorFromDefault()
+	result := v.HasAccess(map[string]interface{}{"role": "generic"}, "generic", &UpstreamResponseSuccess{
+		RoleArn:   "arn:aws:iam::123456789012:role/role-name",
+		AccountId: "123456789012",
+		UserId:    "AIDAJQABLZS4A3QDU576Q",
+	})
+	if result.Allowed {
+		t.Errorf("default policy must deny")
+	}
 }
