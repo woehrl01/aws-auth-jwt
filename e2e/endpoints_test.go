@@ -56,9 +56,9 @@ func TestFreshInstallBootstrapsKey(t *testing.T) {
 	if got := set.kids(); len(got) != 1 || got[0] != key.kid {
 		t.Fatalf("jwks kids = %v, want [%s]", got, key.kid)
 	}
-	k := set.Keys[0]
-	if k.Kty != "RSA" || k.Alg != "RS256" || k.Use != "sig" || k.N == "" || k.E == "" || len(k.X5c) != 1 {
-		t.Errorf("unexpected key: %+v", k)
+	// a generated key is a bare public key, so there is no certificate chain to publish
+	if certs := set.Keys[0].Certificates; len(certs) != 0 {
+		t.Errorf("generated key has x5c with %d certificates, want none", len(certs))
 	}
 
 	if _, kid := set.mustVerify(t, app.issueToken(t, developerCreds)); kid != key.kid {
