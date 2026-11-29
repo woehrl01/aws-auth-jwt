@@ -36,6 +36,8 @@
 <span>|</span>
 <a href="#local-development">Local development</a>
 <span>|</span>
+<a href="#testing">Testing</a>
+<span>|</span>
 <a href="#prior-art">Prior art</a>
 <span>|</span>
 <a href="#disclaimer">Disclaimer</a>
@@ -364,6 +366,21 @@ make client         # request a token from the local server
 make jwks           # fetch the JWKS
 make test           # run the test suite
 ```
+
+## Testing
+
+```bash
+make test           # unit tests
+make e2e            # end-to-end tests in a kind cluster
+```
+
+The end-to-end suite in [`e2e/`](e2e/) installs the chart into a [kind](https://kind.sigs.k8s.io/) cluster, with [floci](https://github.com/floci-io/floci) emulating AWS STS and IAM. The service is not reconfigured for it: the cluster DNS points `sts.amazonaws.com` at a TLS proxy in front of floci. The suite covers:
+
+- logins with IAM roles and users, OPA policies and claims, and rejected or forged requests, with every token verified against the JWKS
+- the key lifecycle with two replicas: bootstrap, pre-publishing, activation and cleanup
+- the migration from the last release with a cert-manager issued key (`helm upgrade` with unchanged values)
+
+It needs `docker`, `kind`, `kubectl`, `helm` and the git tags (`git fetch --tags`). Set `E2E_KEEP_CLUSTER=true E2E_REUSE_CLUSTER=true` to keep the cluster between runs, and `E2E_LEGACY_REF` to migrate from a different release.
 
 ## Prior art
 
