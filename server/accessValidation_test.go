@@ -5,7 +5,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/open-policy-agent/opa/rego"
+	"github.com/open-policy-agent/opa/v1/rego"
 	log "github.com/sirupsen/logrus"
 )
 

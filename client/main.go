@@ -2,22 +2,25 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
-	"os"
+	"net/http"
 	"strings"
+	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/hashicorp/go-hclog"
-	"github.com/hashicorp/go-secure-stdlib/awsutil"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	vault "github.com/hashicorp/vault/api"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 )
 
-// see: https://github.com/hashicorp/go-secure-stdlib/blob/main/awsutil/generate_credentials.go#L256-L301
+// see: generateLoginData below (port of https://github.com/hashicorp/go-secure-stdlib/blob/main/awsutil/generate_credentials.go GenerateLoginData to AWS SDK v2)
 // In case of not using golang you have to implement the following logic:
 // - get the credentials from the environment (using the AWS SDK)
 // - generate the payload for the login request
@@ -63,13 +66,12 @@ func doLogin(ctx context.Context, config *Config) (string, error) {
 		return "", err
 	}
 
-	
 	return authInfo.Auth.ClientToken, nil
 }
 
 type Config struct {
-	Addr string `mapstructure:"addr"`
-	Role string `mapstructure:"role"`
+	Addr   string   `mapstructure:"addr"`
+	Role   string   `mapstructure:"role"`
 	Claims []string `mapstructure:"claims"`
 }
 
@@ -93,76 +95,52 @@ func main() {
 	fmt.Println(token)
 }
 
+// stsEndpoint is the global STS endpoint. The server's vault aws auth backend forwards the
+// signed request there by default, so the request must be signed for this host.
+const (
+	stsEndpoint  = "https://sts.amazonaws.com/"
+	stsRegion    = "us-east-1"
+	stsLoginBody = "Action=GetCallerIdentity&Version=2011-06-15"
+)
+
 func awsLoginPrep(ctx context.Context) (map[string]interface{}, error) {
-	logger := hclog.Default()
-
-	const region = "us-east-1"
-	creds, err := awsCredentialsFromSession(region)
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(stsRegion))
 	if err != nil {
-		creds, err = awsCredentilasFromEnv(logger)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return awsutil.GenerateLoginData(creds, "", region, logger)
-}
-
-func awsCredentialsFromSession(region string) (*credentials.Credentials, error) {
-	session, err := session.NewSessionWithOptions(session.Options{
-		SharedConfigState: session.SharedConfigEnable,
-		Config: aws.Config{
-			Region: aws.String(region),
-		},
-	})
-
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to load AWS config: %w", err)
 	}
 
-	creds := session.Config.Credentials
-	if creds == nil {
-		return nil, fmt.Errorf("could not get credentials from session")
-	}
-
-	_, err = creds.Get()
+	creds, err := cfg.Credentials.Retrieve(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve credentials from credential chain: %w", err)
 	}
 
-	return creds, nil
+	return generateLoginData(ctx, creds, time.Now())
 }
 
-func awsCredentilasFromEnv(logger hclog.Logger) (*credentials.Credentials, error) {
-	credsConfig := awsutil.CredentialsConfig{
-		AccessKey:    os.Getenv("AWS_ACCESS_KEY_ID"),
-		SecretKey:    os.Getenv("AWS_SECRET_ACCESS_KEY"),
-		SessionToken: os.Getenv("AWS_SESSION_TOKEN"),
-		Logger:       logger,
+// generateLoginData builds a signed (but not executed) STS GetCallerIdentity request and
+// returns its parts in the format expected by the vault aws auth login endpoint.
+func generateLoginData(ctx context.Context, creds aws.Credentials, signingTime time.Time) (map[string]interface{}, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, stsEndpoint, strings.NewReader(stsLoginBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+
+	payloadHash := sha256.Sum256([]byte(stsLoginBody))
+	signer := v4.NewSigner()
+	if err := signer.SignHTTP(ctx, creds, req, hex.EncodeToString(payloadHash[:]), "sts", stsRegion, signingTime); err != nil {
+		return nil, fmt.Errorf("failed to sign STS request: %w", err)
 	}
 
-	// the env vars above will take precedence if they are set, as
-	// they will be added to the ChainProvider stack first
-	var hasCredsFile bool
-	credsFilePath := os.Getenv("AWS_SHARED_CREDENTIALS_FILE")
-	if credsFilePath != "" {
-		hasCredsFile = true
-		credsConfig.Filename = credsFilePath
-	}
-
-	creds, err := credsConfig.GenerateCredentialChain(awsutil.WithSharedCredentials(hasCredsFile))
+	headersJson, err := json.Marshal(req.Header)
 	if err != nil {
 		return nil, err
 	}
 
-	if creds == nil {
-		return nil, fmt.Errorf("could not compile valid credential providers from static config, environment, shared, or instance metadata")
-	}
-
-	_, err = creds.Get()
-	if err != nil {
-		return nil, fmt.Errorf("failed to retrieve credentials from credential chain: %w", err)
-	}
-
-	return creds, nil
-
+	return map[string]interface{}{
+		"iam_http_request_method": req.Method,
+		"iam_request_url":         base64.StdEncoding.EncodeToString([]byte(req.URL.String())),
+		"iam_request_headers":     base64.StdEncoding.EncodeToString(headersJson),
+		"iam_request_body":        base64.StdEncoding.EncodeToString([]byte(stsLoginBody)),
+	}, nil
 }
