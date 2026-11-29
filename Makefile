@@ -1,4 +1,4 @@
-.PHONY: all server client jwks
+.PHONY: all server client jwks test e2e
 
 server:
 	@echo "Starting server..."
@@ -27,3 +27,7 @@ test:
 deps:
 	@echo "Install dependencies..."
 	@go mod download
+
+e2e:
+	@echo "Run e2e tests (kind)..."
+	@go test -tags e2e -v -count=1 -timeout 40m ./e2e/

@@ -1,0 +1,344 @@
+//go:build e2e
+
+package e2e
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go/aws/session"
+	"github.com/aws/aws-sdk-go/service/iam"
+	"github.com/aws/aws-sdk-go/service/sts"
+)
+
+const stsHost = "sts.amazonaws.com"
+
+// setupFakeAWS deploys floci with a TLS proxy for STS and points
+// sts.amazonaws.com at it via CoreDNS.
+func setupFakeAWS(ctx context.Context) error {
+	caPEM, certPEM, keyPEM, err := newServingCert(stsHost)
+	if err != nil {
+		return err
+	}
+	stsCA = caPEM
+	if err := deployFloci(ctx, certPEM, keyPEM); err != nil {
+		return err
+	}
+	return rewriteSTSDNS(ctx)
+}
+
+func deployFloci(ctx context.Context, certPEM, keyPEM []byte) error {
+	b64 := base64.StdEncoding.EncodeToString
+	manifest := fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sts-proxy-tls
+  namespace: %[1]s
+type: kubernetes.io/tls
+data:
+  tls.crt: %[6]s
+  tls.key: %[7]s
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sts-proxy
+  namespace: %[1]s
+data:
+  default.conf: |
+    server {
+      listen 8443 ssl;
+      ssl_certificate     /etc/nginx/tls/tls.crt;
+      ssl_certificate_key /etc/nginx/tls/tls.key;
+      location / {
+        rewrite ^/+(.*)$ /$1 break;
+        proxy_pass http://127.0.0.1:4566;
+        proxy_set_header Host $http_host;
+        proxy_hide_header Content-Type;
+        add_header Content-Type text/xml always;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: floci
+  namespace: %[1]s
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: floci}
+  template:
+    metadata:
+      labels: {app: floci}
+      annotations:
+        # start from an empty floci state when reusing a cluster
+        e2e/deployed-at: %[8]q
+    spec:
+      # The "floci" Service would otherwise inject FLOCI_PORT=tcp://..., which floci reads as its own config.
+      enableServiceLinks: false
+      containers:
+        - name: floci
+          image: %[2]s
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: FLOCI_DEFAULT_ACCOUNT_ID, value: "%[3]s"}
+            - {name: FLOCI_DEFAULT_REGION, value: "%[4]s"}
+            # Verify SigV4 signatures, so forged or tampered login requests are rejected like on AWS.
+            - {name: FLOCI_AUTH_VALIDATE_SIGNATURES, value: "true"}
+          ports:
+            - {name: http, containerPort: 4566}
+          readinessProbe:
+            httpGet: {path: /_floci/health, port: http}
+        # Serves https://sts.amazonaws.com for aws-auth-jwt and adapts two floci/AWS
+        # differences for the STS calls made by Vault's AWS auth backend:
+        # - Vault only accepts "Content-Type: text/xml" (as sent by AWS), floci answers "application/xml".
+        # - Vault requests "https://sts.amazonaws.com//", which AWS accepts but floci rejects with 400.
+        # Everything else, including the signed Host header, is passed through untouched.
+        - name: sts-proxy
+          image: %[5]s
+          imagePullPolicy: IfNotPresent
+          ports:
+            - {name: https, containerPort: 8443}
+          readinessProbe:
+            tcpSocket: {port: https}
+          volumeMounts:
+            - {name: config, mountPath: /etc/nginx/conf.d}
+            - {name: tls, mountPath: /etc/nginx/tls}
+      volumes:
+        - {name: config, configMap: {name: sts-proxy}}
+        - {name: tls, secret: {secretName: sts-proxy-tls}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: floci
+  namespace: %[1]s
+spec:
+  selector: {app: floci}
+  ports:
+    - {name: http, port: 4566, targetPort: http}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sts
+  namespace: %[1]s
+spec:
+  selector: {app: floci}
+  ports:
+    - {name: https, port: 443, targetPort: https}
+`, flociNamespace, flociImage, accountID, awsRegion, stsProxyImage,
+		b64(certPEM), b64(keyPEM), time.Now().UTC().Format(time.RFC3339Nano))
+
+	logf("deploying floci and the STS proxy")
+	if err := k.apply(ctx, manifest); err != nil {
+		return err
+	}
+	return k.run(ctx, "kubectl", "-n", flociNamespace, "rollout", "status", "deployment/floci", "--timeout", "180s")
+}
+
+// rewriteSTSDNS makes the cluster DNS resolve sts.amazonaws.com to the STS proxy service.
+func rewriteSTSDNS(ctx context.Context) error {
+	corefile, err := k.output(ctx, "kubectl", "-n", "kube-system", "get", "configmap", "coredns", "-o", "jsonpath={.data.Corefile}")
+	if err != nil {
+		return err
+	}
+	if strings.Contains(corefile, stsHost) {
+		return nil
+	}
+	svc := fmt.Sprintf("sts.%s.svc.cluster.local", flociNamespace)
+	rule := fmt.Sprintf(".:53 {\n    rewrite stop {\n        name exact %[1]s %[2]s\n        answer name %[2]s %[1]s\n    }", stsHost, svc)
+	if !strings.Contains(corefile, ".:53 {") {
+		return fmt.Errorf("unexpected Corefile:\n%s", corefile)
+	}
+	patch, err := json.Marshal(map[string]any{"data": map[string]string{"Corefile": strings.Replace(corefile, ".:53 {", rule, 1)}})
+	if err != nil {
+		return err
+	}
+	logf("rewriting %s to %s in CoreDNS", stsHost, svc)
+	if err := k.run(ctx, "kubectl", "-n", "kube-system", "patch", "configmap", "coredns", "--type", "merge", "-p", string(patch)); err != nil {
+		return err
+	}
+	if err := k.run(ctx, "kubectl", "-n", "kube-system", "rollout", "restart", "deployment/coredns"); err != nil {
+		return err
+	}
+	return k.run(ctx, "kubectl", "-n", "kube-system", "rollout", "status", "deployment/coredns", "--timeout", "120s")
+}
+
+// newServingCert creates a CA and a certificate for host signed by it.
+func newServingCert(host string) (caPEM, certPEM, keyPEM []byte, err error) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "aws-auth-jwt e2e CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: host},
+		DNSNames:     []string{host},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, caCert, &key.PublicKey, caKey)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), nil
+}
+
+// provisionIdentities creates the IAM roles and users in floci that the test
+// cases log in with, and obtains credentials for them.
+func provisionIdentities(flociURL string) error {
+	logf("provisioning IAM identities in floci")
+	sess, err := session.NewSession(&aws.Config{
+		Region:      aws.String(awsRegion),
+		Endpoint:    aws.String(flociURL),
+		Credentials: credentials.NewStaticCredentials("test", "test", ""),
+	})
+	if err != nil {
+		return err
+	}
+	iamClient := iam.New(sess)
+	stsClient := sts.New(sess)
+
+	trustPolicy := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::%s:root"},"Action":"sts:AssumeRole"}]}`, accountID)
+	assume := func(roleName string) (*credentials.Credentials, error) {
+		role, err := iamClient.CreateRole(&iam.CreateRoleInput{
+			RoleName:                 aws.String(roleName),
+			AssumeRolePolicyDocument: aws.String(trustPolicy),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("create role %s: %w", roleName, err)
+		}
+		out, err := stsClient.AssumeRole(&sts.AssumeRoleInput{
+			RoleArn:         role.Role.Arn,
+			RoleSessionName: aws.String("e2e-session"),
+			DurationSeconds: aws.Int64(3600),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("assume role %s: %w", roleName, err)
+		}
+		c := out.Credentials
+		return credentials.NewStaticCredentials(*c.AccessKeyId, *c.SecretAccessKey, *c.SessionToken), nil
+	}
+
+	if adminCreds, err = assume("admin"); err != nil {
+		return err
+	}
+	if untrustedCreds, err = assume("untrusted"); err != nil {
+		return err
+	}
+
+	if _, err := iamClient.CreateUser(&iam.CreateUserInput{UserName: aws.String("developer")}); err != nil {
+		return fmt.Errorf("create user: %w", err)
+	}
+	key, err := iamClient.CreateAccessKey(&iam.CreateAccessKeyInput{UserName: aws.String("developer")})
+	if err != nil {
+		return fmt.Errorf("create access key: %w", err)
+	}
+	developerAccessKeyID = *key.AccessKey.AccessKeyId
+	developerCreds = credentials.NewStaticCredentials(developerAccessKeyID, *key.AccessKey.SecretAccessKey, "")
+	return nil
+}
+
+// prepareNamespace creates a namespace for a release, including the CA bundle
+// that makes the pods trust the STS proxy.
+func prepareNamespace(ctx context.Context, ns string) error {
+	caFile := filepath.Join(workDir, ns+"-ca.crt")
+	if err := os.WriteFile(caFile, stsCA, 0o600); err != nil {
+		return err
+	}
+	nsYAML, err := k.output(ctx, "kubectl", "create", "namespace", ns, "--dry-run=client", "-o", "yaml")
+	if err != nil {
+		return err
+	}
+	cmYAML, err := k.output(ctx, "kubectl", "-n", ns, "create", "configmap", "sts-ca", "--from-file=ca.crt="+caFile, "--dry-run=client", "-o", "yaml")
+	if err != nil {
+		return err
+	}
+	return k.apply(ctx, nsYAML+"\n---\n"+cmYAML)
+}
+
+// releaseValues returns the Helm values shared by every release. They work
+// with the current chart as well as with the legacy chart of the migration test.
+func releaseValues(imageTag string, replicas int) map[string]any {
+	return map[string]any{
+		"replicaCount": replicas,
+		"image":        map[string]any{"repository": serverImageRepo, "tag": imageTag, "pullPolicy": "Never"},
+		"jwt":          map[string]any{"issuer": issuer, "tokenExpirationDuration": tokenTTL.String()},
+		"logLevel":     "debug",
+		"env":          map[string]any{"SSL_CERT_FILE": "/etc/sts-ca/ca.crt"},
+		"additionalVolumes": []any{
+			map[string]any{"name": "sts-ca", "configMap": map[string]any{"name": "sts-ca"}},
+		},
+		"additionalVolumeMounts": []any{
+			map[string]any{"name": "sts-ca", "mountPath": "/etc/sts-ca", "readOnly": true},
+		},
+		"opa": map[string]any{"policyInline": policy},
+	}
+}
+
+// installRelease installs or upgrades the release in ns and waits until it is ready.
+func installRelease(ctx context.Context, ns, chartDir string, values map[string]any) error {
+	data, err := json.Marshal(values) // JSON is valid YAML
+	if err != nil {
+		return err
+	}
+	file := filepath.Join(workDir, fmt.Sprintf("%s-values-%d.yaml", ns, time.Now().UnixNano()))
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		return err
+	}
+	return k.run(ctx, "helm", "upgrade", "--install", releaseName, chartDir,
+		"--namespace", ns, "--values", file, "--wait", "--timeout", "240s")
+}

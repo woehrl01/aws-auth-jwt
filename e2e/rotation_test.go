@@ -1,0 +1,175 @@
+//go:build e2e
+
+package e2e
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestKeyRotation runs two replicas and walks through the whole key
+// lifecycle: bootstrap, pre-publishing, activation and cleanup.
+//
+// Pre-publishing happens for real: with interval 61m and prePublish 1h (the
+// minimum) the leader creates the next key about a minute after bootstrap.
+// Activation and cleanup are hours away by design, so the test moves the
+// key's active-at annotation into the past instead of waiting. Everything
+// else (leader election, informers, JWKS, signing) is the real thing.
+func TestKeyRotation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const ns = "aws-auth-jwt-rotation"
+
+	setupReleaseNamespace(t, ns)
+	values := releaseValues(serverImageTag, 2)
+	values["keyRotation"] = map[string]any{"interval": "61m", "prePublish": "1h", "retentionGrace": "1m"}
+	if err := installRelease(ctx, ns, filepath.Join(repoRoot, "chart"), values); err != nil {
+		t.Fatal(err)
+	}
+	pods := forwardPods(t, ns, 2)
+
+	// Bootstrap: two replicas, one leader, exactly one key.
+	k1 := waitForKeys(t, ns, 1, time.Minute)[0]
+	eventually(t, time.Minute, "exactly one leader", func() error {
+		var leaders []string
+		for pod, tg := range pods {
+			resp, err := tg.request(t, http.MethodGet, "/metrics", "", nil)
+			if err != nil {
+				return err
+			}
+			if strings.Contains(string(resp.body), "\naws_auth_jwt_key_rotation_leader 1\n") {
+				leaders = append(leaders, pod)
+			}
+		}
+		if len(leaders) != 1 {
+			return fmt.Errorf("leaders: %v", leaders)
+		}
+		return nil
+	})
+	assertAllPods(t, pods, []string{k1.kid}, k1.kid)
+	tokenK1 := pods[firstPod(pods)].issueToken(t, adminCreds)
+
+	// Pre-publish: the next key is published right away, but not yet used for signing.
+	t.Log("waiting for the leader to pre-publish the next key")
+	keys := waitForKeys(t, ns, 2, 4*time.Minute)
+	k2 := keys[1]
+	if until := time.Until(k2.activeAt); until < 50*time.Minute || until > 61*time.Minute {
+		t.Errorf("new key activates in %s, want ~1h (prePublish)", until)
+	}
+	assertAllPods(t, pods, []string{k2.kid, k1.kid}, k1.kid)
+
+	// Activation: all replicas switch to the new key, the old one stays published.
+	t.Log("activating the pre-published key")
+	setActiveAt(t, ns, k2.name, time.Now().Add(-time.Second))
+	assertAllPods(t, pods, []string{k2.kid, k1.kid}, k2.kid)
+	for pod, tg := range pods {
+		if _, _, err := tg.jwks(t).verify(tokenK1); err != nil {
+			t.Errorf("%s: token signed before the rotation is no longer valid: %v", pod, err)
+		}
+	}
+
+	// Cleanup: once the new key has been active for longer than the token
+	// lifetime plus retentionGrace, the leader deletes the retired key.
+	// Keys are ordered by activation, so k1 has to move back further than k2.
+	t.Log("moving the activation into the past to trigger cleanup")
+	activated := time.Now().Add(-(tokenTTL + 10*time.Minute))
+	setActiveAt(t, ns, k1.name, activated.Add(-time.Hour))
+	setActiveAt(t, ns, k2.name, activated)
+	eventually(t, 3*time.Minute, "retired key secret to be deleted", func() error {
+		keys, err := keySecrets(ctx, ns)
+		if err != nil {
+			return err
+		}
+		for _, key := range keys {
+			if key.kid == k1.kid {
+				return fmt.Errorf("%s still exists", key.name)
+			}
+		}
+		return nil
+	})
+	for pod, tg := range pods {
+		eventually(t, time.Minute, pod+" to drop the retired key from its JWKS", func() error {
+			set := tg.jwks(t)
+			if set.has(k1.kid) {
+				return fmt.Errorf("jwks still contains %s: %v", k1.kid, set.kids())
+			}
+			if !set.has(k2.kid) {
+				return fmt.Errorf("jwks lacks the current key %s: %v", k2.kid, set.kids())
+			}
+			return nil
+		})
+		if _, kid := tg.jwks(t).mustVerify(t, tg.issueToken(t, developerCreds)); kid != k2.kid {
+			t.Errorf("%s: token signed with kid %q, want %q", pod, kid, k2.kid)
+		}
+		if resp := tg.do(t, http.MethodGet, "/readyz", "", nil); resp.status != http.StatusOK {
+			t.Errorf("%s: /readyz = %d", pod, resp.status)
+		}
+	}
+}
+
+// assertAllPods waits until every pod publishes exactly wantKids (in that
+// order, newest first) and signs new tokens with signingKid.
+func assertAllPods(t *testing.T, pods map[string]target, wantKids []string, signingKid string) {
+	t.Helper()
+	for pod, tg := range pods {
+		eventually(t, time.Minute, fmt.Sprintf("%s to publish %v and sign with %s", pod, wantKids, signingKid), func() error {
+			if resp, err := tg.request(t, http.MethodGet, "/readyz", "", nil); err != nil || resp.status != http.StatusOK {
+				return fmt.Errorf("not ready: %v %d", err, resp.status)
+			}
+			set := tg.jwks(t)
+			if !slices.Equal(set.kids(), wantKids) {
+				return fmt.Errorf("jwks kids = %v", set.kids())
+			}
+			token, err := tg.tryIssueToken(t, developerCreds)
+			if err != nil {
+				return err
+			}
+			_, kid, err := set.verify(token)
+			if err != nil {
+				return err
+			}
+			if kid != signingKid {
+				return fmt.Errorf("signed with %s", kid)
+			}
+			return nil
+		})
+	}
+}
+
+// setActiveAt moves the activation (and creation) time of a key secret.
+func setActiveAt(t *testing.T, ns, secret string, at time.Time) {
+	t.Helper()
+	ts := at.UTC().Format(time.RFC3339)
+	if err := k.run(context.Background(), "kubectl", "-n", ns, "annotate", "secret", secret, "--overwrite",
+		activeAtAnnotation+"="+ts, createdAnnotation+"="+ts); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setupReleaseNamespace prepares ns and dumps its state if the test fails.
+func setupReleaseNamespace(t *testing.T, ns string) {
+	t.Helper()
+	if err := prepareNamespace(context.Background(), ns); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			k.diagnostics(ns)
+		}
+	})
+}
+
+func firstPod(pods map[string]target) string {
+	var names []string
+	for name := range pods {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names[0]
+}
