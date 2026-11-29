@@ -36,6 +36,8 @@
 <span>|</span>
 <a href="#local-development">Local development</a>
 <span>|</span>
+<a href="#testing">Testing</a>
+<span>|</span>
 <a href="#prior-art">Prior art</a>
 <span>|</span>
 <a href="#disclaimer">Disclaimer</a>
