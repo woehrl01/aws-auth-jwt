@@ -4,8 +4,6 @@ metadata:
   name: {{ include "aws-auth-jwt.fullname" . }}
   labels:
     {{- include "aws-auth-jwt.labels" . | nindent 4 }}
-  annotations:
-    checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
 spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
@@ -18,10 +16,9 @@ spec:
       {{- include "aws-auth-jwt.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
       annotations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- $checksum := dict "checksum/config" (include (print $.Template.BasePath "/configmap.yaml") . | sha256sum) }}
+        {{- merge $checksum (.Values.podAnnotations | default dict) | toYaml | nindent 8 }}
       labels:
         {{- include "aws-auth-jwt.selectorLabels" . | nindent 8 }}
     spec:
