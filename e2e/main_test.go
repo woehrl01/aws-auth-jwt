@@ -64,7 +64,8 @@ const (
 	createdAnnotation  = "aws-auth-jwt.woehrl01.github.io/created-at"
 )
 
-// policy is the OPA policy deployed with every release.
+// policy is the OPA policy deployed with every release. It is valid for the
+// current and the legacy server; input.audience is undefined on the latter.
 const policy = `package awsauthjwt.authz
 
 import future.keywords.if
@@ -79,6 +80,8 @@ allow if {
 
 untrusted if endswith(input.sts.arn, ":role/untrusted")
 
+untrusted if input.audience == "forbidden-audience"
+
 claims["admin"] := true if {
 	input.sts.arn == "arn:aws:iam::` + accountID + `:role/admin"
 }
@@ -87,8 +90,25 @@ claims["customerid"] := 1234 if {
 	input.requested.role == "awesome-role"
 }
 
+# written against the effective audience, i.e. the aud of the issued token
+claims["audience_customerid"] := 5678 if {
+	input.audience == "awesome-role"
+}
+
 claims["someclaim"] := val if {
 	val := input.requested.someclaim
+}
+
+# tries to override claims set by the server, which must be ignored
+reserved := {"sub", "iss", "aud", "azp", "kid", "iat", "nbf"}
+
+claims[name] := "injected" if {
+	input.requested.inject_reserved == true
+	some name in reserved
+}
+
+claims["exp"] := 1 if {
+	input.requested.inject_reserved == true
 }
 `
 
