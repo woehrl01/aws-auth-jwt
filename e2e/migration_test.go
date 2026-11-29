@@ -37,7 +37,7 @@ const (
 func TestMigration(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	const ns = "aws-auth-jwt-migration"
+	const ns = migrationNamespace
 
 	legacyChart, legacyTag := buildLegacyRelease(t)
 	installCertManager(t)

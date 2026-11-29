@@ -16,22 +16,29 @@ import (
 // TestKeyRotation runs two replicas and walks through the whole key
 // lifecycle: bootstrap, pre-publishing, activation and cleanup.
 //
-// Pre-publishing happens for real: with interval 61m and prePublish 1h (the
-// minimum) the leader creates the next key about a minute after bootstrap.
+// Pre-publishing happens for real: the release is installed with interval 3h,
+// so bootstrap can be verified without the next key appearing, then upgraded
+// to interval 61m with prePublish 1h (the minimum), which makes the leader
+// create the next key about a minute after the first one became active.
 // Activation and cleanup are hours away by design, so the test moves the
 // key's active-at annotation into the past instead of waiting. Everything
 // else (leader election, informers, JWKS, signing) is the real thing.
 func TestKeyRotation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	const ns = "aws-auth-jwt-rotation"
+	const ns = rotationNamespace
 
 	setupReleaseNamespace(t, ns)
-	values := releaseValues(serverImageTag, 2)
-	values["keyRotation"] = map[string]any{"interval": "61m", "prePublish": "1h", "retentionGrace": "1m"}
-	if err := installRelease(ctx, ns, filepath.Join(repoRoot, "chart"), values); err != nil {
-		t.Fatal(err)
+	install := func(interval string) {
+		t.Helper()
+		values := releaseValues(serverImageTag, 2)
+		values["keyRotation"] = map[string]any{"interval": interval, "prePublish": "1h", "retentionGrace": "1m"}
+		if err := installRelease(ctx, ns, filepath.Join(repoRoot, "chart"), values); err != nil {
+			t.Fatal(err)
+		}
 	}
+	// A long interval keeps pre-publishing hours away until bootstrap is verified.
+	install("3h")
 	pods := forwardPods(t, ns, 2)
 
 	// Bootstrap: two replicas, one leader, exactly one key.
@@ -56,7 +63,10 @@ func TestKeyRotation(t *testing.T) {
 	tokenK1 := pods[firstPod(pods)].issueToken(t, adminCreds)
 
 	// Pre-publish: the next key is published right away, but not yet used for signing.
-	t.Log("waiting for the leader to pre-publish the next key")
+	// Shortening the interval to 61m makes it due a minute after k1 became active.
+	t.Log("shortening the interval, waiting for the leader to pre-publish the next key")
+	install("61m")
+	pods = forwardPods(t, ns, 2)
 	keys := waitForKeys(t, ns, 2, 4*time.Minute)
 	k2 := keys[1]
 	if until := time.Until(k2.activeAt); until < 50*time.Minute || until > 61*time.Minute {

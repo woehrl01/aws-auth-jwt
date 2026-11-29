@@ -37,8 +37,11 @@ import (
 
 const (
 	// appNamespace hosts the fresh install used by most tests.
-	appNamespace   = "aws-auth-jwt-e2e"
-	flociNamespace = "floci"
+	appNamespace = "aws-auth-jwt-e2e"
+	// rotationNamespace and migrationNamespace host the releases of TestKeyRotation and TestMigration.
+	rotationNamespace  = "aws-auth-jwt-rotation"
+	migrationNamespace = "aws-auth-jwt-migration"
+	flociNamespace     = "floci"
 	// releaseName contains the chart name, so it is also the chart's fullname in every namespace.
 	releaseName = "aws-auth-jwt"
 
@@ -141,6 +144,9 @@ func run(m *testing.M) int {
 			_ = execCmd(context.Background(), "", nil, nil, "kind", "delete", "cluster", "--name", cluster)
 		}()
 	}
+	if err := resetNamespaces(ctx); err != nil {
+		return fail(err)
+	}
 
 	serverImage := serverImageRepo + ":" + serverImageTag
 	if os.Getenv("E2E_SKIP_BUILD") != "true" {
@@ -176,7 +182,8 @@ func run(m *testing.M) int {
 		k.diagnostics(appNamespace, flociNamespace)
 		return fail(err)
 	}
-	addr, stopApp, err := k.portForward(ctx, appNamespace, "svc/"+releaseName, 8081)
+	// Not bound to the setup deadline: the forward must outlive it while the tests run.
+	addr, stopApp, err := k.portForward(context.Background(), appNamespace, "svc/"+releaseName, 8081)
 	if err != nil {
 		k.diagnostics(appNamespace)
 		return fail(err)
