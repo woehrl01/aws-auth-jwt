@@ -1,7 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -14,9 +17,45 @@ type Settings struct {
 	publicKeyFile           string
 	issuer                  string
 	tokenExpirationDuration time.Duration
+	keyRotation             keyRotationSettings
+}
+
+// keyRotationSettings configures the Kubernetes based signing key rotation.
+type keyRotationSettings struct {
+	// enabled switches from a static key (file / generated) to keys stored as Kubernetes secrets.
+	enabled bool
+	// namespace in which the key secrets and the leader election lease live.
+	namespace string
+	// secretPrefix is used as name prefix for the key secrets and to label them,
+	// so multiple installations can share a namespace.
+	secretPrefix string
+	// interval is how long a key is used for signing before it is replaced.
+	interval time.Duration
+	// prePublish is how long a new key is published in the JWKS before it is used for signing,
+	// so that consumers caching the JWKS learn about it in time.
+	prePublish time.Duration
+	// retentionGrace is how long a retired key stays published after the last token signed with it expired.
+	retentionGrace time.Duration
+	// leaseName is the name of the lease used to elect the instance that creates and deletes keys.
+	leaseName string
+	// identity of this instance for the leader election.
+	identity string
+	// importSecret is the name of a pre-existing secret (e.g. the former mounted
+	// cert-manager secret) whose key pair is imported as the first managed key.
+	// This keeps the key id stable when migrating from mounted keys.
+	importSecret string
+	// importPrivateKey / importPublicKey are the data keys inside importSecret.
+	importPrivateKey string
+	importPublicKey  string
+	// importPrivateKeyFile / importPublicKeyFile are imported if no import secret is
+	// configured (PRIVATE_KEY_FILE / PUBLIC_KEY_FILE of the former setup).
+	importPrivateKeyFile string
+	importPublicKeyFile  string
 }
 
 var settings Settings
+
+const serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
 func initSettings() {
 	settings = Settings{
@@ -26,6 +65,14 @@ func initSettings() {
 		publicKeyFile:           "",
 		issuer:                  "aws-auth-jwt",
 		tokenExpirationDuration: 1 * time.Hour,
+		keyRotation: keyRotationSettings{
+			secretPrefix:     "aws-auth-jwt",
+			interval:         30 * 24 * time.Hour,
+			prePublish:       24 * time.Hour,
+			retentionGrace:   1 * time.Hour,
+			importPrivateKey: "tls.key",
+			importPublicKey:  "tls.crt",
+		},
 	}
 
 	if os.Getenv("LOG_LEVEL") != "" {
@@ -58,6 +105,76 @@ func initSettings() {
 		settings.tokenExpirationDuration, _ = time.ParseDuration(os.Getenv("TOKEN_EXPIRATION_HOURS") + "h")
 	}
 
+	settings.keyRotation.importPrivateKeyFile = settings.privateKeyFile
+	settings.keyRotation.importPublicKeyFile = settings.publicKeyFile
+	initKeyRotationSettings(&settings.keyRotation)
+}
+
+func initKeyRotationSettings(s *keyRotationSettings) {
+	s.enabled, _ = strconv.ParseBool(os.Getenv("KEY_ROTATION_ENABLED"))
+
+	if v := os.Getenv("KEY_ROTATION_SECRET_PREFIX"); v != "" {
+		s.secretPrefix = v
+	}
+	parseDurationEnv("KEY_ROTATION_INTERVAL", &s.interval)
+	parseDurationEnv("KEY_ROTATION_PREPUBLISH", &s.prePublish)
+	parseDurationEnv("KEY_ROTATION_RETENTION_GRACE", &s.retentionGrace)
+
+	s.leaseName = s.secretPrefix + "-key-rotation"
+	if v := os.Getenv("KEY_ROTATION_LEASE_NAME"); v != "" {
+		s.leaseName = v
+	}
+
+	s.importSecret = os.Getenv("KEY_ROTATION_IMPORT_SECRET")
+	if v := os.Getenv("KEY_ROTATION_IMPORT_PRIVATE_KEY"); v != "" {
+		s.importPrivateKey = v
+	}
+	if v := os.Getenv("KEY_ROTATION_IMPORT_PUBLIC_KEY"); v != "" {
+		s.importPublicKey = v
+	}
+
+	s.namespace = os.Getenv("POD_NAMESPACE")
+	if s.namespace == "" {
+		if data, err := os.ReadFile(serviceAccountNamespaceFile); err == nil {
+			s.namespace = strings.TrimSpace(string(data))
+		}
+	}
+
+	s.identity = os.Getenv("POD_NAME")
+	if s.identity == "" {
+		s.identity, _ = os.Hostname()
+	}
+}
+
+func parseDurationEnv(name string, target *time.Duration) {
+	v := os.Getenv(name)
+	if v == "" {
+		return
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		log.Fatalf("invalid duration for %s: %s", name, err)
+	}
+	*target = d
+}
+
+func (s *keyRotationSettings) validate() error {
+	if s.namespace == "" {
+		return fmt.Errorf("namespace could not be determined, set POD_NAMESPACE")
+	}
+	if s.identity == "" {
+		return fmt.Errorf("instance identity could not be determined, set POD_NAME")
+	}
+	if s.interval <= 0 {
+		return fmt.Errorf("KEY_ROTATION_INTERVAL must be positive")
+	}
+	if s.prePublish < 0 || s.prePublish >= s.interval {
+		return fmt.Errorf("KEY_ROTATION_PREPUBLISH must be >= 0 and smaller than KEY_ROTATION_INTERVAL")
+	}
+	if s.retentionGrace < 0 {
+		return fmt.Errorf("KEY_ROTATION_RETENTION_GRACE must be >= 0")
+	}
+	return nil
 }
 
 func (s *Settings) hasCustomPolicy() bool {

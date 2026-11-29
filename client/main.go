@@ -7,8 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -16,8 +16,11 @@ import (
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	vault "github.com/hashicorp/vault/api"
+	log "github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+
+	"woehrl01/aws_auth_jwt/internal/logging"
 )
 
 // see: generateLoginData below (port of https://github.com/hashicorp/go-secure-stdlib/blob/main/awsutil/generate_credentials.go GenerateLoginData to AWS SDK v2)
@@ -81,6 +84,10 @@ func main() {
 	pflag.StringSlice("claims", []string{}, "JWT claims")
 	pflag.Parse()
 	viper.BindPFlags(pflag.CommandLine)
+
+	// logs go to stderr so that stdout only contains the token
+	log.SetOutput(os.Stderr)
+	logging.RedirectAll()
 
 	config := &Config{}
 	if err := viper.Unmarshal(&config); err != nil {

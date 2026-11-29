@@ -7,23 +7,24 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"fmt"
 	"os"
 
 	"github.com/golang-jwt/jwt/v5"
 	log "github.com/sirupsen/logrus"
 )
 
+const rsaKeySize = 2048
+
 func getPrivateKeysFromFile(privateKeyLocation string, publicKeyLocation string) ([]byte, []byte, error) {
 	pemDataPrivate, err := os.ReadFile(privateKeyLocation)
 	if err != nil {
-		log.Error(err)
 		return nil, nil, err
 	}
 	log.Infof("Loaded private key from %s", privateKeyLocation)
 
 	pemDataPublic, err := os.ReadFile(publicKeyLocation)
 	if err != nil {
-		log.Error(err)
 		return nil, nil, err
 	}
 
@@ -34,43 +35,33 @@ func getPrivateKeysFromFile(privateKeyLocation string, publicKeyLocation string)
 func getPrivateKeys() ([]byte, []byte, error) {
 	if settings.hasCustomKeys() {
 		return getPrivateKeysFromFile(settings.privateKeyFile, settings.publicKeyFile)
-	} else {
-		return getPrivateKeysGenerated()
 	}
+	return getPrivateKeysGenerated()
 }
 
+// getPrivateKeysGenerated generates a fresh RSA key pair and returns it PEM encoded.
 func getPrivateKeysGenerated() ([]byte, []byte, error) {
-	// Generate a new private key
-	reader := rand.Reader
-	bitSize := 2048
-
-	key, err := rsa.GenerateKey(reader, bitSize)
+	key, err := rsa.GenerateKey(rand.Reader, rsaKeySize)
 	if err != nil {
-		log.Fatalf("failed to generate private key: %s", err)
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("failed to generate private key: %w", err)
 	}
 
-	privateKey := &pem.Block{
-		Type:  "PRIVATE KEY",
+	pemDataPrivate := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
 		Bytes: x509.MarshalPKCS1PrivateKey(key),
-	}
-
-	pemDataPrivate := pem.EncodeToMemory(privateKey)
+	})
 
 	asn1Bytes, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
 	if err != nil {
-		log.Fatalf("unable to marshal public key: %v", err)
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("unable to marshal public key: %w", err)
 	}
 
-	publicKey := &pem.Block{
+	pemDataPublic := pem.EncodeToMemory(&pem.Block{
 		Type:  "PUBLIC KEY",
 		Bytes: asn1Bytes,
-	}
+	})
 
-	pemDataPublic := pem.EncodeToMemory(publicKey)
-
-	log.Info("generated private and public key")
+	log.Debug("generated private and public key")
 
 	return pemDataPrivate, pemDataPublic, nil
 }
@@ -95,14 +86,16 @@ type keyMaterialPrivate struct {
 func getKeyMaterialFromKeys(pemDataPrivate []byte, pemDataPublic []byte) (*keyMaterial, error) {
 	privateKey, err := jwt.ParseRSAPrivateKeyFromPEM(pemDataPrivate)
 	if err != nil {
-		log.Fatalf("Error parsing private key: %s", err)
-		return nil, err
+		return nil, fmt.Errorf("error parsing private key: %w", err)
 	}
 
 	publicKey, err := jwt.ParseRSAPublicKeyFromPEM(pemDataPublic)
 	if err != nil {
-		log.Fatalf("Error parsing public key: %s", err)
-		return nil, err
+		return nil, fmt.Errorf("error parsing public key: %w", err)
+	}
+
+	if !privateKey.PublicKey.Equal(publicKey) {
+		return nil, fmt.Errorf("public key does not match private key")
 	}
 
 	thumbprint := sha256.Sum256(pemDataPublic)
@@ -123,13 +116,33 @@ func getKeyMaterialFromKeys(pemDataPrivate []byte, pemDataPublic []byte) (*keyMa
 }
 
 func getKeyMaterial() (*keyMaterial, error) {
-
 	pemDataPrivate, pemDataPublic, err := getPrivateKeys()
-
 	if err != nil {
-		log.Fatalf("Could not get private keys: %s", err)
-		return nil, err
+		return nil, fmt.Errorf("could not get private keys: %w", err)
 	}
 
 	return getKeyMaterialFromKeys(pemDataPrivate, pemDataPublic)
+}
+
+// keyProvider supplies the key used to sign new tokens and the set of keys
+// that are published on the JWKS endpoint for token verification.
+type keyProvider interface {
+	// signingKey returns the key that must be used to sign new tokens.
+	signingKey() (*keyMaterialPrivate, error)
+	// verificationKeys returns all public keys that tokens may currently be signed with.
+	verificationKeys() []*keyMaterialPublic
+}
+
+// staticKeyProvider serves a single key pair for the lifetime of the process.
+// It is used when key rotation is disabled (e.g. local development).
+type staticKeyProvider struct {
+	keys *keyMaterial
+}
+
+func (p *staticKeyProvider) signingKey() (*keyMaterialPrivate, error) {
+	return &p.keys.private, nil
+}
+
+func (p *staticKeyProvider) verificationKeys() []*keyMaterialPublic {
+	return []*keyMaterialPublic{&p.keys.public}
 }

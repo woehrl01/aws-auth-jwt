@@ -60,3 +60,27 @@ Create the name of the service account to use
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+Secret whose key pair is imported as the first managed signing key.
+Falls back to the deprecated certificateSecretName so upgrades keep the existing key.
+*/}}
+{{- define "aws-auth-jwt.keyRotationImportSecret" -}}
+{{- .Values.keyRotation.importSecret | default .Values.certificateSecretName }}
+{{- end }}
+
+{{/*
+Data keys of the import secret. Fall back to the file names of the deprecated
+jwt.privateKeyFile / jwt.publicKeyFile values, then to the cert-manager defaults.
+*/}}
+{{- define "aws-auth-jwt.keyRotationImportPrivateKey" -}}
+{{- if .Values.keyRotation.importPrivateKey }}{{ .Values.keyRotation.importPrivateKey }}
+{{- else if .Values.jwt.privateKeyFile }}{{ base .Values.jwt.privateKeyFile }}
+{{- else }}tls.key{{ end }}
+{{- end }}
+
+{{- define "aws-auth-jwt.keyRotationImportPublicKey" -}}
+{{- if .Values.keyRotation.importPublicKey }}{{ .Values.keyRotation.importPublicKey }}
+{{- else if .Values.jwt.publicKeyFile }}{{ base .Values.jwt.publicKeyFile }}
+{{- else }}tls.crt{{ end }}
+{{- end }}

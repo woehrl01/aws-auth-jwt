@@ -13,9 +13,9 @@ import (
 )
 
 type loginHandler struct {
-	keyMaterial *keyMaterialPrivate
-	upstream    upstream
-	validator   validator
+	keys      keyProvider
+	upstream  upstream
+	validator validator
 }
 
 type upstream interface {
@@ -80,7 +80,13 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !upstreamResponse.LoginSucceeded {
 		handleFailedLogin(r, upstreamResponse.Error, w)
 	} else if validationResult := h.validator.HasAccess(requestData, upstreamResponse.Success); validationResult.Allowed {
-		handleSuccessfulLogin(r, upstreamResponse.Success, w, requestData, h.keyMaterial, validationResult.AdditionalClaims)
+		keyMaterial, err := h.keys.signingKey()
+		if err != nil {
+			log.Errorf("Cannot sign token: %s", err)
+			http.Error(w, "no signing key available", http.StatusServiceUnavailable)
+			return
+		}
+		handleSuccessfulLogin(r, upstreamResponse.Success, w, requestData, keyMaterial, validationResult.AdditionalClaims)
 	} else {
 		handleFailedLogin(r, &UpstreamResponseError{
 			ErrorMessage: "User is not allowed to receive a JWT token based on policy evaluation",

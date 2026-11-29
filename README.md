@@ -66,8 +66,8 @@ Without it, calling your own internal API or a third-party system from an AWS wo
 | 🔏  | **Standard JWTs + JWKS.** Tokens are RS256-signed, and a `/.well-known/jwks.json` endpoint lets any consumer verify them offline.     |
 | 📜  | **Policy as code.** Optional [Open Policy Agent](https://www.openpolicyagent.org/) policies decide *who* may get a token and *which claims* it carries. |
 | 🧩  | **Drop-in Vault compatibility.** Speaks the Vault AWS auth API, so existing Vault SDKs and clients work unchanged.                    |
-| ☸️  | **Kubernetes native.** Ships with a Helm chart and works with [cert-manager](https://cert-manager.io/) for automatic key rotation.   |
-| 📈  | **Observable.** Prometheus metrics for logins, failures, policy latency and STS latency, plus a `/healthz` endpoint.              |
+| ☸️  | **Kubernetes native.** Ships with a Helm chart and [rotates its signing keys automatically](#key-rotation) with zero downtime, no cert-manager or mounted secrets needed. |
+| 📈  | **Observable.** Prometheus metrics for logins, failures, policy latency, STS latency and key rotation, plus `/healthz` and `/readyz` endpoints. |
 | 🪶  | **Tiny footprint.** Single static Go binary in a `scratch` image, multi-arch (`amd64` / `arm64`).                                    |
 
 ## How it works
@@ -122,7 +122,7 @@ The workload never hands over its AWS credentials. It only sends a **pre-signed*
 docker run --rm -p 8081:8081 ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:<version>
 ```
 
-With no keys configured, a fresh RSA key pair is generated at startup, which is ideal for trying things out. In production, mount persistent keys (see [cert-manager](#signing-keys-with-cert-manager)).
+With no keys configured, a fresh RSA key pair is generated at startup, which is ideal for trying things out. In production on Kubernetes, keys are persisted and rotated automatically (see [Key rotation](#key-rotation)).
 
 **2. Get a token** from any machine with AWS credentials (env vars, profile, instance role, IRSA, …):
 
@@ -152,7 +152,24 @@ All configuration is done via environment variables.
 | `TOKEN_EXPIRATION_HOURS`    | -              | Legacy: token lifetime in hours. Ignored when `TOKEN_EXPIRATION_DURATION` is set.                            |
 | `OPA_POLICY_FOLDER`         | -              | Path to a folder of `.rego` policies. If unset, every successfully authenticated identity gets a token.     |
 | `OPA_POLICY_FILE`           | -              | Legacy alias for `OPA_POLICY_FOLDER`.                                                                        |
-| `LOG_LEVEL`                 | `info`         | One of `debug`, `info`, `warn`, `error`. `debug` also enables `print()` output from Rego policies.          |
+| `LOG_LEVEL`                 | `info`         | One of `debug`, `info`, `warn`, `error`. `debug` also enables `print()` output from Rego policies and verbose Kubernetes client logs. |
+
+### Key rotation variables
+
+These only apply when `KEY_ROTATION_ENABLED=true` (the Helm chart's default). See [Key rotation](#key-rotation).
+
+| Variable                          | Default                    | Description                                                                                                  |
+| --------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `KEY_ROTATION_ENABLED`            | `false`                    | Store the signing keys as Kubernetes secrets and rotate them automatically. Replaces `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`. |
+| `KEY_ROTATION_INTERVAL`           | `720h`                     | How long a key is used for signing before it is replaced.                                                    |
+| `KEY_ROTATION_PREPUBLISH`         | `24h`                      | How long a new key is published in the JWKS before it signs tokens. Must exceed how long your consumers cache the JWKS. |
+| `KEY_ROTATION_RETENTION_GRACE`    | `1h`                       | How long a retired key stays published after the last token signed with it expired.                         |
+| `KEY_ROTATION_SECRET_PREFIX`      | `aws-auth-jwt`             | Name prefix and label value of the key secrets.                                                              |
+| `KEY_ROTATION_LEASE_NAME`         | `<prefix>-key-rotation`    | Name of the leader election Lease.                                                                           |
+| `KEY_ROTATION_IMPORT_SECRET`      | -                          | Existing secret whose key pair is imported once as the first key (see [migration](#migrating-from-a-mounted-secret-eg-cert-manager)). |
+| `KEY_ROTATION_IMPORT_PRIVATE_KEY` | `tls.key`                  | Data key of the private key in the import secret.                                                            |
+| `KEY_ROTATION_IMPORT_PUBLIC_KEY`  | `tls.crt`                  | Data key of the public key or certificate in the import secret.                                             |
+| `POD_NAMESPACE`, `POD_NAME`       | *(service account, hostname)* | Namespace and instance identity, set by the chart via the downward API.                                   |
 
 ### Endpoints
 
@@ -161,7 +178,8 @@ All configuration is done via environment variables.
 | `PUT /v1/auth/aws/login`     | Exchange a signed STS `GetCallerIdentity` request for a JWT.         |
 | `GET /.well-known/jwks.json` | Public keys (JWKS) for verifying issued tokens.                      |
 | `GET /metrics`               | Prometheus metrics.                                                  |
-| `GET /healthz`               | Health check for liveness/readiness probes.                          |
+| `GET /healthz`               | Liveness probe.                                                      |
+| `GET /readyz`                | Readiness probe. Fails until a signing key is available.             |
 
 ## Policies with OPA
 
@@ -231,48 +249,35 @@ A Helm chart lives in [`chart/`](chart/):
 
 ```bash
 helm install aws-auth-jwt ./chart \
-  --set jwt.issuer=https://auth.example.com \
-  --set certificateSecretName=issuer-certificate \
-  --set jwt.privateKeyFile=/certs/tls.key \
-  --set jwt.publicKeyFile=/certs/tls.crt
+  --set jwt.issuer=https://auth.example.com
 ```
 
-The secret is mounted at `/certs`, so the key pair created by cert-manager (below) is used directly.
+That's all you need for signing keys: the chart enables [key rotation](#key-rotation), so keys are created, rotated and cleaned up automatically. No cert-manager and no mounted secret.
 
 Policies can be provided inline via `opa.policyInline` in [`values.yaml`](chart/values.yaml).
 
-### Signing keys with cert-manager
+### Key rotation
 
-Let cert-manager create and rotate the signing key pair for you:
+The signing keys are managed by the service itself. Each key is stored as a Kubernetes Secret (label `aws-auth-jwt.woehrl01.github.io/key-set=<release fullname>`). Nothing is mounted into the pod: every replica watches the key secrets through an informer, so key changes take effect without a restart.
 
-```yaml
-apiVersion: cert-manager.io/v1
-kind: Issuer
-metadata:
-  name: jwt-issuer
-spec:
-  selfSigned: {}
----
-apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata:
-  name: jwt-certificate
-spec:
-  commonName: AWS AUTH JWT
-  issuerRef:
-    group: cert-manager.io
-    kind: Issuer
-    name: jwt-issuer
-  privateKey:
-    algorithm: RSA
-    encoding: PKCS1
-    size: 4096
-  duration: 8760h
-  renewBefore: 168h
-  secretName: issuer-certificate
-  usages:
-    - signing
-```
+One replica, elected via the Lease `<fullname>-key-rotation`, manages the lifecycle:
+
+1. **Bootstrap.** If no key exists, a key is created and used right away.
+2. **Rotation.** `keyRotation.prePublish` (default `24h`) before a key has been signing for `keyRotation.interval` (default `720h`), a new key is created. It shows up in `/.well-known/jwks.json` immediately but only starts signing tokens once its activation time is reached, so consumers that cache the JWKS already know it. All replicas switch at the same moment.
+3. **Cleanup.** A retired key's Secret is deleted once no token signed with it can still be valid: the token lifetime plus `keyRotation.retentionGrace` (default `1h`) after its successor became active.
+
+The chart creates the required permissions (`rbac.create`): `secrets` get/list/watch/create/delete and `leases` get/create/update. Key secrets are not removed by `helm uninstall`; delete them via the label above if needed.
+
+### Migrating from a mounted secret (e.g. cert-manager)
+
+Earlier versions mounted a secret configured via `certificateSecretName`, typically one issued by cert-manager. Upgrading needs no changes to your values:
+
+- On first start, the existing key pair is imported **byte for byte** as the first managed key. The key id stays the same, so tokens issued before the upgrade stay valid, and old and new pods sign with the same key during the rolling update.
+- The chart derives the import from `certificateSecretName` and the file names of `jwt.privateKeyFile` / `jwt.publicKeyFile` (default `tls.key` / `tls.crt`). To configure it explicitly, use `keyRotation.importSecret`, `keyRotation.importPrivateKey` and `keyRotation.importPublicKey`. Outside of the chart, set `KEY_ROTATION_IMPORT_SECRET`, or keep `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`.
+- The import happens only once, while no managed key exists. Afterwards the imported key is rotated like any other, and the original secret is never modified or deleted. Once a `<fullname>-signing-key-*` secret exists, you can remove the cert-manager `Certificate` and its secret.
+- If the import secret exists but can't be read or parsed, no key is generated. The error is logged and the import retried, so you never silently end up with a different key.
+
+To keep the old behaviour (mounted secret, no rotation), set `keyRotation.enabled=false`.
 
 ## Client usage
 
@@ -336,6 +341,10 @@ Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request 
 | `aws_auth_jwt_jwks_total`                         | counter   | JWKS requests                       |
 | `aws_auth_jwt_policy_evaluation_duration_seconds` | histogram | OPA policy evaluation latency       |
 | `aws_auth_jwt_sts_backend_duration_seconds`       | histogram | Latency of the upstream STS call    |
+| `aws_auth_jwt_signing_keys`                       | gauge     | Signing keys currently published in the JWKS |
+| `aws_auth_jwt_signing_keys_created_total`         | counter   | Signing keys created by this instance |
+| `aws_auth_jwt_signing_keys_deleted_total`         | counter   | Retired signing keys deleted by this instance |
+| `aws_auth_jwt_key_rotation_leader`                | gauge     | `1` if this instance manages the signing keys |
 
 ## Local development
 

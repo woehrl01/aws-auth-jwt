@@ -83,11 +83,38 @@ pdb:
 
 jwt:
   # name of the issuer used in the JWT token
-  issuer: aws-auth-jwt 
+  issuer: aws-auth-jwt
+  # DEPRECATED: only used when keyRotation.enabled is false, or to derive the key names
+  # of the secret imported during migration (see keyRotation.importSecret).
   # path to the public key file. If empty, the key pair is generated
   publicKeyFile: ""
   privateKeyFile: ""
   tokenExpirationDuration: 1h
+
+# Automatic rotation of the signing keys. Keys are stored as secrets named
+# <fullname>-signing-key-<timestamp> and read via an informer (nothing is mounted).
+# One replica (elected via a Lease) creates new keys and deletes retired ones.
+keyRotation:
+  enabled: true
+  # how long a key is used for signing before it is replaced
+  interval: 720h
+  # how long a new key is published in the JWKS before it is used for signing.
+  # Must be larger than the time JWKS consumers cache the key set.
+  prePublish: 24h
+  # how long a retired key stays published after the last token signed with it expired
+  retentionGrace: 1h
+  # Migration: name of an existing secret (e.g. created by cert-manager) whose key pair is
+  # imported once as the first managed key, so tokens issued before the upgrade stay valid.
+  # Defaults to certificateSecretName. The secret itself is never modified or deleted.
+  importSecret: ""
+  # data keys inside importSecret, default to the file names of jwt.privateKeyFile /
+  # jwt.publicKeyFile, then to tls.key / tls.crt
+  importPrivateKey: ""
+  importPublicKey: ""
+
+rbac:
+  # create a Role/RoleBinding allowing to manage the signing key secrets and the leader election lease
+  create: true
 
 opa:
   # content of the policy file, will be mounted as a volume at /policy/policy.rego
@@ -100,5 +127,7 @@ opa:
 
 logLevel: info
 
-# name of the secret containing the certificate files, will be mounted as a volume at /certs
+# DEPRECATED: name of the secret containing the certificate files.
+# With keyRotation.enabled it is no longer mounted, but imported once as the initial signing key.
+# With keyRotation.enabled=false it is mounted as a volume at /certs (legacy behaviour).
 certificateSecretName: ""

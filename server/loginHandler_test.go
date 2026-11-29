@@ -19,9 +19,9 @@ func TestLoginHandler_ServeHTTP(t *testing.T) {
 	log.SetOutput(&buf)
 
 	h := &loginHandler{
-		upstream:    &mockUpstream{},
-		validator:   &mockValidator{},
-		keyMaterial: &keys.private,
+		upstream:  &mockUpstream{},
+		validator: &mockValidator{},
+		keys:      &staticKeyProvider{keys: keys},
 	}
 
 	t.Run("Test with valid input", func(t *testing.T) {

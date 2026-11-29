@@ -5,6 +5,8 @@ import (
 
 	awsauth "github.com/hashicorp/vault/builtin/credential/aws"
 	"github.com/hashicorp/vault/sdk/logical"
+
+	"woehrl01/aws_auth_jwt/internal/logging"
 )
 
 type vaultUpstream struct {
@@ -14,7 +16,9 @@ type vaultUpstream struct {
 
 func NewVaultUpstream() *vaultUpstream {
 	configuration := setupVaultUpstreamConfig()
-	backend, _ := awsauth.Backend(&logical.BackendConfig{})
+	backend, _ := awsauth.Backend(&logical.BackendConfig{
+		Logger: logging.HCLog("vault-aws-auth"),
+	})
 	return &vaultUpstream{
 		handleRequest: backend.HandleRequest,
 		storage:       configuration,
