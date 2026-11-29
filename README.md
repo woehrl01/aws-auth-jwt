@@ -66,7 +66,7 @@ Without it, calling your own internal API or a third-party system from an AWS wo
 | 🪪  | **Zero secrets.** Workloads authenticate with the IAM credentials they already have, so there is nothing to distribute or rotate.     |
 | ✅  | **Proven verification.** Identity is checked by AWS STS itself, using the same battle-tested mechanism as Vault and `aws-iam-authenticator`. |
 | 🔏  | **Standard JWTs + JWKS.** Tokens are RS256-signed, and a `/.well-known/jwks.json` endpoint lets any consumer verify them offline.     |
-| 📜  | **Policy as code.** Optional [Open Policy Agent](https://www.openpolicyagent.org/) policies decide *who* may get a token and *which claims* it carries. |
+| 📜  | **Policy as code.** [Open Policy Agent](https://www.openpolicyagent.org/) policies decide *who* may get a token and *which claims* it carries. Deny by default. |
 | 🧩  | **Drop-in Vault compatibility.** Speaks the Vault AWS auth API, so existing Vault SDKs and clients work unchanged.                    |
 | ☸️  | **Kubernetes native.** Ships with a Helm chart and [rotates its signing keys automatically](#key-rotation) with zero downtime, no cert-manager or mounted secrets needed. |
 | 📈  | **Observable.** Prometheus metrics for logins, failures, policy latency, STS latency and key rotation, plus `/healthz` and `/readyz` endpoints. |
@@ -120,11 +120,22 @@ The workload never hands over its AWS credentials. It only sends a **pre-signed*
 
 **1. Run the server**
 
+Without a policy, every login is denied. For a first try, allow every authenticated AWS identity:
+
 ```bash
-docker run --rm -p 8081:8081 ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:<version>
+mkdir -p policy
+cat > policy/policy.rego <<'EOF'
+package awsauthjwt.authz
+
+# for trying things out only: every authenticated AWS identity gets a token
+allow := true
+EOF
+
+docker run --rm -p 8081:8081 -v "$PWD/policy:/policy:ro" -e OPA_POLICY_FOLDER=/policy/ \
+  ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:<version>
 ```
 
-With no keys configured, a fresh RSA key pair is generated at startup, which is ideal for trying things out. In production on Kubernetes, keys are persisted and rotated automatically (see [Key rotation](#key-rotation)).
+Before using it for real, restrict the policy (see [Policies with OPA](#policies-with-opa)). With no keys configured, a fresh RSA key pair is generated at startup, which is ideal for trying things out. In production on Kubernetes, keys are persisted and rotated automatically (see [Key rotation](#key-rotation)).
 
 **2. Get a token** from any machine with AWS credentials (env vars, profile, instance role, IRSA, …):
 
@@ -152,7 +163,7 @@ All configuration is done via environment variables.
 | `PUBLIC_KEY_FILE`           | *(generated)*  | Path to the matching PEM public key, published via JWKS. If either key is missing, a key pair is generated at startup. |
 | `TOKEN_EXPIRATION_DURATION` | `1h`           | Token lifetime as a Go duration (e.g. `15m`, `1h`, `12h`).                                                   |
 | `TOKEN_EXPIRATION_HOURS`    | -              | Legacy: token lifetime in hours. Ignored when `TOKEN_EXPIRATION_DURATION` is set.                            |
-| `OPA_POLICY_FOLDER`         | -              | Path to a folder of `.rego` policies. If unset, every successfully authenticated identity gets a token.     |
+| `OPA_POLICY_FOLDER`         | -              | Path to a folder of `.rego` policies. If unset, the built-in policy denies every login.                      |
 | `OPA_POLICY_FILE`           | -              | Legacy alias for `OPA_POLICY_FOLDER`.                                                                        |
 | `LOG_LEVEL`                 | `info`         | One of `debug`, `info`, `warn`, `error`. `debug` also enables `print()` output from Rego policies and verbose Kubernetes client logs. |
 
@@ -249,14 +260,43 @@ claims["someclaim"] := input.requested.someclaim
 
 A Helm chart lives in [`chart/`](chart/):
 
+Install it into a **dedicated namespace** (see [Key rotation](#key-rotation) for why), with a policy:
+
 ```bash
-helm install aws-auth-jwt ./chart \
-  --set jwt.issuer=https://auth.example.com
+cat > values.yaml <<'EOF'
+jwt:
+  issuer: https://auth.example.com
+opa:
+  policyInline: |
+    package awsauthjwt.authz
+
+    default allow := false
+
+    allow if {
+        input.sts.account_id == "123456789012"
+        input.audience == "my-api"
+    }
+EOF
+
+helm install aws-auth-jwt ./chart --namespace aws-auth-jwt --create-namespace -f values.yaml
 ```
 
 That's all you need for signing keys: the chart enables [key rotation](#key-rotation), so keys are created, rotated and cleaned up automatically. No cert-manager and no mounted secret.
 
-Policies can be provided inline via `opa.policyInline` in [`values.yaml`](chart/values.yaml).
+The chart's default policy (`opa.policyInline` in [`values.yaml`](chart/values.yaml)) denies every login, so you always have to provide your own. Additional files can be added via `opa.additionalFiles`. Set `jwt.iamServerId` to require the `X-Vault-AWS-IAM-Server-ID` header (`IAM_SERVER_ID`), and `shutdownDelay` / `terminationGracePeriodSeconds` to tune graceful shutdown.
+
+### Upgrading to chart 0.7.0
+
+This release contains breaking changes:
+
+- **The default policy denies every login.** Previously `opa.policyInline` allowed every authenticated AWS identity to get a token for any audience. If you didn't set `opa.policyInline`, all logins now fail with `401` until you add a policy. The server's built-in policy (no `OPA_POLICY_FOLDER`) denies too.
+- **Audience and role must agree.** A login that sets both `audience` and `role` to different values is rejected with `400`. Policies should check `input.audience` (the token's `aud`) instead of `input.requested.role`.
+- **The pod runs as non-root** (uid/gid `65532`) with a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile. Files mounted via `additionalVolumes` must be readable by that user or group (`fsGroup: 65532` covers secrets and configmaps). The service account token is no longer mounted when `keyRotation.enabled=false`.
+- **`serviceAccount.create=false` requires `serviceAccount.name`** when key rotation and `rbac.create` are enabled. The chart no longer binds the Role to the `default` ServiceAccount.
+- **PodDisruptionBudget:** defaults to `maxUnavailable: 1` (was `minAvailable: 1`) and sets `unhealthyPodEvictionPolicy: AlwaysAllow`. `pdb.minAvailable >= 1` with a single replica now fails the render.
+- **`jwt.tokenExpirationHours`** now takes effect when set; before, the default `jwt.tokenExpirationDuration: 1h` always overrode it.
+- **`terminationGracePeriodSeconds`** must be greater than `shutdownDelay` + 10s (defaults: `30` and `5s`).
+- The config checksum moved to the pod template, so the pods restart once on upgrade, and from then on whenever the policy changes.
 
 ### Key rotation
 
@@ -281,7 +321,7 @@ The chart creates the required permissions (`rbac.create`): `secrets` get/list/w
 
 ### Migrating from a mounted secret (e.g. cert-manager)
 
-Earlier versions mounted a secret configured via `certificateSecretName`, typically one issued by cert-manager. Upgrading needs no changes to your values:
+Earlier versions mounted a secret configured via `certificateSecretName`, typically one issued by cert-manager. Upgrading needs no changes to your values, apart from the [0.7.0 breaking changes](#upgrading-to-chart-070):
 
 - On first start, the existing key pair is imported **byte for byte** as the first managed key. The key id stays the same, so tokens issued before the upgrade stay valid, and old and new pods sign with the same key during the rolling update.
 - The chart imports from `certificateSecretName` if `jwt.privateKeyFile` and `jwt.publicKeyFile` point into its `/certs` mount, using their file names as data keys. Key files from `additionalVolumes` stay mounted and are imported from there. To configure it explicitly, use `keyRotation.importSecret`, `keyRotation.importPrivateKey` and `keyRotation.importPublicKey`. Outside of the chart, set `KEY_ROTATION_IMPORT_SECRET`, or keep `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`.
