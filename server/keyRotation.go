@@ -54,8 +54,9 @@ const (
 	keySecretDataPrivateKey     = "private.pem"
 	keySecretDataPublicKey      = "public.pem"
 
-	reconcileInterval = 1 * time.Minute
-	informerResync    = 10 * time.Minute
+	reconcileInterval      = 1 * time.Minute
+	informerResync         = 10 * time.Minute
+	freshnessCheckInterval = 1 * time.Minute
 )
 
 var (
@@ -70,6 +71,10 @@ var (
 	keysDeletedTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "aws_auth_jwt_signing_keys_deleted_total",
 		Help: "The total number of retired signing keys deleted by this instance",
+	})
+	keyCacheAgeGauge = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "aws_auth_jwt_signing_keys_cache_age_seconds",
+		Help: "Seconds since the signing key cache was last confirmed against the API server",
 	})
 	isLeaderGauge = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "aws_auth_jwt_key_rotation_leader",
@@ -236,6 +241,10 @@ type kubernetesKeyProvider struct {
 	reconcileCh chan struct{}
 	reconcileMu sync.Mutex
 
+	// lastConfirmed is the time (unix nanos) at which the informer cache was last
+	// confirmed to match the API server. See checkFreshness.
+	lastConfirmed atomic.Int64
+
 	mu sync.Mutex
 	// parsed caches parsed secrets by name so keys are only parsed when the secret changes.
 	parsed map[string]*managedKey
@@ -279,6 +288,9 @@ func newKubernetesKeyProvider(client kubernetes.Interface, cfg keyRotationSettin
 }
 
 func (p *kubernetesKeyProvider) signingKey() (*keyMaterialPrivate, error) {
+	if err := p.stale(); err != nil {
+		return nil, err
+	}
 	key := (*p.ring.Load()).current(p.now())
 	if key == nil {
 		return nil, fmt.Errorf("no signing key available yet")
@@ -296,12 +308,97 @@ func (p *kubernetesKeyProvider) verificationKeys() []*keyMaterialPublic {
 	return keys
 }
 
-// ready reports whether a signing key is available.
+// ready reports whether a signing key is available and the key set is up to date.
 func (p *kubernetesKeyProvider) ready() error {
 	if len(*p.ring.Load()) == 0 {
 		return fmt.Errorf("no signing key available yet")
 	}
+	return p.stale()
+}
+
+// maxStaleness is how long the key cache may go without being confirmed against the
+// API server before this instance stops signing and reports not ready.
+//
+// A new key is published prePublish before it is activated. An instance that is
+// confirmed fresh within maxStaleness (< prePublish) therefore always knows a key
+// before any instance signs with it, i.e. a ready instance never serves a JWKS that
+// lacks the current signing key and never signs with a key others already removed.
+// It is a fraction of prePublish rather than a short timeout, so that a brief control
+// plane outage (during which no keys can change anyway) does not take down logins.
+func (p *kubernetesKeyProvider) maxStaleness() time.Duration {
+	return p.cfg.prePublish / 4
+}
+
+// stale returns an error if the key cache has not been confirmed recently.
+func (p *kubernetesKeyProvider) stale() error {
+	age := p.cacheAge()
+	if age > p.maxStaleness() {
+		return fmt.Errorf("signing key cache not confirmed against the API server for %s (max %s)", age.Round(time.Second), p.maxStaleness())
+	}
 	return nil
+}
+
+func (p *kubernetesKeyProvider) cacheAge() time.Duration {
+	return p.now().Sub(time.Unix(0, p.lastConfirmed.Load()))
+}
+
+// checkFreshness lists the key secrets directly from the API server and compares them
+// with the informer cache. If they match, the cache is confirmed to be current.
+// A broken watch is otherwise indistinguishable from a quiet one.
+func (p *kubernetesKeyProvider) checkFreshness(ctx context.Context) error {
+	now := p.now()
+	selector := keySecretSelector(p.cfg.secretPrefix)
+	live, err := p.client.CoreV1().Secrets(p.cfg.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil {
+		return fmt.Errorf("could not list signing key secrets: %w", err)
+	}
+	cached, err := p.lister.List(selector)
+	if err != nil {
+		return err
+	}
+
+	want := make(map[string]string, len(live.Items))
+	for _, s := range live.Items {
+		want[s.Name] = s.ResourceVersion
+	}
+	got := make(map[string]string, len(cached))
+	for _, s := range cached {
+		got[s.Name] = s.ResourceVersion
+	}
+	if len(want) != len(got) {
+		return fmt.Errorf("informer cache has %d signing key secrets, API server has %d", len(got), len(want))
+	}
+	for name, rv := range want {
+		if got[name] != rv {
+			return fmt.Errorf("informer cache is out of date for signing key secret %s", name)
+		}
+	}
+
+	p.lastConfirmed.Store(now.UnixNano())
+	return nil
+}
+
+// watchFreshness periodically confirms the informer cache against the API server.
+func (p *kubernetesKeyProvider) watchFreshness(ctx context.Context) {
+	ticker := time.NewTicker(freshnessCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		err := p.checkFreshness(ctx)
+		keyCacheAgeGauge.Set(p.cacheAge().Seconds())
+		if err == nil {
+			continue
+		}
+		if staleErr := p.stale(); staleErr != nil {
+			log.Errorf("%s, not signing tokens and reporting not ready: %s", staleErr, err)
+		} else {
+			log.Warnf("Could not confirm signing key cache: %s", err)
+		}
+	}
 }
 
 // Run starts the informer and the leader election. It blocks until ctx is cancelled.
@@ -311,6 +408,9 @@ func (p *kubernetesKeyProvider) Run(ctx context.Context) error {
 		return fmt.Errorf("failed to sync signing key secrets informer")
 	}
 	p.rebuild()
+	// the initial sync is a fresh list from the API server
+	p.lastConfirmed.Store(p.now().UnixNano())
+	go p.watchFreshness(ctx)
 	log.Infof("Watching signing key secrets in namespace %s with selector %s", p.cfg.namespace, keySecretSelector(p.cfg.secretPrefix))
 
 	lock := &resourcelock.LeaseLock{
@@ -369,6 +469,11 @@ func (p *kubernetesKeyProvider) lead(ctx context.Context) {
 func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 	p.reconcileMu.Lock()
 	defer p.reconcileMu.Unlock()
+
+	// never plan based on an outdated view of the keys
+	if err := p.stale(); err != nil {
+		return err
+	}
 
 	now := p.now()
 	plan := planRotation(p.planningRing(), now, p.cfg, p.tokenTTL)

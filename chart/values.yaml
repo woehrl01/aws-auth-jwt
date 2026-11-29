@@ -98,8 +98,10 @@ keyRotation:
   enabled: true
   # how long a key is used for signing before it is replaced
   interval: 720h
-  # how long a new key is published in the JWKS before it is used for signing.
-  # Must be larger than the time JWKS consumers cache the key set.
+  # how long a new key is published in the JWKS before it is used for signing (minimum 1h).
+  # JWKS consumers should cache the key set for less than 3/4 of it. A pod whose key cache
+  # could not be confirmed against the API server for prePublish/4 stops signing and
+  # reports not ready.
   prePublish: 24h
   # how long a retired key stays published after the last token signed with it expired
   retentionGrace: 1h

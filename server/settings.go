@@ -55,7 +55,10 @@ type keyRotationSettings struct {
 
 var settings Settings
 
-const serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+// minPrePublish is the shortest allowed time between publishing a new key and signing with it.
+const minPrePublish = 1 * time.Hour
+
+const serviceAccountNamespaceFile ="/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
 func initSettings() {
 	settings = Settings{
@@ -168,8 +171,13 @@ func (s *keyRotationSettings) validate() error {
 	if s.interval <= 0 {
 		return fmt.Errorf("KEY_ROTATION_INTERVAL must be positive")
 	}
-	if s.prePublish < 0 || s.prePublish >= s.interval {
-		return fmt.Errorf("KEY_ROTATION_PREPUBLISH must be >= 0 and smaller than KEY_ROTATION_INTERVAL")
+	// A too short pre-publish window would let instances sign with a key that other
+	// instances (or JWKS caches of consumers) do not know yet.
+	if s.prePublish < minPrePublish {
+		return fmt.Errorf("KEY_ROTATION_PREPUBLISH must be at least %s", minPrePublish)
+	}
+	if s.prePublish >= s.interval {
+		return fmt.Errorf("KEY_ROTATION_PREPUBLISH must be smaller than KEY_ROTATION_INTERVAL")
 	}
 	if s.retentionGrace < 0 {
 		return fmt.Errorf("KEY_ROTATION_RETENTION_GRACE must be >= 0")

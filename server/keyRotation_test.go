@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -169,18 +170,33 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 // startTestProvider starts only the informer, reconcile is driven by the test.
-func startTestProvider(t *testing.T, client *fake.Clientset, clock *fakeClock) *kubernetesKeyProvider {
+func startTestProvider(t *testing.T, client *fake.Clientset, clock *fakeClock, cfg keyRotationSettings) *kubernetesKeyProvider {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	p := newKubernetesKeyProvider(client, testRotationSettings, testTokenTTL)
+	p := newKubernetesKeyProvider(client, cfg, testTokenTTL)
 	p.now = clock.Now
 	p.factory.Start(ctx.Done())
 	if !cache.WaitForCacheSync(ctx.Done(), p.synced) {
 		t.Fatal("cache did not sync")
 	}
+	confirmFresh(t, p)
 	return p
+}
+
+// confirmFresh waits until the informer cache matches the API server.
+func confirmFresh(t *testing.T, p *kubernetesKeyProvider) {
+	t.Helper()
+	waitFor(t, "fresh key cache", func() bool { return p.checkFreshness(context.Background()) == nil })
+}
+
+// advance moves the clock forward like time passing on a healthy instance, which
+// confirms its cache every minute.
+func advance(t *testing.T, p *kubernetesKeyProvider, clock *fakeClock, d time.Duration) {
+	t.Helper()
+	clock.Advance(d)
+	confirmFresh(t, p)
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -219,7 +235,7 @@ func TestKubernetesKeyProviderLifecycle(t *testing.T) {
 	cfg := testRotationSettings
 	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	client := fake.NewSimpleClientset()
-	p := startTestProvider(t, client, clock)
+	p := startTestProvider(t, client, clock, cfg)
 
 	if err := p.ready(); err == nil {
 		t.Fatal("provider must not be ready without keys")
@@ -250,7 +266,7 @@ func TestKubernetesKeyProviderLifecycle(t *testing.T) {
 	}
 
 	// pre-publish the next key: visible in JWKS, but not used for signing yet
-	clock.Advance(cfg.interval - cfg.prePublish)
+	advance(t, p, clock, cfg.interval-cfg.prePublish)
 	if err := p.reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +276,7 @@ func TestKubernetesKeyProviderLifecycle(t *testing.T) {
 	}
 
 	// activation of the new key
-	clock.Advance(cfg.prePublish)
+	advance(t, p, clock, cfg.prePublish)
 	second, _ := p.signingKey()
 	if second.keyID == first.keyID {
 		t.Fatal("expected the new key to be used for signing once active")
@@ -270,7 +286,7 @@ func TestKubernetesKeyProviderLifecycle(t *testing.T) {
 	}
 
 	// retired key is still needed for tokens issued just before the switch
-	clock.Advance(testTokenTTL + cfg.retentionGrace - time.Minute)
+	advance(t, p, clock, testTokenTTL+cfg.retentionGrace-time.Minute)
 	if err := p.reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +295,7 @@ func TestKubernetesKeyProviderLifecycle(t *testing.T) {
 	}
 
 	// cleanup
-	clock.Advance(time.Minute)
+	advance(t, p, clock, time.Minute)
 	if err := p.reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -308,13 +324,7 @@ func TestKubernetesKeyProviderImportsLegacySecret(t *testing.T) {
 	cfg := testRotationSettings
 	cfg.importSecret = "issuer-certificate"
 	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	p := newKubernetesKeyProvider(client, cfg, testTokenTTL)
-	p.now = clock.Now
-	p.factory.Start(ctx.Done())
-	cache.WaitForCacheSync(ctx.Done(), p.synced)
+	p := startTestProvider(t, client, clock, cfg)
 
 	if err := p.reconcile(ctx); err != nil {
 		t.Fatal(err)
@@ -367,11 +377,8 @@ func TestKubernetesKeyProviderImportsCertManagerSecret(t *testing.T) {
 	cfg := testRotationSettings
 	cfg.importSecret = "issuer-certificate"
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	p := newKubernetesKeyProvider(client, cfg, testTokenTTL)
-	p.factory.Start(ctx.Done())
-	cache.WaitForCacheSync(ctx.Done(), p.synced)
+	ctx := context.Background()
+	p := startTestProvider(t, client, &fakeClock{now: time.Now()}, cfg)
 	if err := p.reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -389,12 +396,99 @@ func TestKubernetesKeyProviderImportFailsOnInvalidSecret(t *testing.T) {
 	cfg := testRotationSettings
 	cfg.importSecret = "issuer-certificate"
 
-	p := newKubernetesKeyProvider(client, cfg, testTokenTTL)
-	if err := p.reconcile(context.Background()); err == nil {
-		t.Fatal("expected an error instead of silently generating a different key")
+	p := startTestProvider(t, client, &fakeClock{now: time.Now()}, cfg)
+	err := p.reconcile(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "import secret") {
+		t.Fatalf("expected an import error instead of silently generating a different key, got %v", err)
 	}
 	if n := len(listKeySecrets(t, client)); n != 0 {
 		t.Fatalf("expected no key to be created, got %d", n)
+	}
+}
+
+// An instance whose cache could not be confirmed for too long must not sign tokens
+// (another instance may already sign with a key it does not know) and must not be ready
+// (its JWKS may lack that key).
+func TestKubernetesKeyProviderStaleCacheStopsSigning(t *testing.T) {
+	ctx := context.Background()
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	client := fake.NewSimpleClientset()
+	p := startTestProvider(t, client, clock, testRotationSettings)
+	if err := p.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "bootstrap key", func() bool { return p.ready() == nil })
+
+	// still within the tolerated staleness
+	clock.Advance(p.maxStaleness())
+	if _, err := p.signingKey(); err != nil {
+		t.Fatalf("must still sign within max staleness: %s", err)
+	}
+
+	clock.Advance(time.Second)
+	if _, err := p.signingKey(); err == nil {
+		t.Fatal("must not sign with a stale key cache")
+	}
+	if err := p.ready(); err == nil {
+		t.Fatal("must not be ready with a stale key cache")
+	}
+	if err := p.reconcile(ctx); err == nil {
+		t.Fatal("must not create or delete keys based on a stale key cache")
+	}
+	if len(p.verificationKeys()) != 1 {
+		t.Fatal("JWKS keeps serving the known keys")
+	}
+
+	// recovers once the cache is confirmed again
+	confirmFresh(t, p)
+	if _, err := p.signingKey(); err != nil {
+		t.Fatalf("expected to sign again after confirmation: %s", err)
+	}
+	if err := p.ready(); err != nil {
+		t.Fatalf("expected to be ready again after confirmation: %s", err)
+	}
+}
+
+// Simulates a broken watch: the API server has a key the informer never delivered.
+func TestCheckFreshnessDetectsMissedKey(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset()
+	p := newKubernetesKeyProvider(client, testRotationSettings, testTokenTTL) // informer not started
+
+	if err := p.checkFreshness(ctx); err != nil {
+		t.Fatalf("empty cache and empty API server must match: %s", err)
+	}
+	confirmed := p.lastConfirmed.Load()
+
+	private, public, _ := getPrivateKeysGenerated()
+	secret := newKeySecret(testRotationSettings.secretPrefix, time.Now(), time.Now().Add(time.Hour), private, public)
+	if _, err := client.CoreV1().Secrets(testNamespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.checkFreshness(ctx); err == nil {
+		t.Fatal("expected the missed key to be detected")
+	}
+	if p.lastConfirmed.Load() != confirmed {
+		t.Fatal("a failed check must not refresh the confirmation time")
+	}
+}
+
+func TestKeyRotationSettingsValidate(t *testing.T) {
+	valid := testRotationSettings
+	if err := valid.validate(); err != nil {
+		t.Fatalf("expected valid settings: %s", err)
+	}
+
+	tooShort := testRotationSettings
+	tooShort.prePublish = minPrePublish - time.Second
+	if err := tooShort.validate(); err == nil {
+		t.Fatal("expected pre-publish below the minimum to be rejected")
+	}
+
+	tooLong := testRotationSettings
+	tooLong.prePublish = tooLong.interval
+	if err := tooLong.validate(); err == nil {
+		t.Fatal("expected pre-publish >= interval to be rejected")
 	}
 }
 
@@ -403,7 +497,7 @@ func TestKubernetesKeyProviderIgnoresInvalidSecrets(t *testing.T) {
 	invalid.Namespace = testNamespace
 	client := fake.NewSimpleClientset(invalid)
 	clock := &fakeClock{now: time.Now()}
-	p := startTestProvider(t, client, clock)
+	p := startTestProvider(t, client, clock, testRotationSettings)
 	p.rebuild()
 
 	if n := len(p.verificationKeys()); n != 0 {

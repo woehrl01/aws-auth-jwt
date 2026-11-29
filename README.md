@@ -162,7 +162,7 @@ These only apply when `KEY_ROTATION_ENABLED=true` (the Helm chart's default). Se
 | --------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `KEY_ROTATION_ENABLED`            | `false`                    | Store the signing keys as Kubernetes secrets and rotate them automatically. Replaces `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`. |
 | `KEY_ROTATION_INTERVAL`           | `720h`                     | How long a key is used for signing before it is replaced.                                                    |
-| `KEY_ROTATION_PREPUBLISH`         | `24h`                      | How long a new key is published in the JWKS before it signs tokens. Must exceed how long your consumers cache the JWKS. |
+| `KEY_ROTATION_PREPUBLISH`         | `24h`                      | How long a new key is published in the JWKS before it signs tokens. Minimum `1h`. Keep your consumers' JWKS cache time below ¾ of it. |
 | `KEY_ROTATION_RETENTION_GRACE`    | `1h`                       | How long a retired key stays published after the last token signed with it expired.                         |
 | `KEY_ROTATION_SECRET_PREFIX`      | `aws-auth-jwt`             | Name prefix and label value of the key secrets.                                                              |
 | `KEY_ROTATION_LEASE_NAME`         | `<prefix>-key-rotation`    | Name of the leader election Lease.                                                                           |
@@ -179,7 +179,7 @@ These only apply when `KEY_ROTATION_ENABLED=true` (the Helm chart's default). Se
 | `GET /.well-known/jwks.json` | Public keys (JWKS) for verifying issued tokens.                      |
 | `GET /metrics`               | Prometheus metrics.                                                  |
 | `GET /healthz`               | Liveness probe.                                                      |
-| `GET /readyz`                | Readiness probe. Fails until a signing key is available.             |
+| `GET /readyz`                | Readiness probe. Fails until a signing key is available, or while the key cache is [stale](#how-replicas-stay-consistent). |
 
 ## Policies with OPA
 
@@ -266,6 +266,15 @@ One replica, elected via the Lease `<fullname>-key-rotation`, manages the lifecy
 2. **Rotation.** `keyRotation.prePublish` (default `24h`) before a key has been signing for `keyRotation.interval` (default `720h`), a new key is created. It shows up in `/.well-known/jwks.json` immediately but only starts signing tokens once its activation time is reached, so consumers that cache the JWKS already know it. All replicas switch at the same moment.
 3. **Cleanup.** A retired key's Secret is deleted once no token signed with it can still be valid: the token lifetime plus `keyRotation.retentionGrace` (default `1h`) after its successor became active.
 
+#### How replicas stay consistent
+
+No pod ever signs with a key that another pod's JWKS doesn't contain:
+
+- **Pre-publishing.** A new key is in every pod's JWKS for `prePublish` (at least `1h`) before any pod signs with it. Activation is based on the key's `active-at` time, so a pod that heard about the key late still switches at the same moment as the others. A pod that is late in the other direction keeps signing with the previous key, which stays published everywhere until its tokens have expired.
+- **Stale cache protection.** A broken watch looks exactly like a quiet one, so every pod lists the key secrets from the API server once a minute and compares them with its informer cache. If a pod hasn't been able to confirm its cache for longer than `prePublish / 4` (6h by default), it stops signing (`503`) and fails `/readyz`, which takes it out of the Service until it recovers. The leader also stops creating or deleting keys while its cache is stale. The threshold is deliberately generous: during a control plane outage no keys can change anyway, so a short outage doesn't affect logins.
+
+Because a ready pod may lag by up to `prePublish / 4`, consumers should cache the JWKS for less than `¾ × prePublish` (18h by default).
+
 The chart creates the required permissions (`rbac.create`): `secrets` get/list/watch/create/delete and `leases` get/create/update. Key secrets are not removed by `helm uninstall`; delete them via the label above if needed.
 
 ### Migrating from a mounted secret (e.g. cert-manager)
@@ -345,6 +354,7 @@ Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request 
 | `aws_auth_jwt_signing_keys_created_total`         | counter   | Signing keys created by this instance |
 | `aws_auth_jwt_signing_keys_deleted_total`         | counter   | Retired signing keys deleted by this instance |
 | `aws_auth_jwt_key_rotation_leader`                | gauge     | `1` if this instance manages the signing keys |
+| `aws_auth_jwt_signing_keys_cache_age_seconds`     | gauge     | Seconds since the key cache was last confirmed against the API server. Alert well before `prePublish / 4`. |
 
 ## Local development
 
