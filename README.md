@@ -264,7 +264,7 @@ One replica, elected via the Lease `<fullname>-key-rotation`, manages the lifecy
 
 1. **Bootstrap.** If no key exists, a key is created and used right away.
 2. **Rotation.** `keyRotation.prePublish` (default `24h`) before a key has been signing for `keyRotation.interval` (default `720h`), a new key is created. It shows up in `/.well-known/jwks.json` immediately but only starts signing tokens once its activation time is reached, so consumers that cache the JWKS already know it. All replicas switch at the same moment.
-3. **Cleanup.** A retired key's Secret is deleted once no token signed with it can still be valid: the token lifetime plus `keyRotation.retentionGrace` (default `1h`) after its successor became active.
+3. **Cleanup.** A retired key's Secret is deleted once no token signed with it can still be valid: the longest token lifetime used with that key plus `keyRotation.retentionGrace` (default `1h`) after its successor became active. Every pod records its token lifetime on the current key (annotation `max-token-ttl`, which only ever grows), so shortening `jwt.tokenExpirationDuration` never deletes a key that older, longer-lived tokens still need.
 
 #### How replicas stay consistent
 
@@ -275,16 +275,16 @@ No pod ever signs with a key that another pod's JWKS doesn't contain:
 
 Because a ready pod may lag by up to `prePublish / 4`, consumers should cache the JWKS for less than `¾ × prePublish` (18h by default).
 
-The chart creates the required permissions (`rbac.create`): `secrets` get/list/watch/create/delete and `leases` get/create/update. Key secrets are not removed by `helm uninstall`; delete them via the label above if needed.
+The chart creates the required permissions (`rbac.create`): `secrets` get/list/watch/create/update/delete and `leases` get/create/update. Key secrets are not removed by `helm uninstall`; delete them via the label above if needed.
 
 ### Migrating from a mounted secret (e.g. cert-manager)
 
 Earlier versions mounted a secret configured via `certificateSecretName`, typically one issued by cert-manager. Upgrading needs no changes to your values:
 
 - On first start, the existing key pair is imported **byte for byte** as the first managed key. The key id stays the same, so tokens issued before the upgrade stay valid, and old and new pods sign with the same key during the rolling update.
-- The chart derives the import from `certificateSecretName` and the file names of `jwt.privateKeyFile` / `jwt.publicKeyFile` (default `tls.key` / `tls.crt`). To configure it explicitly, use `keyRotation.importSecret`, `keyRotation.importPrivateKey` and `keyRotation.importPublicKey`. Outside of the chart, set `KEY_ROTATION_IMPORT_SECRET`, or keep `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`.
+- The chart imports from `certificateSecretName` if `jwt.privateKeyFile` and `jwt.publicKeyFile` point into its `/certs` mount, using their file names as data keys. Key files from `additionalVolumes` stay mounted and are imported from there. To configure it explicitly, use `keyRotation.importSecret`, `keyRotation.importPrivateKey` and `keyRotation.importPublicKey`. Outside of the chart, set `KEY_ROTATION_IMPORT_SECRET`, or keep `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`.
 - The import happens only once, while no managed key exists. Afterwards the imported key is rotated like any other, and the original secret is never modified or deleted. Once a `<fullname>-signing-key-*` secret exists, you can remove the cert-manager `Certificate` and its secret.
-- If the import secret exists but can't be read or parsed, no key is generated. The error is logged and the import retried, so you never silently end up with a different key.
+- If a configured import source is missing, unreadable or invalid, no key is generated. The error is logged and the import retried, so you never silently end up with a different key. To start with a fresh key instead, remove the import configuration.
 
 To keep the old behaviour (mounted secret, no rotation), set `keyRotation.enabled=false`.
 

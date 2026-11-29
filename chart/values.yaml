@@ -107,7 +107,8 @@ keyRotation:
   retentionGrace: 1h
   # Migration: name of an existing secret (e.g. created by cert-manager) whose key pair is
   # imported once as the first managed key, so tokens issued before the upgrade stay valid.
-  # Defaults to certificateSecretName. The secret itself is never modified or deleted.
+  # Defaults to certificateSecretName if jwt.privateKeyFile / jwt.publicKeyFile point into its
+  # /certs mount. The secret itself is never modified or deleted.
   importSecret: ""
   # data keys inside importSecret, default to the file names of jwt.privateKeyFile /
   # jwt.publicKeyFile, then to tls.key / tls.crt

@@ -51,6 +51,7 @@ const (
 	keySecretLabelKeySet        = "aws-auth-jwt.woehrl01.github.io/key-set"
 	keySecretAnnotationCreated  = "aws-auth-jwt.woehrl01.github.io/created-at"
 	keySecretAnnotationActiveAt = "aws-auth-jwt.woehrl01.github.io/active-at"
+	keySecretAnnotationTokenTTL = "aws-auth-jwt.woehrl01.github.io/max-token-ttl"
 	keySecretDataPrivateKey     = "private.pem"
 	keySecretDataPublicKey      = "public.pem"
 
@@ -88,7 +89,11 @@ type managedKey struct {
 	resourceVersion string
 	createdAt       time.Time
 	activeAt        time.Time
-	material        *keyMaterial
+	// maxTokenTTL is the longest token lifetime any instance used while signing with
+	// this key. It only ever grows, so shortening TOKEN_EXPIRATION_DURATION never
+	// deletes a key that longer-lived tokens issued earlier still depend on.
+	maxTokenTTL time.Duration
+	material    *keyMaterial
 }
 
 // keyRing is a list of keys sorted by activation time (oldest first).
@@ -144,14 +149,14 @@ func planRotation(ring keyRing, now time.Time, cfg keyRotationSettings, tokenTTL
 		plan.createActiveAt = now.Add(cfg.prePublish)
 	}
 
-	retention := tokenTTL + cfg.retentionGrace
 	for i := 0; i < len(ring)-1; i++ {
 		successor := ring[i+1]
 		if successor.activeAt.After(now) {
 			break
 		}
 		// ring[i] stopped signing at successor.activeAt; the last token signed with it
-		// expires at most tokenTTL later.
+		// expires at most the longest token lifetime used with it later.
+		retention := max(tokenTTL, ring[i].maxTokenTTL) + cfg.retentionGrace
 		if !now.Before(successor.activeAt.Add(retention)) {
 			plan.delete = append(plan.delete, ring[i].name)
 		}
@@ -167,7 +172,7 @@ func keySecretSelector(prefix string) labels.Selector {
 }
 
 // newKeySecret wraps a key pair into a managed key secret.
-func newKeySecret(prefix string, createdAt, activeAt time.Time, private, public []byte) *corev1.Secret {
+func newKeySecret(prefix string, createdAt, activeAt time.Time, tokenTTL time.Duration, private, public []byte) *corev1.Secret {
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			// The name is derived from the activation time: if two instances ever try
@@ -180,6 +185,7 @@ func newKeySecret(prefix string, createdAt, activeAt time.Time, private, public 
 			Annotations: map[string]string{
 				keySecretAnnotationCreated:  createdAt.UTC().Format(time.RFC3339),
 				keySecretAnnotationActiveAt: activeAt.UTC().Format(time.RFC3339),
+				keySecretAnnotationTokenTTL: tokenTTL.String(),
 			},
 		},
 		Type: corev1.SecretTypeOpaque,
@@ -203,11 +209,14 @@ func parseKeySecret(secret *corev1.Secret) (*managedKey, error) {
 	if err != nil {
 		return nil, err
 	}
+	// a missing or invalid annotation falls back to the configured token lifetime
+	maxTokenTTL, _ := time.ParseDuration(secret.Annotations[keySecretAnnotationTokenTTL])
 	return &managedKey{
 		name:            secret.Name,
 		resourceVersion: secret.ResourceVersion,
 		createdAt:       createdAt,
 		activeAt:        activeAt,
+		maxTokenTTL:     maxTokenTTL,
 		material:        material,
 	}, nil
 }
@@ -378,11 +387,41 @@ func (p *kubernetesKeyProvider) checkFreshness(ctx context.Context) error {
 	return nil
 }
 
-// watchFreshness periodically confirms the informer cache against the API server.
-func (p *kubernetesKeyProvider) watchFreshness(ctx context.Context) {
+// recordTokenTTL raises the max-token-ttl annotation of the current signing key if
+// this instance issues tokens with a longer lifetime than recorded. Every instance
+// does this (not only the leader), so instances with a different configuration, e.g.
+// during a rollout, are accounted for. The update is guarded by the resource version,
+// so the recorded value can never decrease.
+func (p *kubernetesKeyProvider) recordTokenTTL(ctx context.Context) error {
+	key := (*p.ring.Load()).current(p.now())
+	if key == nil || key.maxTokenTTL >= p.tokenTTL {
+		return nil
+	}
+	secret, err := p.lister.Get(key.name)
+	if err != nil {
+		return err
+	}
+	updated := secret.DeepCopy()
+	if updated.Annotations == nil {
+		updated.Annotations = map[string]string{}
+	}
+	updated.Annotations[keySecretAnnotationTokenTTL] = p.tokenTTL.String()
+	if _, err := p.client.CoreV1().Secrets(p.cfg.namespace).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("could not record token lifetime on signing key %s: %w", key.name, err)
+	}
+	log.Infof("Recorded token lifetime %s on signing key %s", p.tokenTTL, key.name)
+	return nil
+}
+
+// maintain periodically confirms the informer cache against the API server and
+// records the token lifetime used with the current signing key.
+func (p *kubernetesKeyProvider) maintain(ctx context.Context) {
 	ticker := time.NewTicker(freshnessCheckInterval)
 	defer ticker.Stop()
 	for {
+		if err := p.recordTokenTTL(ctx); err != nil {
+			log.Warn(err)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -410,7 +449,7 @@ func (p *kubernetesKeyProvider) Run(ctx context.Context) error {
 	p.rebuild()
 	// the initial sync is a fresh list from the API server
 	p.lastConfirmed.Store(p.now().UnixNano())
-	go p.watchFreshness(ctx)
+	go p.maintain(ctx)
 	log.Infof("Watching signing key secrets in namespace %s with selector %s", p.cfg.namespace, keySecretSelector(p.cfg.secretPrefix))
 
 	lock := &resourcelock.LeaseLock{
@@ -489,7 +528,7 @@ func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		secret := newKeySecret(p.cfg.secretPrefix, now, plan.createActiveAt, private, public)
+		secret := newKeySecret(p.cfg.secretPrefix, now, plan.createActiveAt, p.tokenTTL, private, public)
 		created, err := p.client.CoreV1().Secrets(p.cfg.namespace).Create(ctx, secret, metav1.CreateOptions{})
 		switch {
 		case apierrors.IsAlreadyExists(err):
@@ -532,37 +571,37 @@ func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 //  1. the secret configured via KEY_ROTATION_IMPORT_SECRET
 //  2. the files configured via PRIVATE_KEY_FILE / PUBLIC_KEY_FILE
 //
-// If an import source is configured but temporarily unreadable an error is returned
-// (and the bootstrap retried), rather than silently generating a different key.
-// A fresh key pair is only generated if no import source exists.
+// A configured import source must succeed: if it is missing, unreadable or invalid,
+// an error is returned and the bootstrap retried, rather than silently persisting a
+// different key that pre-upgrade tokens cannot be verified with. To start with a fresh
+// key instead, remove the import configuration. A fresh key pair is only generated if
+// no import source is configured at all.
 func (p *kubernetesKeyProvider) initialKeyPair(ctx context.Context) ([]byte, []byte, error) {
+	const hint = "remove the import configuration to start with a newly generated key instead"
+
 	if name := p.cfg.importSecret; name != "" {
 		secret, err := p.client.CoreV1().Secrets(p.cfg.namespace).Get(ctx, name, metav1.GetOptions{})
-		switch {
-		case apierrors.IsNotFound(err):
-			log.Warnf("Import secret %s not found, generating a new signing key instead", name)
-		case err != nil:
-			return nil, nil, fmt.Errorf("could not read import secret %s: %w", name, err)
-		default:
-			private, public := secret.Data[p.cfg.importPrivateKey], secret.Data[p.cfg.importPublicKey]
-			if _, err := getKeyMaterialFromKeys(private, public); err != nil {
-				return nil, nil, fmt.Errorf("import secret %s (keys %s, %s) is invalid: %w", name, p.cfg.importPrivateKey, p.cfg.importPublicKey, err)
-			}
-			log.Infof("Importing existing key pair from secret %s as initial signing key", name)
-			return private, public, nil
+		if err != nil {
+			return nil, nil, fmt.Errorf("could not read import secret %s (%s): %w", name, hint, err)
 		}
+		private, public := secret.Data[p.cfg.importPrivateKey], secret.Data[p.cfg.importPublicKey]
+		if _, err := getKeyMaterialFromKeys(private, public); err != nil {
+			return nil, nil, fmt.Errorf("import secret %s (keys %s, %s) is invalid (%s): %w", name, p.cfg.importPrivateKey, p.cfg.importPublicKey, hint, err)
+		}
+		log.Infof("Importing existing key pair from secret %s as initial signing key", name)
+		return private, public, nil
 	}
 
 	if p.cfg.importPrivateKeyFile != "" && p.cfg.importPublicKeyFile != "" {
 		private, public, err := getPrivateKeysFromFile(p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile)
-		if err == nil {
-			if _, err := getKeyMaterialFromKeys(private, public); err != nil {
-				return nil, nil, fmt.Errorf("key files %s, %s are invalid: %w", p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile, err)
-			}
-			log.Infof("Importing existing key pair from %s as initial signing key", p.cfg.importPrivateKeyFile)
-			return private, public, nil
+		if err != nil {
+			return nil, nil, fmt.Errorf("could not read key files for import (%s): %w", hint, err)
 		}
-		log.Warnf("Could not read key files for import (%s), generating a new signing key instead", err)
+		if _, err := getKeyMaterialFromKeys(private, public); err != nil {
+			return nil, nil, fmt.Errorf("key files %s, %s are invalid (%s): %w", p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile, hint, err)
+		}
+		log.Infof("Importing existing key pair from %s as initial signing key", p.cfg.importPrivateKeyFile)
+		return private, public, nil
 	}
 
 	return getPrivateKeysGenerated()
@@ -594,20 +633,22 @@ func (p *kubernetesKeyProvider) onChange() {
 
 // rebuild recomputes the key ring from the informer cache.
 func (p *kubernetesKeyProvider) rebuild() {
+	// Snapshot under the lock: otherwise a rebuild holding an older snapshot could
+	// publish it after a concurrent rebuild already published a newer one.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	secrets, err := p.lister.List(keySecretSelector(p.cfg.secretPrefix))
 	if err != nil {
 		log.Errorf("Could not list signing key secrets: %s", err)
 		return
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	parsed := make(map[string]*managedKey, len(secrets))
 	keys := make([]*managedKey, 0, len(secrets))
 	for _, secret := range secrets {
 		key, ok := p.parsed[secret.Name]
-		if !ok || key.resourceVersion != secret.ResourceVersion {
+		if !ok || key.resourceVersion == "" || key.resourceVersion != secret.ResourceVersion {
 			key, err = parseKeySecret(secret)
 			if err != nil {
 				log.Warnf("Ignoring invalid signing key secret %s: %s", secret.Name, err)

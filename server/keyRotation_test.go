@@ -132,6 +132,92 @@ func TestPlanRotation(t *testing.T) {
 	}
 }
 
+// Shortening the token lifetime must not delete a key that longer-lived tokens issued
+// earlier were signed with.
+func TestPlanRotationUsesRecordedTokenTTL(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	cfg := testRotationSettings
+	k1 := testKey(t, "k1", t0)
+	k1.maxTokenTTL = 24 * time.Hour
+	k2 := testKey(t, "k2", t0.Add(cfg.interval))
+	ring := newKeyRing([]*managedKey{k1, k2})
+
+	// configured lifetime is now only 1h (testTokenTTL)
+	if plan := planRotation(ring, t0.Add(cfg.interval+testTokenTTL+cfg.retentionGrace), cfg, testTokenTTL); len(plan.delete) != 0 {
+		t.Fatalf("key deleted while 24h tokens may still be valid: %v", plan.delete)
+	}
+	if plan := planRotation(ring, t0.Add(cfg.interval+24*time.Hour+cfg.retentionGrace), cfg, testTokenTTL); len(plan.delete) != 1 {
+		t.Fatalf("expected key to be deleted after the recorded lifetime, got %v", plan.delete)
+	}
+}
+
+func TestRecordTokenTTLOnlyGrows(t *testing.T) {
+	ctx := context.Background()
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	client := fake.NewSimpleClientset()
+	p := startTestProvider(t, client, clock, testRotationSettings) // tokenTTL 1h
+	if err := p.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "bootstrap key", func() bool { return p.ready() == nil })
+	recordedTTL := func() string {
+		return listKeySecrets(t, client)[0].Annotations[keySecretAnnotationTokenTTL]
+	}
+	if got := recordedTTL(); got != testTokenTTL.String() {
+		t.Fatalf("expected the creating instance to record its lifetime, got %q", got)
+	}
+
+	// an instance with a longer lifetime (e.g. new config during a rollout) raises it
+	longer := startTestProvider(t, client, clock, testRotationSettings)
+	longer.tokenTTL = 24 * time.Hour
+	if err := longer.recordTokenTTL(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := recordedTTL(); got != "24h0m0s" {
+		t.Fatalf("expected recorded lifetime 24h, got %q", got)
+	}
+
+	// an instance with a shorter lifetime never lowers it
+	waitFor(t, "updated annotation in cache", func() bool {
+		key, _ := p.signingKey()
+		return key != nil && (*p.ring.Load())[0].maxTokenTTL == 24*time.Hour
+	})
+	if err := p.recordTokenTTL(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := recordedTTL(); got != "24h0m0s" {
+		t.Fatalf("recorded lifetime must not shrink, got %q", got)
+	}
+}
+
+func TestKubernetesKeyProviderImportFailsOnMissingSources(t *testing.T) {
+	t.Run("missing secret", func(t *testing.T) {
+		cfg := testRotationSettings
+		cfg.importSecret = "does-not-exist"
+		client := fake.NewSimpleClientset()
+		p := startTestProvider(t, client, &fakeClock{now: time.Now()}, cfg)
+		if err := p.reconcile(context.Background()); err == nil {
+			t.Fatal("expected an error for a missing import secret")
+		}
+		if n := len(listKeySecrets(t, client)); n != 0 {
+			t.Fatalf("expected no key to be generated, got %d", n)
+		}
+	})
+	t.Run("missing files", func(t *testing.T) {
+		cfg := testRotationSettings
+		cfg.importPrivateKeyFile = t.TempDir() + "/tls.key"
+		cfg.importPublicKeyFile = t.TempDir() + "/tls.crt"
+		client := fake.NewSimpleClientset()
+		p := startTestProvider(t, client, &fakeClock{now: time.Now()}, cfg)
+		if err := p.reconcile(context.Background()); err == nil {
+			t.Fatal("expected an error for unreadable key files")
+		}
+		if n := len(listKeySecrets(t, client)); n != 0 {
+			t.Fatalf("expected no key to be generated, got %d", n)
+		}
+	})
+}
+
 func TestKeyRingCurrent(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	k1 := testKey(t, "k1", t0)
@@ -461,7 +547,7 @@ func TestCheckFreshnessDetectsMissedKey(t *testing.T) {
 	confirmed := p.lastConfirmed.Load()
 
 	private, public, _ := getPrivateKeysGenerated()
-	secret := newKeySecret(testRotationSettings.secretPrefix, time.Now(), time.Now().Add(time.Hour), private, public)
+	secret := newKeySecret(testRotationSettings.secretPrefix, time.Now(), time.Now().Add(time.Hour), testTokenTTL, private, public)
 	if _, err := client.CoreV1().Secrets(testNamespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +579,7 @@ func TestKeyRotationSettingsValidate(t *testing.T) {
 }
 
 func TestKubernetesKeyProviderIgnoresInvalidSecrets(t *testing.T) {
-	invalid := newKeySecret(testRotationSettings.secretPrefix, time.Now(), time.Now(), []byte("nope"), []byte("nope"))
+	invalid := newKeySecret(testRotationSettings.secretPrefix, time.Now(), time.Now(), testTokenTTL, []byte("nope"), []byte("nope"))
 	invalid.Namespace = testNamespace
 	client := fake.NewSimpleClientset(invalid)
 	clock := &fakeClock{now: time.Now()}

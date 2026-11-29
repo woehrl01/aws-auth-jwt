@@ -63,10 +63,17 @@ Create the name of the service account to use
 
 {{/*
 Secret whose key pair is imported as the first managed signing key.
-Falls back to the deprecated certificateSecretName so upgrades keep the existing key.
+Falls back to the deprecated certificateSecretName so upgrades keep the existing key,
+but only if the legacy key paths actually pointed into its /certs mount. Otherwise the
+previous setup signed with other files (e.g. from additionalVolumes, which stay mounted),
+and those are imported via PRIVATE_KEY_FILE / PUBLIC_KEY_FILE instead.
 */}}
 {{- define "aws-auth-jwt.keyRotationImportSecret" -}}
-{{- .Values.keyRotation.importSecret | default .Values.certificateSecretName }}
+{{- if .Values.keyRotation.importSecret }}
+{{- .Values.keyRotation.importSecret }}
+{{- else if and .Values.certificateSecretName (hasPrefix "/certs/" .Values.jwt.privateKeyFile) (hasPrefix "/certs/" .Values.jwt.publicKeyFile) }}
+{{- .Values.certificateSecretName }}
+{{- end }}
 {{- end }}
 
 {{/*

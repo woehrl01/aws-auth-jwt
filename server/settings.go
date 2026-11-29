@@ -58,7 +58,7 @@ var settings Settings
 // minPrePublish is the shortest allowed time between publishing a new key and signing with it.
 const minPrePublish = 1 * time.Hour
 
-const serviceAccountNamespaceFile ="/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+const serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
 func initSettings() {
 	settings = Settings{
