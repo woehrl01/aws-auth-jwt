@@ -78,6 +78,13 @@ additionalVolumeMounts: []
 
 revisionHistoryLimit: 10
 
+# On SIGTERM the pod reports not ready and keeps serving for shutdownDelay (Go duration),
+# so it is removed from the Service endpoints before it stops accepting connections.
+shutdownDelay: 5s
+
+# must be greater than shutdownDelay + 10s
+terminationGracePeriodSeconds: 30
+
 pdb:
   enabled: false
   # Set either minAvailable or maxUnavailable (minAvailable takes precedence, 0 is allowed).
@@ -88,6 +95,9 @@ pdb:
 jwt:
   # name of the issuer used in the JWT token
   issuer: aws-auth-jwt
+  # If set, logins must carry this value in the signed X-Vault-AWS-IAM-Server-ID header
+  # (client: --iam-server-id), which prevents replaying signed requests made for another service.
+  iamServerId: ""
   # DEPRECATED: only used when keyRotation.enabled is false, or to derive the key names
   # of the secret imported during migration (see keyRotation.importSecret).
   # path to the public key file. If empty, the key pair is generated

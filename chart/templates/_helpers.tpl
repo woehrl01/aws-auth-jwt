@@ -115,3 +115,17 @@ Name of the leader election Lease. Matches the server default
 {{- define "aws-auth-jwt.keyRotationLeaseName" -}}
 {{- get (.Values.env | default dict) "KEY_ROTATION_LEASE_NAME" | default (printf "%s-key-rotation" (include "aws-auth-jwt.fullname" .)) }}
 {{- end }}
+
+{{/*
+Seconds of a Go duration string such as "5s", "1m30s" or "500ms" (as a float string).
+Only used to validate terminationGracePeriodSeconds against shutdownDelay.
+*/}}
+{{- define "aws-auth-jwt.durationSeconds" -}}
+{{- $factors := dict "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "µs" 0.000001 "ns" 0.000000001 }}
+{{- $total := 0.0 }}
+{{- range regexFindAll "[0-9.]+(ns|us|µs|ms|s|m|h)" . -1 }}
+{{- $num := regexFind "^[0-9.]+" . }}
+{{- $total = addf $total (mulf ($num | float64) (get $factors (trimPrefix $num .))) }}
+{{- end }}
+{{- $total }}
+{{- end }}
