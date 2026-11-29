@@ -80,8 +80,10 @@ revisionHistoryLimit: 10
 
 pdb:
   enabled: false
-  minAvailable: 1
-  maxUnavailable: ""
+  # Set either minAvailable or maxUnavailable (minAvailable takes precedence, 0 is allowed).
+  # Defaults to maxUnavailable: 1. minAvailable >= 1 requires more than one replica.
+  # minAvailable: 1
+  maxUnavailable: 1
 
 jwt:
   # name of the issuer used in the JWT token

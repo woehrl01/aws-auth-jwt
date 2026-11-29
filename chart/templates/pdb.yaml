@@ -1,17 +1,30 @@
 {{- if .Values.pdb.enabled -}}
+{{- $replicas := ternary .Values.autoscaling.minReplicas .Values.replicaCount .Values.autoscaling.enabled | int }}
+{{- $hasMin := and (hasKey .Values.pdb "minAvailable") (ne (toString .Values.pdb.minAvailable) "") }}
+{{- if $hasMin }}
+{{- $min := toString .Values.pdb.minAvailable }}
+{{- $blocking := ternary (and (ne $min "0%") (ne (trimSuffix "%" $min | atoi) 0)) (ge (atoi $min) 1) (hasSuffix "%" $min) }}
+{{- if and $blocking (le $replicas 1) }}
+{{- fail (printf "pdb.minAvailable=%s with a single replica blocks every voluntary eviction (e.g. node drains). Increase replicaCount / autoscaling.minReplicas, or use pdb.maxUnavailable instead." $min) }}
+{{- end }}
+{{- end }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: {{ include "aws-auth-jwt.fullname" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "aws-auth-jwt.labels" . | nindent 4 }}
 spec:
-  {{- if .Values.pdb.minAvailable }}
+  {{- if $hasMin }}
   minAvailable: {{ .Values.pdb.minAvailable }}
-  {{- else }}
+  {{- else if and (hasKey .Values.pdb "maxUnavailable") (ne (toString .Values.pdb.maxUnavailable) "") }}
   maxUnavailable: {{ .Values.pdb.maxUnavailable }}
+  {{- else }}
+  maxUnavailable: 1
   {{- end }}
-  selector: 
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
     matchLabels:
       {{- include "aws-auth-jwt.selectorLabels" . | nindent 6 }}
 {{- end -}}
