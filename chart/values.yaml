@@ -140,11 +140,25 @@ rbac:
   create: true
 
 opa:
-  # content of the policy file, will be mounted as a volume at /policy/policy.rego
+  # content of the policy file, will be mounted as a volume at /policy/policy.rego.
+  # The default denies every login. Replace it with your own rules, see the README.
   policyInline: |
     package awsauthjwt.authz
-    default allow := true
-    default claims := {}
+
+    # Deny unless a rule below allows the request.
+    default allow := false
+
+    # Example: issue tokens for "my-api" to identities of one AWS account,
+    # and add a claim for one role.
+    #
+    # allow if {
+    #     input.sts.account_id == "123456789012"
+    #     input.audience == "my-api"
+    # }
+    #
+    # claims["team"] := "payments" if {
+    #     input.sts.arn == "arn:aws:iam::123456789012:role/payments-service"
+    # }
 
   additionalFiles: {}
 
