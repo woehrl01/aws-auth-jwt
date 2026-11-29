@@ -27,6 +27,10 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "aws-auth-jwt.serviceAccountName" . }}
+      {{- if not .Values.keyRotation.enabled }}
+      # the Kubernetes API is only used for key rotation
+      automountServiceAccountToken: false
+      {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
