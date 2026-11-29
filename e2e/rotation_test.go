@@ -19,7 +19,8 @@ import (
 // Pre-publishing happens for real: the release is installed with interval 3h,
 // so bootstrap can be verified without the next key appearing, then upgraded
 // to interval 61m with prePublish 1h (the minimum), which makes the leader
-// create the next key about a minute after the first one became active.
+// create the next key about a minute after the first one became active. It
+// then goes back to 3h, so no further key is due while the test continues.
 // Activation and cleanup are hours away by design, so the test moves the
 // key's active-at annotation into the past instead of waiting. Everything
 // else (leader election, informers, JWKS, signing) is the real thing.
@@ -43,7 +44,7 @@ func TestKeyRotation(t *testing.T) {
 
 	// Bootstrap: two replicas, one leader, exactly one key.
 	k1 := waitForKeys(t, ns, 1, time.Minute)[0]
-	eventually(t, time.Minute, "exactly one leader", func() error {
+	eventually(t, time.Minute, "exactly one leader", func(ctx context.Context) error {
 		var leaders []string
 		for pod, tg := range pods {
 			resp, err := tg.request(t, http.MethodGet, "/metrics", "", nil)
@@ -74,6 +75,12 @@ func TestKeyRotation(t *testing.T) {
 	}
 	assertAllPods(t, pods, []string{k2.kid, k1.kid}, k1.kid)
 
+	// Back to the long interval: with 61m a third key would be due a minute
+	// after k2 activates and race the assertions below.
+	install("3h")
+	pods = forwardPods(t, ns, 2)
+	assertAllPods(t, pods, []string{k2.kid, k1.kid}, k1.kid)
+
 	// Activation: all replicas switch to the new key, the old one stays published.
 	t.Log("activating the pre-published key")
 	setActiveAt(t, ns, k2.name, time.Now().Add(-time.Second))
@@ -91,7 +98,7 @@ func TestKeyRotation(t *testing.T) {
 	activated := time.Now().Add(-(tokenTTL + 10*time.Minute))
 	setActiveAt(t, ns, k1.name, activated.Add(-time.Hour))
 	setActiveAt(t, ns, k2.name, activated)
-	eventually(t, 3*time.Minute, "retired key secret to be deleted", func() error {
+	eventually(t, 3*time.Minute, "retired key secret to be deleted", func(ctx context.Context) error {
 		keys, err := keySecrets(ctx, ns)
 		if err != nil {
 			return err
@@ -104,7 +111,7 @@ func TestKeyRotation(t *testing.T) {
 		return nil
 	})
 	for pod, tg := range pods {
-		eventually(t, time.Minute, pod+" to drop the retired key from its JWKS", func() error {
+		eventually(t, time.Minute, pod+" to drop the retired key from its JWKS", func(ctx context.Context) error {
 			set := tg.jwks(t)
 			if set.has(k1.kid) {
 				return fmt.Errorf("jwks still contains %s: %v", k1.kid, set.kids())
@@ -128,7 +135,7 @@ func TestKeyRotation(t *testing.T) {
 func assertAllPods(t *testing.T, pods map[string]target, wantKids []string, signingKid string) {
 	t.Helper()
 	for pod, tg := range pods {
-		eventually(t, time.Minute, fmt.Sprintf("%s to publish %v and sign with %s", pod, wantKids, signingKid), func() error {
+		eventually(t, time.Minute, fmt.Sprintf("%s to publish %v and sign with %s", pod, wantKids, signingKid), func(ctx context.Context) error {
 			if resp, err := tg.request(t, http.MethodGet, "/readyz", "", nil); err != nil || resp.status != http.StatusOK {
 				return fmt.Errorf("not ready: %v %d", err, resp.status)
 			}

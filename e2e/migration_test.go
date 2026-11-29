@@ -44,7 +44,7 @@ func TestMigration(t *testing.T) {
 	setupReleaseNamespace(t, ns)
 
 	// 1. cert-manager issued certificate, as documented for the legacy setup.
-	eventually(t, 2*time.Minute, "cert-manager webhook to accept the Certificate", func() error {
+	eventually(t, 2*time.Minute, "cert-manager webhook to accept the Certificate", func(ctx context.Context) error {
 		return k.apply(ctx, fmt.Sprintf(`apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:

@@ -151,9 +151,9 @@ func readyPods(ctx context.Context, ns string) ([]string, error) {
 func forwardPods(t *testing.T, ns string, want int) map[string]target {
 	t.Helper()
 	var pods []string
-	eventually(t, 2*time.Minute, fmt.Sprintf("%d ready pods in %s", want, ns), func() error {
+	eventually(t, 2*time.Minute, fmt.Sprintf("%d ready pods in %s", want, ns), func(ctx context.Context) error {
 		var err error
-		if pods, err = readyPods(context.Background(), ns); err != nil {
+		if pods, err = readyPods(ctx, ns); err != nil {
 			return err
 		}
 		if len(pods) != want {
@@ -220,9 +220,9 @@ func keySecrets(ctx context.Context, ns string) ([]keySecret, error) {
 func waitForKeys(t *testing.T, ns string, n int, timeout time.Duration) []keySecret {
 	t.Helper()
 	var keys []keySecret
-	eventually(t, timeout, fmt.Sprintf("%d signing key secrets in %s", n, ns), func() error {
+	eventually(t, timeout, fmt.Sprintf("%d signing key secrets in %s", n, ns), func(ctx context.Context) error {
 		var err error
-		if keys, err = keySecrets(context.Background(), ns); err != nil {
+		if keys, err = keySecrets(ctx, ns); err != nil {
 			return err
 		}
 		if len(keys) != n {
@@ -239,19 +239,22 @@ func keyID(publicPEM []byte) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-// eventually retries f until it succeeds or the timeout is reached.
-func eventually(t *testing.T, timeout time.Duration, what string, f func() error) {
+// eventually retries f until it succeeds or the timeout is reached. f gets a
+// context that ends at the deadline, so stalled kubectl calls are cancelled too.
+func eventually(t *testing.T, timeout time.Duration, what string, f func(ctx context.Context) error) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	for {
-		err := f()
+		err := f(ctx)
 		if err == nil {
 			return
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ctx.Done():
 			t.Fatalf("timed out after %s waiting for %s: %v", timeout, what, err)
+		case <-time.After(2 * time.Second):
 		}
-		time.Sleep(2 * time.Second)
 	}
 }
 

@@ -165,22 +165,23 @@ func rewriteSTSDNS(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if strings.Contains(corefile, stsHost) {
-		return nil
+	if !strings.Contains(corefile, stsHost) {
+		svc := fmt.Sprintf("sts.%s.svc.cluster.local", flociNamespace)
+		rule := fmt.Sprintf(".:53 {\n    rewrite stop {\n        name exact %[1]s %[2]s\n        answer name %[2]s %[1]s\n    }", stsHost, svc)
+		if !strings.Contains(corefile, ".:53 {") {
+			return fmt.Errorf("unexpected Corefile:\n%s", corefile)
+		}
+		patch, err := json.Marshal(map[string]any{"data": map[string]string{"Corefile": strings.Replace(corefile, ".:53 {", rule, 1)}})
+		if err != nil {
+			return err
+		}
+		logf("rewriting %s to %s in CoreDNS", stsHost, svc)
+		if err := k.run(ctx, "kubectl", "-n", "kube-system", "patch", "configmap", "coredns", "--type", "merge", "-p", string(patch)); err != nil {
+			return err
+		}
 	}
-	svc := fmt.Sprintf("sts.%s.svc.cluster.local", flociNamespace)
-	rule := fmt.Sprintf(".:53 {\n    rewrite stop {\n        name exact %[1]s %[2]s\n        answer name %[2]s %[1]s\n    }", stsHost, svc)
-	if !strings.Contains(corefile, ".:53 {") {
-		return fmt.Errorf("unexpected Corefile:\n%s", corefile)
-	}
-	patch, err := json.Marshal(map[string]any{"data": map[string]string{"Corefile": strings.Replace(corefile, ".:53 {", rule, 1)}})
-	if err != nil {
-		return err
-	}
-	logf("rewriting %s to %s in CoreDNS", stsHost, svc)
-	if err := k.run(ctx, "kubectl", "-n", "kube-system", "patch", "configmap", "coredns", "--type", "merge", "-p", string(patch)); err != nil {
-		return err
-	}
+	// Restart even if the rule exists: in a reused cluster CoreDNS still caches
+	// the ClusterIP of the previous run's (now deleted) STS proxy service.
 	if err := k.run(ctx, "kubectl", "-n", "kube-system", "rollout", "restart", "deployment/coredns"); err != nil {
 		return err
 	}
