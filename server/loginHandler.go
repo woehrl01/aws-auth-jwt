@@ -10,7 +10,6 @@ import (
 
 	"github.com/go-openapi/runtime/middleware/header"
 	"github.com/golang-jwt/jwt/v5"
-	vault "github.com/hashicorp/vault/api"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -39,6 +38,14 @@ type UpstreamResponseSuccess struct {
 
 type UpstreamResponseError struct {
 	ErrorMessage string
+}
+
+type loginResponse struct {
+	Auth loginResponseAuth `json:"auth"`
+}
+
+type loginResponseAuth struct {
+	ClientToken string `json:"client_token"`
 }
 
 func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -223,11 +230,8 @@ func handleSuccessfulLogin(r *http.Request, upstreamResponse *UpstreamResponseSu
 		"ip":  r.RemoteAddr,
 	}).Info("Login successful")
 
-	secret := &vault.Secret{
-		Auth: &vault.SecretAuth{
-			ClientToken: signedToken,
-		},
-	}
+	// Same response shape as the Vault login endpoint, so Vault clients keep working.
+	secret := loginResponse{Auth: loginResponseAuth{ClientToken: signedToken}}
 
 	w.WriteHeader(http.StatusOK)
 	if err := json.NewEncoder(w).Encode(secret); err != nil {

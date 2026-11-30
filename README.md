@@ -349,7 +349,7 @@ To keep the old behaviour (mounted secret, no rotation), set `keyRotation.enable
 What the service does for you, and what you need to configure:
 
 - **Deny by default.** Without a policy, no tokens are issued. Restrict `allow` to your AWS accounts and audiences, and check the audience via `input.audience`, which is always the token's `aud`.
-- **Replay protection.** A signed login request is valid for about 15 minutes, and anyone who receives it could replay it, including another service that accepts the same login API. Set `IAM_SERVER_ID` (chart: `jwt.iamServerId`) so that only requests signed for this server are accepted.
+- **Replay protection.** A signed login request is valid for about 15 minutes, and anyone who receives it could replay it, including another service that accepts the same login API. Set `IAM_SERVER_ID` (chart: `jwt.iamServerId`) so that only requests signed for this server are accepted. Presigned GET logins with an `X-Amz-Expires` parameter are rejected, because it would let the signer extend that window to up to 7 days.
 - **Request limits.** Login bodies are limited to 1 MiB, the HTTP server enforces read, write and idle timeouts, and the STS round trip is bounded to 10 seconds.
 - **No credentials in logs.** The signed STS request is redacted from debug logs, and the client never forwards a `VAULT_TOKEN` from its environment.
 - **Hardened container.** The image runs as non-root (`65532`), and the chart defaults to a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile.
@@ -369,6 +369,8 @@ chmod +x aws_auth_jwt_client
 ```
 
 If the server sets `IAM_SERVER_ID`, pass the same value with `--iam-server-id` (or `AWS_AUTH_JWT_IAM_SERVER_ID`).
+
+To verify the server against a private CA, use `--ca-cert` (a PEM file) or `--ca-path` (a directory of PEM files). For mutual TLS, use `--client-cert` and `--client-key`. To verify the certificate against a different host name than the one in `--addr` (for example when connecting through an IP address or a tunnel), use `--tls-server-name`. Each flag can also be set with an environment variable: `AWS_AUTH_JWT_CA_CERT`, `AWS_AUTH_JWT_CA_PATH`, `AWS_AUTH_JWT_CLIENT_CERT`, `AWS_AUTH_JWT_CLIENT_KEY` and `AWS_AUTH_JWT_TLS_SERVER_NAME`. The Vault client variables `VAULT_CACERT`, `VAULT_CAPATH`, `VAULT_CLIENT_CERT`, `VAULT_CLIENT_KEY` and `VAULT_TLS_SERVER_NAME` are also honored. The client won't follow redirects from HTTPS to HTTP.
 
 The token is printed to stdout, so it's easy to use in scripts:
 
@@ -473,12 +475,12 @@ On Ctrl-C, or shortly before the `go test` timeout, the suite prints diagnostics
 
 ## Prior art
 
-- [hashicorp/vault](https://github.com/hashicorp/vault): this project reuses Vault's AWS auth method for STS-based validation.
+- [hashicorp/vault](https://github.com/hashicorp/vault): the login API and the STS request validation follow Vault's AWS auth method, so Vault clients work unchanged.
 - [kubernetes-sigs/aws-iam-authenticator](https://github.com/kubernetes-sigs/aws-iam-authenticator): uses the same mechanism to authenticate IAM identities to Kubernetes.
 
 ## Disclaimer
 
-This service wraps the Vault AWS auth method for token validation. This project is not affiliated with HashiCorp, Inc. or Amazon Web Services (AWS) in any way.
+This project is not affiliated with HashiCorp, Inc. or Amazon Web Services (AWS) in any way.
 
 ---
 

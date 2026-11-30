@@ -17,7 +17,6 @@ func TestRedirectsToLogrus(t *testing.T) {
 	log.SetLevel(log.DebugLevel)
 	RedirectAll()
 
-	HCLog("vault").Warn("hclog message", "key", "value")
 	klog.InfoS("klog message", "lease", "x")
 	klog.V(2).Info("klog verbose")
 	stdlog.Print("stdlib message")
@@ -25,7 +24,6 @@ func TestRedirectsToLogrus(t *testing.T) {
 
 	out := buf.String()
 	for _, want := range []string{
-		`level=warning msg="hclog message" key=value logger=vault`,
 		`level=info msg="klog message" lease=x`,
 		`level=debug msg="klog verbose"`,
 		`stdlib message`,

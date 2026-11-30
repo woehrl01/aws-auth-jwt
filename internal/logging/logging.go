@@ -1,17 +1,15 @@
 // Package logging routes every logging facility used by this project and its
-// dependencies (stdlib log, hclog, klog/logr) through logrus, so that all output
+// dependencies (stdlib log, klog/logr) through logrus, so that all output
 // shares the same format, level and destination.
 package logging
 
 import (
 	"flag"
 	"fmt"
-	"io"
 	stdlog "log"
 	"strings"
 
 	"github.com/go-logr/logr"
-	"github.com/hashicorp/go-hclog"
 	log "github.com/sirupsen/logrus"
 	"k8s.io/klog/v2"
 )
@@ -43,38 +41,6 @@ type stdlogWriter struct{}
 func (stdlogWriter) Write(p []byte) (int, error) {
 	log.Info(strings.TrimRight(string(p), "\n"))
 	return len(p), nil
-}
-
-// HCLog returns an hclog.Logger that forwards all records to logrus.
-func HCLog(name string) hclog.Logger {
-	logger := hclog.NewInterceptLogger(&hclog.LoggerOptions{
-		Name:   name,
-		Level:  hclog.Trace, // filtering is done by logrus
-		Output: io.Discard,
-	})
-	logger.RegisterSink(hclogSink{})
-	return logger
-}
-
-type hclogSink struct{}
-
-func (hclogSink) Accept(name string, level hclog.Level, msg string, args ...interface{}) {
-	entry := log.WithFields(pairsToFields(args))
-	if name != "" {
-		entry = entry.WithField("logger", name)
-	}
-	switch level {
-	case hclog.Trace:
-		entry.Trace(msg)
-	case hclog.Debug:
-		entry.Debug(msg)
-	case hclog.Warn:
-		entry.Warn(msg)
-	case hclog.Error:
-		entry.Error(msg)
-	default:
-		entry.Info(msg)
-	}
 }
 
 // logrSink implements logr.LogSink on top of logrus.

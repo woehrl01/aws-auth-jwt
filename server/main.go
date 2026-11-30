@@ -103,7 +103,7 @@ func startServer(ctx context.Context) {
 
 	loginHandler := &loginHandler{
 		keys:      keys,
-		upstream:  NewVaultUpstream(),
+		upstream:  NewSTSUpstream(settings.iamServerID),
 		validator: NewAccessValidator(),
 	}
 
