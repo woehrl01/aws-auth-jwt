@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
 const (
@@ -73,6 +75,7 @@ default precheck := false
 
 precheck if {
 	input.auth_method == "aws"
+	input.aws.account_id in {"` + accountID + `", "notset"}
 	input.audience in {"generic", "my-api"}
 }
 
@@ -268,12 +271,21 @@ spec:
 
 	t.Run("AWS login denied by the precheck does not call STS", func(t *testing.T) {
 		const stsCalls = "aws_auth_jwt_sts_backend_duration_seconds_count"
-		before := grepLines(metrics(t), stsCalls)
-		if resp := tg.login(t, loginRequest(t, developerCreds, map[string]any{"role": "unknown-api"})); resp.status != http.StatusUnauthorized {
-			t.Fatalf("status %d, want 401: %s", resp.status, resp.body)
-		}
-		if after := grepLines(metrics(t), stsCalls); after != before {
-			t.Errorf("STS called: %q -> %q", before, after)
+		// an access key id of the account 029608264753
+		foreign := aws.Credentials{AccessKeyID: "ASIAQNZGKIQY56JQ7WML", SecretAccessKey: "secret", SessionToken: "token"}
+		for name, req := range map[string]map[string]any{
+			"unknown audience":  loginRequest(t, developerCreds, map[string]any{"role": "unknown-api"}),
+			"untrusted account": loginRequest(t, foreign, map[string]any{"role": "my-api"}),
+		} {
+			t.Run(name, func(t *testing.T) {
+				before := grepLines(metrics(t), stsCalls)
+				if resp := tg.login(t, req); resp.status != http.StatusUnauthorized {
+					t.Fatalf("status %d, want 401: %s", resp.status, resp.body)
+				}
+				if after := grepLines(metrics(t), stsCalls); after != before {
+					t.Errorf("STS called: %q -> %q", before, after)
+				}
+			})
 		}
 	})
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,8 +33,11 @@ audiences := {"payments-api"}
 # with the unverified request
 default precheck := false
 
+# input.aws.account_id is decoded from the unverified access key id, "notset" for
+# old access keys
 precheck if {
 	input.auth_method == "aws"
+	input.aws.account_id in {"123456789012", "notset"}
 	input.audience in audiences
 }
 
@@ -322,24 +326,66 @@ func TestAWSPolicyInputHasAuthMethod(t *testing.T) {
 	}
 }
 
+// awsLoginBody returns a login request signed (as far as the precheck can tell)
+// with the access key id.
+func awsLoginBody(keyID, role string) string {
+	headers, _ := json.Marshal(map[string]any{"Authorization": "AWS4-HMAC-SHA256 Credential=" + keyID + "/20261130/us-east-1/sts/aws4_request, SignedHeaders=host, Signature=abc"})
+	body, _ := json.Marshal(map[string]any{"role": role, "iam_request_headers": base64.StdEncoding.EncodeToString(headers)})
+	return string(body)
+}
+
 func TestAWSLoginPrecheck(t *testing.T) {
 	captureLogs(t)
 	validator := NewAccessValidatorInternal(rego.Module("policy.rego", examplePolicy))
 	upstream := &mockUpstream{response: UpstreamResponse{LoginSucceeded: true, Success: &UpstreamResponseSuccess{AccountId: "123456789012", RoleArn: "arn"}}}
 	h := &loginHandler{keys: &staticKeyProvider{keys: newTestKeys(t)}, upstream: upstream, validator: validator}
 
-	if w := doLoginRequest(h, `{"role": "unknown-api"}`); w.Code != http.StatusUnauthorized {
-		t.Errorf("status %d, want 401", w.Code)
+	cases := []struct {
+		name       string
+		body       string
+		wantStatus int
+		wantCalls  int
+	}{
+		{"unknown audience", awsLoginBody(testKeyID123456789012, "unknown-api"), http.StatusUnauthorized, 0},
+		{"untrusted account", awsLoginBody("ASIAQNZGKIQY56JQ7WML", "payments-api"), http.StatusUnauthorized, 0},
+		{"trusted account", awsLoginBody(testKeyID123456789012, "payments-api"), http.StatusOK, 1},
+		{"account not encoded in the key id", awsLoginBody("AKIAIOSFODNN7EXAMPLE", "payments-api"), http.StatusOK, 1},
 	}
-	if upstream.calls != 0 {
-		t.Errorf("STS called although the precheck denied the login")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream.calls = 0
+			if w := doLoginRequest(h, tc.body); w.Code != tc.wantStatus {
+				t.Errorf("status %d, want %d: %s", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if upstream.calls != tc.wantCalls {
+				t.Errorf("STS called %d times, want %d", upstream.calls, tc.wantCalls)
+			}
+		})
 	}
-	if w := doLoginRequest(h, `{"role": "payments-api"}`); w.Code != http.StatusOK {
-		t.Errorf("status %d, want 200", w.Code)
-	}
-	if upstream.calls != 1 {
-		t.Errorf("STS called %d times, want 1", upstream.calls)
-	}
+
+	t.Run("precheck input", func(t *testing.T) {
+		v := &capturingValidator{}
+		h := &loginHandler{keys: &staticKeyProvider{keys: newTestKeys(t)}, upstream: upstream, validator: v}
+		doLoginRequest(h, awsLoginBody(testKeyID123456789012, "payments-api"))
+		if aws, _ := v.precheckInput["aws"].(map[string]interface{}); aws["account_id"] != "123456789012" || v.precheckInput["auth_method"] != "aws" {
+			t.Errorf("unexpected precheck input: %v", v.precheckInput)
+		}
+		if _, ok := v.input["aws"]; ok {
+			t.Errorf("the unverified account must not be in the allow input: %v", v.input)
+		}
+	})
+
+	t.Run("account of the key id must match STS", func(t *testing.T) {
+		// a validator allowing everything: the server itself denies the mismatch
+		mismatch := &mockUpstream{response: UpstreamResponse{LoginSucceeded: true, Success: &UpstreamResponseSuccess{AccountId: "999999999999", RoleArn: "arn"}}}
+		h := &loginHandler{keys: &staticKeyProvider{keys: newTestKeys(t)}, upstream: mismatch, validator: &mockValidator{}}
+		if w := doLoginRequest(h, awsLoginBody(testKeyID123456789012, "any")); w.Code != http.StatusUnauthorized {
+			t.Errorf("status %d, want 401", w.Code)
+		}
+		if w := doLoginRequest(h, awsLoginBody("AKIAIOSFODNN7EXAMPLE", "any")); w.Code != http.StatusOK {
+			t.Errorf("status %d, want 200 for a key id without account", w.Code)
+		}
+	})
 
 	t.Run("policy without precheck", func(t *testing.T) {
 		upstream.calls = 0

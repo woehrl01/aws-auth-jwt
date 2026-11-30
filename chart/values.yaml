@@ -165,7 +165,8 @@ opa:
 
     # precheck runs before the server calls STS (AWS) or fetches the keys of a service
     # account issuer (Kubernetes), with the unverified request: input.auth_method,
-    # input.audience, input.requested and, for Kubernetes, input.kubernetes.issuer /
+    # input.audience, input.requested, for AWS input.aws.account_id and, for
+    # Kubernetes, input.kubernetes.issuer /
     # namespace / service_account as claimed by the token. Kubernetes logins are denied
     # if it is undefined, AWS logins proceed (add "default precheck := false" to deny them).
 
@@ -177,6 +178,8 @@ opa:
     #
     # precheck if {
     #     input.auth_method == "aws"
+    #     # decoded from the unverified access key id, "notset" for old access keys
+    #     input.aws.account_id in {"123456789012", "notset"}
     #     input.audience == "my-api"
     # }
     #

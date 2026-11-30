@@ -9,9 +9,12 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base32"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -238,6 +241,31 @@ func newServingCert(host string) (caPEM, certPEM, keyPEM []byte, err error) {
 		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), nil
 }
 
+// maxKeyAttempts bounds the retries for a usable floci access key id.
+const maxKeyAttempts = 50
+
+// keyIDUsable reports whether the server derives no account or the right one from
+// the access key id. AWS encodes the account in access key ids, the server checks
+// it against STS; floci's key ids are random and may encode another account.
+func keyIDUsable(keyID string) bool {
+	account := accountFromKeyID(keyID)
+	return account == "" || account == accountID
+}
+
+// accountFromKeyID decodes the account like the server does, "" if there is none.
+func accountFromKeyID(keyID string) string {
+	if len(keyID) != 20 || (!strings.HasPrefix(keyID, "AKIA") && !strings.HasPrefix(keyID, "ASIA")) {
+		return ""
+	}
+	decoded, err := base32.StdEncoding.DecodeString(keyID[4:])
+	if err != nil || decoded[0]&0x80 == 0 {
+		return ""
+	}
+	var buf [8]byte
+	copy(buf[2:], decoded[:6])
+	return fmt.Sprintf("%012d", (binary.BigEndian.Uint64(buf[:])&0x7fffffffff80)>>7)
+}
+
 // provisionIdentities creates the IAM roles and users in floci that the test
 // cases log in with, and obtains credentials for them.
 func provisionIdentities(flociURL string) error {
@@ -260,16 +288,20 @@ func provisionIdentities(flociURL string) error {
 		if err != nil {
 			return aws.Credentials{}, fmt.Errorf("create role %s: %w", roleName, err)
 		}
-		out, err := stsClient.AssumeRole(ctx, &sts.AssumeRoleInput{
-			RoleArn:         role.Role.Arn,
-			RoleSessionName: aws.String("e2e-session"),
-			DurationSeconds: aws.Int32(3600),
-		})
-		if err != nil {
-			return aws.Credentials{}, fmt.Errorf("assume role %s: %w", roleName, err)
+		for range maxKeyAttempts {
+			out, err := stsClient.AssumeRole(ctx, &sts.AssumeRoleInput{
+				RoleArn:         role.Role.Arn,
+				RoleSessionName: aws.String("e2e-session"),
+				DurationSeconds: aws.Int32(3600),
+			})
+			if err != nil {
+				return aws.Credentials{}, fmt.Errorf("assume role %s: %w", roleName, err)
+			}
+			if c := out.Credentials; keyIDUsable(*c.AccessKeyId) {
+				return aws.Credentials{AccessKeyID: *c.AccessKeyId, SecretAccessKey: *c.SecretAccessKey, SessionToken: *c.SessionToken}, nil
+			}
 		}
-		c := out.Credentials
-		return aws.Credentials{AccessKeyID: *c.AccessKeyId, SecretAccessKey: *c.SecretAccessKey, SessionToken: *c.SessionToken}, nil
+		return aws.Credentials{}, fmt.Errorf("assume role %s: no usable access key id", roleName)
 	}
 
 	var err error
@@ -283,9 +315,21 @@ func provisionIdentities(flociURL string) error {
 	if _, err := iamClient.CreateUser(ctx, &iam.CreateUserInput{UserName: aws.String("developer")}); err != nil {
 		return fmt.Errorf("create user: %w", err)
 	}
-	key, err := iamClient.CreateAccessKey(ctx, &iam.CreateAccessKeyInput{UserName: aws.String("developer")})
-	if err != nil {
-		return fmt.Errorf("create access key: %w", err)
+	var key *iam.CreateAccessKeyOutput
+	for range maxKeyAttempts {
+		if key, err = iamClient.CreateAccessKey(ctx, &iam.CreateAccessKeyInput{UserName: aws.String("developer")}); err != nil {
+			return fmt.Errorf("create access key: %w", err)
+		}
+		if keyIDUsable(*key.AccessKey.AccessKeyId) {
+			break
+		}
+		if _, err := iamClient.DeleteAccessKey(ctx, &iam.DeleteAccessKeyInput{UserName: aws.String("developer"), AccessKeyId: key.AccessKey.AccessKeyId}); err != nil {
+			return fmt.Errorf("delete access key: %w", err)
+		}
+		key = nil
+	}
+	if key == nil {
+		return errors.New("create access key: no usable access key id")
 	}
 	developerAccessKeyID = *key.AccessKey.AccessKeyId
 	developerCreds = aws.Credentials{AccessKeyID: developerAccessKeyID, SecretAccessKey: *key.AccessKey.SecretAccessKey}

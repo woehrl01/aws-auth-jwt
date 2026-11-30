@@ -91,7 +91,11 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !precheck(w, r, h.validator, requestData, audience, &precheckRequest{method: authMethodAWS}) {
+	claimedAccount := unverifiedAccountID(requestData)
+	if !precheck(w, r, h.validator, requestData, audience, &precheckRequest{
+		method: authMethodAWS,
+		input:  map[string]interface{}{"aws": map[string]interface{}{"account_id": claimedAccount}},
+	}) {
 		return
 	}
 
@@ -101,6 +105,14 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if !upstreamResponse.LoginSucceeded {
 		handleFailedLogin(r, upstreamResponse.Error, w)
+		return
+	}
+	// the precheck decided on the account claimed by the access key id: it must be
+	// the account STS verified
+	if claimedAccount != accountNotSet && claimedAccount != upstreamResponse.Success.AccountId {
+		handleFailedLogin(r, &UpstreamResponseError{
+			ErrorMessage: fmt.Sprintf("The account %s derived from the access key id doesn't match the account %s verified by STS", claimedAccount, upstreamResponse.Success.AccountId),
+		}, w)
 		return
 	}
 	issueToken(w, r, h.keys, h.validator, requestData, audience, awsIdentity(upstreamResponse.Success))
