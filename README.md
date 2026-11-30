@@ -137,7 +137,8 @@ With no keys configured, the server generates a fresh key pair at startup, which
 ## Deploy on Kubernetes
 
 ```bash
-helm install aws-auth-jwt ./chart --namespace aws-auth-jwt --create-namespace -f values.yaml
+helm install aws-auth-jwt oci://ghcr.io/woehrl01/aws-auth-jwt/charts/aws-auth-jwt \
+  --version 1.0.0 --namespace aws-auth-jwt --create-namespace -f values.yaml
 ```
 
 Put your policy into `opa.policyInline` and the server's https URL into `jwt.issuer` in `values.yaml`; the chart's default policy denies every login. Use a dedicated namespace, and terminate TLS in front of the server, as the chart has no Ingress: see [Deployment](docs/deployment.md).

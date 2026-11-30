@@ -68,6 +68,23 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Install helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      # the chart is versioned in lockstep with the app: chart 1.2.3 runs image v1.2.3
+      - name: Package and push the chart
+        env:
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          GHCR_USER: ${{ github.repository_owner }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          version="${TAG#v}"
+          echo "$GHCR_TOKEN" | helm registry login ghcr.io --username "$GHCR_USER" --password-stdin
+          helm package chart --version "$version" --app-version "$TAG"
+          helm push "aws-auth-jwt-${version}.tgz" "oci://ghcr.io/${REPOSITORY}/charts"
+
       - name: Extract amd64 client binary
         run: |
           set -e
