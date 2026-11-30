@@ -116,6 +116,7 @@ func startServer(ctx context.Context) {
 	mux := http.NewServeMux()
 	mux.Handle("/v1/auth/aws/login", loginHandler)
 	mux.Handle("/.well-known/jwks.json", wellKnownHandler)
+	mux.Handle("/.well-known/openid-configuration", newDiscoveryHandler(settings.issuer))
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.Handle("/healthz", healthcheck.Handler(healthcheck.WithTimeout(5*time.Second)))
 	mux.Handle("/readyz", healthcheck.Handler(

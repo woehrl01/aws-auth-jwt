@@ -93,7 +93,8 @@ pdb:
   maxUnavailable: 1
 
 jwt:
-  # name of the issuer used in the JWT token
+  # name of the issuer used in the JWT token. Use the https URL the server is
+  # reachable at to serve /.well-known/openid-configuration for OIDC discovery.
   issuer: aws-auth-jwt
   # If set, logins must carry this value in the signed X-Vault-AWS-IAM-Server-ID header
   # (client: --iam-server-id), which prevents replaying signed requests made for another service.

@@ -21,6 +21,8 @@ func TestEndpoints(t *testing.T) {
 		{name: "readyz", method: http.MethodGet, path: "/readyz", wantStatus: http.StatusOK},
 		{name: "jwks", method: http.MethodGet, path: "/.well-known/jwks.json", wantStatus: http.StatusOK, wantContains: []string{`"alg":"RS256"`, `"kty":"RSA"`}},
 		{name: "jwks rejects POST", method: http.MethodPost, path: "/.well-known/jwks.json", wantStatus: http.StatusNotFound},
+		// The e2e issuer is not an https URL, so there is no discovery document.
+		{name: "discovery without https issuer", method: http.MethodGet, path: "/.well-known/openid-configuration", wantStatus: http.StatusNotFound},
 		{
 			name: "metrics", method: http.MethodGet, path: "/metrics", wantStatus: http.StatusOK,
 			wantContains: []string{"aws_auth_jwt_login_requests_total", "aws_auth_jwt_failed_login_total", "aws_auth_jwt_jwks_total", "aws_auth_jwt_signing_keys 1", "aws_auth_jwt_key_rotation_leader 1"},

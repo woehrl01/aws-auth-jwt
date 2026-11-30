@@ -162,7 +162,7 @@ All configuration is done via environment variables.
 
 | Variable                    | Default        | Description                                                                                                  |
 | --------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------ |
-| `ISSUER`                    | `aws-auth-jwt` | Value of the `iss` claim. Identifies who issued the token.                                                   |
+| `ISSUER`                    | `aws-auth-jwt` | Value of the `iss` claim. Identifies who issued the token. Set it to the https URL the server is reachable at to enable [OIDC discovery](#endpoints). |
 | `PRIVATE_KEY_FILE`          | *(generated)*  | Path to the PEM private key used to sign tokens. Keep it secret.                                             |
 | `PUBLIC_KEY_FILE`           | *(generated)*  | Path to the matching PEM public key, published via JWKS. If either key is missing, a key pair is generated at startup. |
 | `TOKEN_EXPIRATION_DURATION` | `1h`           | Token lifetime as a Go duration (e.g. `15m`, `1h`, `12h`). An invalid or non-positive value stops the server at startup. |
@@ -196,6 +196,7 @@ These only apply when `KEY_ROTATION_ENABLED=true` (the Helm chart's default). Se
 | ---------------------------- | -------------------------------------------------------------------- |
 | `PUT /v1/auth/aws/login`     | Exchange a signed STS `GetCallerIdentity` request for a JWT.         |
 | `GET /.well-known/jwks.json` | Public keys (JWKS) for verifying issued tokens.                      |
+| `GET /.well-known/openid-configuration` | Minimal OpenID Connect discovery document (`issuer`, `jwks_uri`, RS256), for consumers that only take an issuer URL, such as AWS IAM OIDC providers, GCP workload identity federation, Azure federated credentials, Kubernetes structured authentication and Vault JWT auth. Only served when `ISSUER` is an https URL without query or fragment, otherwise 404. `jwks_uri` is `<ISSUER>/.well-known/jwks.json`, so an issuer with a path needs a proxy that strips it. |
 | `GET /metrics`               | Prometheus metrics.                                                  |
 | `GET /healthz`               | Liveness probe.                                                      |
 | `GET /readyz`                | Readiness probe: the pod can serve a correct JWKS. Fails while no key is available, while the key cache is [stale](#how-replicas-stay-consistent) for more than `prePublish / 2`, and during the shutdown delay. |
@@ -354,7 +355,7 @@ What the service does for you, and what you need to configure:
 - **No credentials in logs.** The signed STS request is redacted from debug logs, and the client never forwards a `VAULT_TOKEN` from its environment.
 - **Hardened container.** The image runs as non-root (`65532`), and the chart defaults to a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile.
 - **Dedicated namespace.** With key rotation, the service account can read and write every secret in its namespace. Kubernetes RBAC can't narrow that down by label (see [Key rotation](#key-rotation)).
-- **Standard verification.** Consumers should check the signature against the JWKS, plus `iss`, `aud` and `exp`. The JWKS is standard RFC 7517: `x5c` is only present for keys imported from a certificate, so libraries such as go-jose and go-oidc can parse it.
+- **Standard verification.** Consumers should check the signature against the JWKS, plus `iss`, `aud` and `exp`. The JWKS is standard RFC 7517: `x5c` is only present for keys imported from a certificate, so libraries such as go-jose and go-oidc can parse it. With an https `ISSUER`, libraries can also find the JWKS via `<ISSUER>/.well-known/openid-configuration`. Cloud federation (AWS, GCP, Azure) fetches it from the internet, so the issuer must be publicly reachable there.
 
 ## Client usage
 
