@@ -152,3 +152,17 @@ func TestWellKnownHandlerOmitsX5cForPublicKey(t *testing.T) {
 		t.Fatal("x5c must be omitted for a bare public key")
 	}
 }
+
+// A malformed certificate after a valid leaf must be rejected: it would be published
+// in x5c and make strict consumers reject the whole JWKS.
+func TestCertificateChainRejectsMalformedCertificate(t *testing.T) {
+	keyPEM, chainPEM, _ := testCertificateKeyPair(t)
+	broken := append(append([]byte{}, chainPEM...), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not a certificate")})...)
+
+	if _, err := getKeyMaterialFromKeys(keyPEM, chainPEM); err != nil {
+		t.Fatalf("valid chain must be accepted: %s", err)
+	}
+	if _, err := getKeyMaterialFromKeys(keyPEM, broken); err == nil {
+		t.Fatal("expected a chain with a malformed certificate to be rejected")
+	}
+}

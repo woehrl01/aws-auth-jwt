@@ -145,10 +145,17 @@ func certificateChain(pemData []byte, publicKey *rsa.PublicKey) ([][]byte, error
 	if len(chain) == 0 {
 		return nil, nil
 	}
-	leaf, err := x509.ParseCertificate(chain[0])
-	if err != nil {
-		return nil, fmt.Errorf("error parsing certificate: %w", err)
+	// every certificate is published in x5c, and strict consumers reject the whole
+	// JWKS if any of them is malformed: validate all of them, not just the leaf
+	certs := make([]*x509.Certificate, len(chain))
+	for i, der := range chain {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return nil, fmt.Errorf("error parsing certificate %d of the chain: %w", i+1, err)
+		}
+		certs[i] = cert
 	}
+	leaf := certs[0]
 	if !publicKey.Equal(leaf.PublicKey) {
 		return nil, fmt.Errorf("public key does not match the first certificate")
 	}
