@@ -12,6 +12,12 @@ public class LoginOptions
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// The conventional path of the projected service account token for <see cref="KubernetesTokenFile"/>
+    /// (a <c>serviceAccountToken</c> volume mounted at <c>/var/run/secrets/aws-auth-jwt</c>).
+    /// </summary>
+    public const string DefaultKubernetesTokenFile = "/var/run/secrets/aws-auth-jwt/token";
+
+    /// <summary>
     /// The requested audience (the token's <c>aud</c> claim), <see cref="DefaultAudience"/> by default.
     /// It is sent as both <c>audience</c> and <c>role</c>, so policies written against either field
     /// keep working.
@@ -21,7 +27,7 @@ public class LoginOptions
     /// <summary>
     /// Requested claims. The server's policy sees them as <c>input.requested.&lt;name&gt;</c> and
     /// decides which ones end up in the token. Names starting with <c>iam_</c> and the names
-    /// <c>audience</c> and <c>role</c> are reserved.
+    /// <c>audience</c>, <c>role</c> and <c>jwt</c> are reserved.
     /// </summary>
     public IReadOnlyDictionary<string, string>? Claims { get; set; }
 
@@ -40,6 +46,15 @@ public class LoginOptions
     /// The request is always signed for the global STS endpoint in us-east-1.
     /// </summary>
     public AWSCredentials? Credentials { get; set; }
+
+    /// <summary>
+    /// If set, logs in with the Kubernetes service account token in this file (for example
+    /// <see cref="DefaultKubernetesTokenFile"/>) at <c>/v1/auth/kubernetes/login</c> instead of with the
+    /// AWS identity: <see cref="Credentials"/> and <see cref="IamServerId"/> are then not used and nothing
+    /// is signed. The file is read on every login, as the kubelet rotates the token; an unreadable or empty
+    /// file is a <see cref="CredentialsException"/>.
+    /// </summary>
+    public string? KubernetesTokenFile { get; set; }
 
     /// <summary>
     /// The client used to call the server. By default a shared client is used, which follows at most 10

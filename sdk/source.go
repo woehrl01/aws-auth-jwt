@@ -34,6 +34,9 @@ var errExpiredToken = errors.New("aws-auth-jwt: server issued an already expired
 // If getting a new token fails while the cached one is still valid, the cached token is
 // returned and the login is retried at most every 5 seconds. Without a valid token, the
 // error is returned, and for one second without contacting the server again.
+//
+// The server sets a token's iat to its own time. If the local clock is behind the
+// server's, the token is treated as expiring that much earlier; [Token.Expiry] stays exp.
 type TokenSource struct {
 	addr string
 	s    *settings
@@ -118,6 +121,11 @@ func (ts *TokenSource) refresh(ctx context.Context, call *loginCall) error {
 		expiresAt := tok.Expiry
 		if expiresAt.IsZero() {
 			expiresAt = now.Add(noExpiryLifetime)
+		} else if iat := parseIssuedAt(tok.Value); !iat.IsZero() && iat.After(now) {
+			// the server sets iat to its own time: if the local clock is behind, the
+			// token expires earlier on it than exp says. A local clock ahead only
+			// refreshes early, which is safe.
+			expiresAt = expiresAt.Add(-iat.Sub(now))
 		}
 		if !now.Before(expiresAt) {
 			err = errExpiredToken

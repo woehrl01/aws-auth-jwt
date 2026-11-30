@@ -12,6 +12,14 @@ public class ExpiryTests
     }
 
     [Fact]
+    public void ParsesIat()
+    {
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1767323045500), Token.ParseIssuedAt(Jwt("""{"iat":1767323045.5,"exp":1}""")));
+        Assert.Null(Token.ParseIssuedAt(Jwt("""{"iat":"1767323045","exp":1767323045}""")));
+        Assert.Null(Token.ParseIssuedAt(Jwt("""{"exp":1767323045}""")));
+    }
+
+    [Fact]
     public void ParsesFractionalExp()
     {
         Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1767323045500), Token.ParseExpiry(Jwt("""{"exp":1767323045.5}""")));

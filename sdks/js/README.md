@@ -1,8 +1,9 @@
 # @woehrl01/aws-auth-jwt
 
 JavaScript/TypeScript client for [aws-auth-jwt](https://github.com/woehrl01/aws-auth-jwt): exchange
-the caller's AWS identity (a signed, never executed `sts:GetCallerIdentity` request) for a JWT
-issued by an aws-auth-jwt server.
+the caller's AWS identity (a signed, never executed `sts:GetCallerIdentity` request), or its
+Kubernetes service account token (see [Kubernetes](#kubernetes)), for a JWT issued by an
+aws-auth-jwt server.
 
 ESM only, ships TypeScript types, runs on Node.js ≥ 20 (and Bun / Deno with npm support).
 
@@ -52,6 +53,10 @@ caller's `AbortSignal` (`token(signal)`, or the request's `signal` with `fetch`)
 caller; it is not cached. While a still valid token is being refreshed, other callers get the
 cached token right away.
 
+The server sets the token's `iat` to its own time. If the local clock is behind the server's, the
+`TokenSource` treats the token as expiring that much earlier, so a slow clock does not keep using
+an expired token. `token.expiry` is always the token's `exp`.
+
 `token.value` is the raw JWT. Its debug forms never contain it: `console.log` / `util.inspect`,
 `String(token)` and `JSON.stringify(token)` show `REDACTED` and the expiry only.
 
@@ -60,18 +65,38 @@ should receive it. On redirects, `fetch` (Node.js, Bun, Deno) drops the `Authori
 the origin (scheme, host, port) changes and keeps it on the same origin; a custom `fetch` passed to
 `wrapFetch` should do the same.
 
+## Kubernetes
+
+In a Kubernetes pod, log in with a projected service account token instead of AWS credentials:
+
+```ts
+import { DEFAULT_KUBERNETES_TOKEN_FILE, TokenSource } from "@woehrl01/aws-auth-jwt";
+
+const tokens = new TokenSource("https://auth.example.com", {
+  audience: "my-api",
+  kubernetesTokenFile: DEFAULT_KUBERNETES_TOKEN_FILE, // "/var/run/secrets/aws-auth-jwt/token"
+});
+```
+
+The token must be issued for the audience the server is configured with (a projected volume, not
+the default token mounted for the API server). The login goes to `/v1/auth/kubernetes/login`. The
+file is read on every login, since the kubelet rotates it; an unreadable or empty file is a
+`CredentialsError`. AWS credentials are not resolved, and the AWS options (`credentials`,
+`iamServerId`) are ignored. Everything else works as with the AWS login.
+
 ## Options
 
-| Option            | Applies to          | Description                                                                                                                                                                                                  |
-| ----------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `audience`        | both                | Requested audience (`aud` claim). Default `DEFAULT_AUDIENCE` (`"generic"`). Sent as `audience` and `role`.                                                                                                   |
-| `claims`          | both                | Requested claims (`Record<string, string>`), seen by the server's policy as `input.requested.<name>`. Names starting with `iam_`, and `audience` and `role` are reserved.                                    |
-| `iamServerId`     | both                | Adds the signed `X-Vault-AWS-IAM-Server-ID` header. Must match the server's `IAM_SERVER_ID`, if it sets one.                                                                                                 |
-| `credentials`     | both                | Static `AwsCredentialIdentity` or an `AwsCredentialIdentityProvider` (for example `fromTemporaryCredentials` from `@aws-sdk/credential-providers`). It is called on every login, so it should cache. |
-| `fetch`           | both                | `fetch` used to call the server. Default `globalThis.fetch`. See [Redirects](#redirects).                                                                                                                    |
-| `timeoutMs`       | both                | Login request timeout, including redirects and reading the response. Default `30000`; `0` disables it.                                                                                                      |
-| `signal`          | `login`             | Aborts the login. With `TokenSource`, pass the signal to `token(signal)` instead.                                                                                                                            |
-| `refreshBeforeMs` | `TokenSource`       | How long before expiry a token is replaced. Default: the smaller of 1 minute and 20% of its lifetime; always capped at half the lifetime. A token without `exp` is used for 5 minutes.                        |
+| Option                | Applies to    | Description                                                                                                                                                                                                  |
+| --------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `audience`            | both          | Requested audience (`aud` claim). Default `DEFAULT_AUDIENCE` (`"generic"`). Sent as `audience` and `role`.                                                                                                   |
+| `claims`              | both          | Requested claims (`Record<string, string>`), seen by the server's policy as `input.requested.<name>`. Names starting with `iam_`, and `audience`, `role` and `jwt` are reserved.                             |
+| `kubernetesTokenFile` | both          | Log in with the Kubernetes service account token in this file (read on every login) instead of AWS credentials. Conventional path: `DEFAULT_KUBERNETES_TOKEN_FILE`. See [Kubernetes](#kubernetes).          |
+| `iamServerId`         | both          | Adds the signed `X-Vault-AWS-IAM-Server-ID` header. Must match the server's `IAM_SERVER_ID`, if it sets one.                                                                                                 |
+| `credentials`         | both          | Static `AwsCredentialIdentity` or an `AwsCredentialIdentityProvider` (for example `fromTemporaryCredentials` from `@aws-sdk/credential-providers`). It is called on every login, so it should cache.        |
+| `fetch`               | both          | `fetch` used to call the server. Default `globalThis.fetch`. See [Redirects](#redirects).                                                                                                                    |
+| `timeoutMs`           | both          | Login request timeout, including redirects and reading the response. Default `30000`; `0` disables it.                                                                                                      |
+| `signal`              | `login`       | Aborts the login. With `TokenSource`, pass the signal to `token(signal)` instead.                                                                                                                            |
+| `refreshBeforeMs`     | `TokenSource` | How long before expiry a token is replaced. Default: the smaller of 1 minute and 20% of its lifetime; always capped at half the lifetime. A token without `exp` is used for 5 minutes.                        |
 
 The request is always signed for the global STS endpoint in `us-east-1`; your configured region
 does not matter.
@@ -94,8 +119,8 @@ All error messages start with `aws-auth-jwt: `.
   truncated to 512 bytes) and `temporary` (`true` for 429 and 5xx, where retrying may help). The
   status decides: a non-2xx response whose body can't be read completely is still a `LoginError`,
   with whatever was read.
-- `CredentialsError`: no usable AWS credentials; the original error is in `cause`. Nothing was
-  sent to the server.
+- `CredentialsError`: no usable AWS credentials, or the Kubernetes token file is unreadable or
+  empty; the original error, if any, is in `cause`. Nothing was sent to the server.
 - Aborting via your `AbortSignal` rejects with the signal's `reason`.
 - Anything else (invalid address, reserved claim, network failure, timeout, malformed response) is
   a plain `Error`.

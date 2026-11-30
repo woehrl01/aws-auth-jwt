@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import type { AwsCredentialIdentity, AwsCredentialIdentityProvider } from "@smithy/types";
 import { abortable } from "./abort.js";
 import { CredentialsError, LoginError } from "./errors.js";
@@ -7,7 +8,14 @@ import { parseExpiry, Token } from "./token.js";
 /** The audience the server uses when none is requested. */
 export const DEFAULT_AUDIENCE = "generic";
 
+/**
+ * Where the Helm chart's examples and docs/kubernetes.md mount the projected service
+ * account token for aws-auth-jwt, for {@link LoginOptions.kubernetesTokenFile}.
+ */
+export const DEFAULT_KUBERNETES_TOKEN_FILE = "/var/run/secrets/aws-auth-jwt/token";
+
 const LOGIN_PATH = "/v1/auth/aws/login";
+const KUBERNETES_LOGIN_PATH = "/v1/auth/kubernetes/login";
 const DEFAULT_TIMEOUT_MS = 30_000;
 /** Caps how much of a response is read. */
 const MAX_RESPONSE_BYTES = 1 << 20;
@@ -26,10 +34,18 @@ export interface LoginOptions {
   audience?: string;
   /**
    * Requested claims. The server's policy sees them as `input.requested.<name>` and decides
-   * which ones end up in the token. Names starting with `iam_` and the names `audience`
-   * and `role` are reserved.
+   * which ones end up in the token. Names starting with `iam_` and the names `audience`,
+   * `role` and `jwt` are reserved.
    */
   claims?: Record<string, string>;
+  /**
+   * Logs in with the Kubernetes service account token in this file instead of the AWS
+   * identity. The token must be a projected service account token issued for the audience
+   * the server is configured with (not the default token mounted for the API server). It is
+   * read on every login, since the kubelet rotates it. AWS options are ignored. See
+   * {@link DEFAULT_KUBERNETES_TOKEN_FILE} for the conventional path.
+   */
+  kubernetesTokenFile?: string;
   /** Adds the signed X-Vault-AWS-IAM-Server-ID header. Must match the server's IAM_SERVER_ID, if it sets one. */
   iamServerId?: string;
   /**
@@ -89,7 +105,8 @@ export function credentialProvider(
 
 /**
  * Logs in to the aws-auth-jwt server at `addr` (for example `"https://auth.example.com"`)
- * with the caller's AWS identity and returns the issued token. It does not retry; see
+ * with the caller's AWS identity, or with its Kubernetes service account if
+ * {@link LoginOptions.kubernetesTokenFile} is given, and returns the issued token. It does not retry; see
  * {@link LoginError.temporary} and {@link TokenSource}.
  */
 export async function login(addr: string, options: LoginCallOptions = {}): Promise<Token> {
@@ -104,15 +121,22 @@ export async function doLogin(
   now: () => number,
   signal: AbortSignal | undefined,
 ): Promise<Token> {
-  const endpoint = loginURL(addr);
+  const k8sFile = options.kubernetesTokenFile;
+  const endpoint = loginURL(addr, k8sFile ? KUBERNETES_LOGIN_PATH : LOGIN_PATH);
   validateClaims(options.claims);
   signal?.throwIfAborted();
 
-  // a stalled provider must not hold up an aborted login; the provider call itself is
-  // left running. timeoutMs only covers the request, like the Go SDK's HTTP timeout.
-  const credentials = await abortable(resolveCredentials(provider), signal);
+  let data: Record<string, string>;
+  if (k8sFile) {
+    data = { jwt: await abortable(readKubernetesToken(k8sFile), signal) };
+  } else {
+    // a stalled provider must not hold up an aborted login; the provider call itself is
+    // left running. timeoutMs only covers the request, like the Go SDK's HTTP timeout.
+    const credentials = await abortable(resolveCredentials(provider), signal);
+    signal?.throwIfAborted();
+    data = await signedLoginData(credentials, new Date(now()), options.iamServerId);
+  }
   signal?.throwIfAborted();
-  const data: Record<string, string> = await signedLoginData(credentials, new Date(now()), options.iamServerId);
   Object.assign(data, options.claims);
   // the server derives aud from audience, falling back to role, and rejects differing
   // values; old servers and policies only know role
@@ -152,6 +176,24 @@ export async function doLogin(
   return new Token(token, parseExpiry(token));
 }
 
+/** Reads the service account token; on every login, as the kubelet replaces it before it expires. */
+async function readKubernetesToken(file: string): Promise<string> {
+  let raw: string;
+  try {
+    raw = await readFile(file, "utf8");
+  } catch (err) {
+    throw new CredentialsError(`read Kubernetes service account token: ${message(err)}`, {
+      cause: err,
+      kubernetes: true,
+    });
+  }
+  const token = raw.trim();
+  if (token === "") {
+    throw new CredentialsError(`Kubernetes service account token file ${file} is empty`, { kubernetes: true });
+  }
+  return token;
+}
+
 async function resolveCredentials(
   provider: () => Promise<AwsCredentialIdentityProvider>,
 ): Promise<AwsCredentialIdentity> {
@@ -169,7 +211,7 @@ async function resolveCredentials(
 }
 
 /** Appends the login path to addr, keeping a path prefix such as a reverse proxy's. */
-export function loginURL(addr: string): string {
+export function loginURL(addr: string, path: string = LOGIN_PATH): string {
   let u: URL;
   try {
     u = new URL(addr);
@@ -179,7 +221,7 @@ export function loginURL(addr: string): string {
   if ((u.protocol !== "http:" && u.protocol !== "https:") || u.host === "") {
     throw new Error(`aws-auth-jwt: invalid server address ${JSON.stringify(addr)}: want http(s)://host`);
   }
-  u.pathname = u.pathname.replace(/\/+$/, "") + LOGIN_PATH;
+  u.pathname = u.pathname.replace(/\/+$/, "") + path;
   u.search = "";
   u.hash = "";
   return u.toString();
@@ -188,7 +230,7 @@ export function loginURL(addr: string): string {
 function validateClaims(claims: Record<string, string> | undefined): void {
   for (const k of Object.keys(claims ?? {})) {
     if (k === "") throw new Error("aws-auth-jwt: empty claim name");
-    if (k === "audience" || k === "role" || k.startsWith("iam_")) {
+    if (k === "audience" || k === "role" || k === "jwt" || k.startsWith("iam_")) {
       throw new Error(`aws-auth-jwt: claim name ${JSON.stringify(k)} is reserved`);
     }
   }

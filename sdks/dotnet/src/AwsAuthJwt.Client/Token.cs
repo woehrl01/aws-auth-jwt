@@ -27,7 +27,15 @@ public sealed record Token(string Value, DateTimeOffset? Expiry)
     /// Returns the <c>exp</c> claim of a JWT, or <see langword="null"/> if it has none or the token is
     /// malformed. The signature is not verified.
     /// </summary>
-    internal static DateTimeOffset? ParseExpiry(string jwt)
+    internal static DateTimeOffset? ParseExpiry(string jwt) => ParseNumericDate(jwt, "exp");
+
+    /// <summary>
+    /// Returns the <c>iat</c> claim of a JWT, parsed like <c>exp</c> in <see cref="ParseExpiry"/>.
+    /// The signature is not verified.
+    /// </summary>
+    internal static DateTimeOffset? ParseIssuedAt(string jwt) => ParseNumericDate(jwt, "iat");
+
+    private static DateTimeOffset? ParseNumericDate(string jwt, string claim)
     {
         var parts = jwt.Split('.');
         if (parts.Length != 3)
@@ -43,9 +51,9 @@ public sealed record Token(string Value, DateTimeOffset? Expiry)
         {
             using var doc = JsonDocument.Parse(payload);
             if (doc.RootElement.ValueKind != JsonValueKind.Object
-                || !doc.RootElement.TryGetProperty("exp", out var exp)
-                || exp.ValueKind != JsonValueKind.Number
-                || !exp.TryGetDouble(out var seconds)
+                || !doc.RootElement.TryGetProperty(claim, out var value)
+                || value.ValueKind != JsonValueKind.Number
+                || !value.TryGetDouble(out var seconds)
                 || double.IsNaN(seconds) || double.IsInfinity(seconds)
                 || seconds <= 0 || seconds > MaxUnixSeconds)
             {

@@ -34,6 +34,7 @@ use Woehrl01\AwsAuthJwt\Token;
 final class Login
 {
     public const PATH = '/v1/auth/aws/login';
+    public const KUBERNETES_PATH = '/v1/auth/kubernetes/login';
     /** Caps how much of a response is read. */
     public const MAX_RESPONSE_BYTES = 1 << 20;
     /** Caps the response body kept in a LoginException. */
@@ -100,14 +101,13 @@ final class Login
 
     public function login(string $addr): Token
     {
-        $endpoint = self::loginUrl($addr);
+        $kubernetes = $this->options->kubernetesTokenFile !== '';
+        $endpoint = self::loginUrl($addr, $kubernetes ? self::KUBERNETES_PATH : self::PATH);
         $claims = self::validateClaims($this->options->claims);
 
-        $data = StsSigner::signedLoginData(
-            $this->credentials(),
-            $this->clock->now(),
-            $this->options->iamServerId,
-        );
+        $data = $kubernetes
+            ? ['jwt' => self::readKubernetesToken($this->options->kubernetesTokenFile)]
+            : StsSigner::signedLoginData($this->credentials(), $this->clock->now(), $this->options->iamServerId);
         foreach ($claims as $name => $value) {
             $data[$name] = $value;
         }
@@ -209,7 +209,7 @@ final class Login
      * Appends the login path to $addr, keeping a path prefix such as a reverse proxy's.
      * Query and fragment are dropped.
      */
-    public static function loginUrl(string $addr): string
+    public static function loginUrl(string $addr, string $path = self::PATH): string
     {
         $u = parse_url($addr);
         $scheme = strtolower((string) ($u['scheme'] ?? ''));
@@ -227,7 +227,7 @@ final class Login
         if (isset($u['port'])) {
             $url .= ':' . $u['port'];
         }
-        return $url . rtrim($u['path'] ?? '', '/') . self::PATH;
+        return $url . rtrim($u['path'] ?? '', '/') . $path;
     }
 
     /**
@@ -242,7 +242,7 @@ final class Login
             if ($name === '') {
                 throw new InvalidArgumentException('aws-auth-jwt: empty claim name');
             }
-            if ($name === 'audience' || $name === 'role' || str_starts_with($name, 'iam_')) {
+            if ($name === 'audience' || $name === 'role' || $name === 'jwt' || str_starts_with($name, 'iam_')) {
                 throw new InvalidArgumentException(sprintf('aws-auth-jwt: claim name "%s" is reserved', $name));
             }
             if (!is_string($value)) {
@@ -295,6 +295,36 @@ final class Login
         } finally {
             $stream->close();
         }
+    }
+
+    /**
+     * Reads the Kubernetes service account token, on every login: the kubelet replaces it
+     * before it expires.
+     */
+    private static function readKubernetesToken(string $file): string
+    {
+        $what = 'Kubernetes service account token';
+        $error = 'unknown error';
+        set_error_handler(static function (int $errno, string $message) use (&$error): bool {
+            $error = $message;
+            return true;
+        });
+        try {
+            $raw = is_dir($file) ? false : file_get_contents($file);
+        } finally {
+            restore_error_handler();
+        }
+        if ($raw === false) {
+            if (is_dir($file)) {
+                $error = 'is a directory';
+            }
+            throw new CredentialsException(sprintf('read %s: %s', $file, $error), null, $what);
+        }
+        $token = trim($raw);
+        if ($token === '') {
+            throw new CredentialsException(sprintf('token file %s is empty', $file), null, $what);
+        }
+        return $token;
     }
 
     private function credentials(): CredentialsInterface

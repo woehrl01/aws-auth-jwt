@@ -209,6 +209,85 @@ final class TokenSourceTest extends TestCase
         self::wantLogins($http, 2);
     }
 
+    public function testClockSkewLocalBehind(): void
+    {
+        // the local clock is 10 minutes behind the server's: the token's exp is 70 minutes
+        // away by the local clock, but it expires in 60
+        $cache = new ArrayCache();
+        $http = new FakeHttpClient(FakeHttpClient::issueSkewed($this->clock, 3600, 600));
+        $start = (float) $this->clock->now()->format('U');
+        $ts = $this->source($http, cache: $cache);
+
+        $first = $ts->token();
+        self::assertSame((int) $start + 600 + 3600, $first->expiry?->getTimestamp(), 'Token expiry stays exp');
+
+        // the adjusted times are shared, so other processes refresh in time too
+        $key = array_key_first($cache->values);
+        self::assertIsString($key);
+        $entry = $cache->values[$key];
+        self::assertIsArray($entry);
+        self::assertSame($start + 3600, $entry['expiresAt']);
+        self::assertSame($start + 3540, $entry['refreshAt']);
+        self::assertSame(3600, $cache->ttls[$key]);
+
+        $this->clock->advance(3539);
+        self::assertSame($first, $ts->token());
+        self::assertSame($first->value, $this->source($http, cache: $cache)->token()->value);
+        self::wantLogins($http, 1);
+
+        // refreshed a minute before the server-side exp (59m), not at 69m
+        $this->clock->advance(2);
+        self::assertNotSame($first->value, $ts->token()->value);
+        self::wantLogins($http, 2);
+    }
+
+    public function testClockSkewShortensLifetimeForMargin(): void
+    {
+        // 100s real lifetime: margin 20s, so refresh at 80s (with exp at 700s local and its
+        // lifetime, it would be 640s)
+        $http = new FakeHttpClient(FakeHttpClient::issueSkewed($this->clock, 100, 600));
+        $ts = $this->source($http);
+
+        $first = $ts->token();
+        $this->clock->advance(79);
+        self::assertSame($first, $ts->token());
+        self::wantLogins($http, 1);
+        $this->clock->advance(2);
+        self::assertNotSame($first->value, $ts->token()->value);
+        self::wantLogins($http, 2);
+    }
+
+    public function testClockSkewLocalAheadIgnored(): void
+    {
+        // the local clock is 10 minutes ahead: exp is 50 minutes away by the local clock,
+        // and the token is refreshed by it (early, which is safe), not 10 minutes later
+        $http = new FakeHttpClient(FakeHttpClient::issueSkewed($this->clock, 3600, -600));
+        $ts = $this->source($http);
+
+        $first = $ts->token();
+        $this->clock->advance(3000 - 60 - 1);
+        self::assertSame($first, $ts->token());
+        self::wantLogins($http, 1);
+        $this->clock->advance(2);
+        self::assertNotSame($first->value, $ts->token()->value);
+        self::wantLogins($http, 2);
+    }
+
+    public function testEqualClocksUnchanged(): void
+    {
+        // same as testRefreshesEarly, with iat = now
+        $http = new FakeHttpClient(FakeHttpClient::issueSkewed($this->clock, 600, 0));
+        $ts = $this->source($http);
+
+        $first = $ts->token();
+        $this->clock->advance(8 * 60 + 59);
+        self::assertSame($first, $ts->token());
+        self::wantLogins($http, 1);
+        $this->clock->advance(2);
+        self::assertNotSame($first->value, $ts->token()->value);
+        self::wantLogins($http, 2);
+    }
+
     public function testSharedCache(): void
     {
         $cache = new ArrayCache();

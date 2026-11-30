@@ -61,6 +61,18 @@ func (t Token) formatExpiry() string {
 // parseExpiry returns the exp claim of a JWT, or zero if it has none or the token is
 // malformed. The signature is not verified.
 func parseExpiry(jwt string) time.Time {
+	return parseNumericDate(jwt, "exp")
+}
+
+// parseIssuedAt returns the iat claim of a JWT, parsed like exp by [parseExpiry], or zero.
+// The signature is not verified.
+func parseIssuedAt(jwt string) time.Time {
+	return parseNumericDate(jwt, "iat")
+}
+
+// parseNumericDate returns a NumericDate claim of a JWT, or zero if it is missing,
+// malformed or out of range.
+func parseNumericDate(jwt, claim string) time.Time {
 	parts := strings.Split(jwt, ".")
 	if len(parts) != 3 {
 		return time.Time{}
@@ -69,17 +81,23 @@ func parseExpiry(jwt string) time.Time {
 	if err != nil {
 		return time.Time{}
 	}
-	var claims struct {
-		// a JSON number; anything else (a string, too) fails to decode: no expiry
-		Exp *float64 `json:"exp"`
-	}
-	if err := json.Unmarshal(payload, &claims); err != nil || claims.Exp == nil {
+	var claims map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &claims); err != nil {
 		return time.Time{}
 	}
-	exp := *claims.Exp
-	if exp <= 0 || math.IsInf(exp, 0) || math.IsNaN(exp) || exp > maxExpiry {
+	raw, ok := claims[claim]
+	if !ok {
 		return time.Time{}
 	}
-	sec, frac := math.Modf(exp)
+	// a JSON number; anything else (a string, too) fails to decode: no date
+	var num *float64
+	if err := json.Unmarshal(raw, &num); err != nil || num == nil {
+		return time.Time{}
+	}
+	v := *num
+	if v <= 0 || math.IsInf(v, 0) || math.IsNaN(v) || v > maxExpiry {
+		return time.Time{}
+	}
+	sec, frac := math.Modf(v)
 	return time.Unix(int64(sec), int64(frac*1e9))
 }

@@ -37,6 +37,17 @@ func TestParseExpiryNumbersOnly(t *testing.T) {
 	}
 }
 
+func TestParseIssuedAt(t *testing.T) {
+	for _, payload := range []string{`{"exp":1767323045}`, `{"iat":"1767323045"}`, `{"iat":0}`, `{"iat":253402300800}`} {
+		if got := parseIssuedAt(jwtWithPayload(payload)); !got.IsZero() {
+			t.Errorf("%s: iat = %v, want zero", payload, got)
+		}
+	}
+	if got, want := parseIssuedAt(jwtWithPayload(`{"iat":1767323045.5}`)), time.Unix(1767323045, 500_000_000); !got.Equal(want) {
+		t.Errorf("iat = %v, want %v", got, want)
+	}
+}
+
 func TestTokenFormatRedactsValue(t *testing.T) {
 	const secret = "eyJhbGciOiJub25lIn0.c2VjcmV0.c2ln"
 	tok := &Token{Value: secret, Expiry: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}

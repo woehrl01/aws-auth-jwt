@@ -52,6 +52,19 @@ const BASE64URL = /^[A-Za-z0-9_-]*$/;
  * The signature is not verified.
  */
 export function parseExpiry(jwt: string): Date | null {
+  return parseNumericDate(jwt, "exp");
+}
+
+/**
+ * Returns the `iat` claim of a JWT, parsed like `exp` by {@link parseExpiry}, or `null`.
+ * The signature is not verified.
+ */
+export function parseIssuedAt(jwt: string): Date | null {
+  return parseNumericDate(jwt, "iat");
+}
+
+/** Returns a NumericDate claim of a JWT, or `null` if it is missing, malformed or out of range. */
+function parseNumericDate(jwt: string, claim: "exp" | "iat"): Date | null {
   const parts = jwt.split(".");
   if (parts.length !== 3) return null;
   const payload = parts[1]!.replace(/=+$/, "");
@@ -66,9 +79,9 @@ export function parseExpiry(jwt: string): Date | null {
     return null;
   }
   if (typeof claims !== "object" || claims === null) return null;
-  const exp = (claims as { exp?: unknown }).exp;
+  const value = (claims as Record<string, unknown>)[claim];
   // 253402300799 is 9999-12-31T23:59:59Z, the latest exp accepted by the SDKs of all languages
-  if (typeof exp !== "number" || !Number.isFinite(exp) || exp <= 0 || exp > 253402300799) return null;
-  const date = new Date(exp * 1000);
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 253402300799) return null;
+  const date = new Date(value * 1000);
   return Number.isNaN(date.getTime()) ? null : date;
 }

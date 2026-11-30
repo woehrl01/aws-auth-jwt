@@ -97,7 +97,7 @@ final class LoginTest extends TestCase
     public function testReservedClaims(): void
     {
         $http = new FakeHttpClient(static fn () => FakeHttpClient::tokenResponse('x'));
-        foreach (['role', 'audience', 'iam_request_url', ''] as $name) {
+        foreach (['role', 'audience', 'jwt', 'iam_request_url', ''] as $name) {
             try {
                 Client::login(self::ADDR, self::options($http, claims: [$name => 'x']));
                 self::fail(sprintf('claim "%s": expected an exception', $name));
@@ -320,6 +320,21 @@ final class LoginTest extends TestCase
         ];
         foreach ($invalid as $jwt) {
             self::assertNull(Token::parseExpiry($jwt), $jwt);
+        }
+    }
+
+    public function testParseIssuedAt(): void
+    {
+        self::assertSame(1767320000, Token::parseIssuedAt(FakeHttpClient::fakeJwt(1767323045, 1, 1767320000))?->getTimestamp());
+        self::assertSame('1767320000.500000', Token::parseIssuedAt(FakeHttpClient::fakeJwt(null, 1, 1767320000.5))?->format('U.u'));
+        $invalid = [
+            FakeHttpClient::fakeJwt(1767323045, 1),
+            FakeHttpClient::fakeJwt(1767323045, 1, 0),
+            FakeHttpClient::fakeJwt(1767323045, 1, 1e300),
+            'a.' . rtrim(base64_encode('{"iat":"1767320000"}'), '=') . '.c',
+        ];
+        foreach ($invalid as $jwt) {
+            self::assertNull(Token::parseIssuedAt($jwt), $jwt);
         }
     }
 

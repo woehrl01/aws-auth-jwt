@@ -29,7 +29,7 @@ tok, err := awsjwt.Login(ctx, "https://auth.example.com",
 
 ## Long-running services
 
-Use a `TokenSource`. It caches the token, gets a new one shortly before it expires (1 minute, or 20% of the lifetime for short-lived tokens; `WithRefreshBefore` changes it), and lets concurrent callers share one login. If a refresh fails while the cached token is still valid, the cached token keeps being used and the login is retried at most every 5 seconds.
+Use a `TokenSource`. It caches the token, gets a new one shortly before it expires (1 minute, or 20% of the lifetime for short-lived tokens; `WithRefreshBefore` changes it), and lets concurrent callers share one login. If a refresh fails while the cached token is still valid, the cached token keeps being used and the login is retried at most every 5 seconds. If the local clock is behind the server's (the token's `iat` is in the future), the token is treated as expiring that much earlier; `Token.Expiry` stays the token's `exp`.
 
 ```go
 src := awsjwt.NewTokenSource("https://auth.example.com", awsjwt.WithAudience("payments-api"))

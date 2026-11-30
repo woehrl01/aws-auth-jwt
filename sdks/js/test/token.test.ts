@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { inspect } from "node:util";
-import { parseExpiry, Token } from "../src/token.js";
+import { parseExpiry, parseIssuedAt, Token } from "../src/token.js";
 import { fakeJWT, jwtWithPayload } from "./helpers.js";
 
 describe("parseExpiry", () => {
@@ -41,6 +41,19 @@ describe("parseExpiry", () => {
   for (const [name, tok] of invalid) {
     test(`no expiry: ${name}`, () => {
       expect(parseExpiry(tok)).toBeNull();
+    });
+  }
+});
+
+describe("parseIssuedAt", () => {
+  test("reads iat like exp", () => {
+    expect(parseIssuedAt(fakeJWT(null, 1, 1767323045_000))?.getTime()).toBe(1767323045_000);
+    expect(parseIssuedAt(jwtWithPayload('{"iat":1767323045.5}'))?.getTime()).toBe(1767323045_500);
+  });
+
+  for (const payload of ['{"exp":1767323045}', '{"iat":"1767323045"}', '{"iat":0}', '{"iat":253402300800}']) {
+    test(`no iat: ${payload}`, () => {
+      expect(parseIssuedAt(jwtWithPayload(payload))).toBeNull();
     });
   }
 });

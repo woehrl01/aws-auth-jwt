@@ -29,6 +29,11 @@ use Woehrl01\AwsAuthJwt\Internal\Login;
  * a still valid token, the others keep using it instead of logging in too. The cache is
  * best effort: its failures are ignored. Use a different cache key per AWS identity if
  * processes with different identities share the cache.
+ *
+ * The token's iat claim tells how far the local clock is behind the server's; the token is
+ * then refreshed and dropped that much earlier than its exp suggests, so a slow local clock
+ * does not send expired tokens. {@see Token::$expiry} stays the token's exp. With a shared
+ * cache, the adjusted times are shared.
  */
 final class TokenSource
 {
@@ -68,7 +73,7 @@ final class TokenSource
      * @param LoginOptions|null   $options  the same options as for {@see Client::login()}
      * @param CacheInterface|null $cache    optional PSR-16 cache to share the token across processes
      * @param string|null         $cacheKey key in $cache; defaults to one derived from address, audience,
-     *                                      claims and IAM server ID
+     *                                      claims, IAM server ID and Kubernetes token file
      */
     public function __construct(
         private readonly string $addr,
@@ -125,7 +130,7 @@ final class TokenSource
         if ($token !== null) {
             $hasExpiry = $token->expiry !== null;
             $expiresAt = $token->expiry !== null
-                ? self::timestamp($token->expiry)
+                ? self::timestamp($token->expiry) - self::clockSkew($token, $now)
                 : $now + self::NO_EXPIRY_LIFETIME;
             if ($now < $expiresAt) {
                 $this->token = $token;
@@ -219,6 +224,17 @@ final class TokenSource
     public function authorize(RequestInterface $request): RequestInterface
     {
         return $request->withHeader('Authorization', 'Bearer ' . $this->token()->value);
+    }
+
+    /**
+     * How far (in seconds) the local clock is behind the server's, judged by the token's iat
+     * (the server's time when it issued the token). A local clock ahead of the server's is
+     * ignored: the token is then just refreshed early.
+     */
+    private static function clockSkew(Token $token, float $now): float
+    {
+        $iat = Token::parseIssuedAt($token->value);
+        return $iat === null ? 0.0 : max(0.0, self::timestamp($iat) - $now);
     }
 
     /**
@@ -365,14 +381,11 @@ final class TokenSource
             return null;
         }
         $message = $data['message'];
-        $credentialsPrefix = 'aws-auth-jwt: no usable AWS credentials';
         return match ($data['type'] ?? null) {
             'login' => is_int($data['status'] ?? null) && is_string($data['responseMessage'] ?? null)
                 ? new LoginException($data['status'], $data['responseMessage'])
                 : null,
-            'credentials' => new CredentialsException(
-                ltrim(substr($message, strlen($credentialsPrefix)), ': '),
-            ),
+            'credentials' => CredentialsException::withMessage($message),
             'invalid' => new InvalidArgumentException($message),
             'runtime' => new RuntimeException($message),
             default => null,
@@ -383,10 +396,12 @@ final class TokenSource
     {
         $claims = $options->claims;
         ksort($claims);
-        $id = json_encode(
-            [$addr, $options->audience, $claims, $options->iamServerId],
-            JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE,
-        );
+        $id = [$addr, $options->audience, $claims, $options->iamServerId];
+        if ($options->kubernetesTokenFile !== '') {
+            // a Kubernetes login is another identity; the keys of AWS logins stay as they were
+            $id[] = ['kubernetes' => $options->kubernetesTokenFile];
+        }
+        $id = json_encode($id, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         return 'aws-auth-jwt.' . hash('sha256', (string) $id);
     }
 

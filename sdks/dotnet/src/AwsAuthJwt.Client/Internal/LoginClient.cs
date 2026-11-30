@@ -10,6 +10,7 @@ namespace AwsAuthJwt.Internal;
 internal sealed class LoginClient
 {
     internal const string LoginPath = "/v1/auth/aws/login";
+    internal const string KubernetesLoginPath = "/v1/auth/kubernetes/login";
 
     /// <summary>Caps how much of a response is read.</summary>
     internal const int MaxResponseBytes = 1 << 20;
@@ -28,6 +29,7 @@ internal sealed class LoginClient
     private readonly AWSCredentials? _credentials;
     private readonly HttpClient? _httpClient;
     private readonly TimeSpan _timeout;
+    private readonly string? _kubernetesTokenFile;
 
     // the default credential chain, resolved once and asked on every login
     private AWSCredentials? _resolvedCredentials;
@@ -42,6 +44,7 @@ internal sealed class LoginClient
         _httpClient = options.HttpClient;
         FollowRedirects = options.HttpClient is null;
         _timeout = options.Timeout;
+        _kubernetesTokenFile = string.IsNullOrEmpty(options.KubernetesTokenFile) ? null : options.KubernetesTokenFile;
         Time = options.TimeProvider ?? TimeProvider.System;
         if (_timeout <= TimeSpan.Zero && _timeout != System.Threading.Timeout.InfiniteTimeSpan)
         {
@@ -60,7 +63,7 @@ internal sealed class LoginClient
     /// <summary>Validates what can be checked before any I/O.</summary>
     internal string Validate(string addr)
     {
-        var endpoint = LoginUrl(addr);
+        var endpoint = LoginUrl(addr, _kubernetesTokenFile is null ? LoginPath : KubernetesLoginPath);
         ValidateClaims(_claims);
         return endpoint;
     }
@@ -68,9 +71,24 @@ internal sealed class LoginClient
     internal async Task<Token> LoginAsync(string addr, CancellationToken ct)
     {
         var endpoint = Validate(addr);
-        var creds = await GetCredentialsAsync(ct).ConfigureAwait(false);
-        var signed = StsLoginSigner.Sign(creds, Time.GetUtcNow(), _iamServerId);
-        var body = BuildBody(signed);
+        byte[] body;
+        if (_kubernetesTokenFile is not null)
+        {
+            var jwt = await ReadKubernetesTokenAsync(_kubernetesTokenFile, ct).ConfigureAwait(false);
+            body = BuildBody(w => w.WriteString("jwt", jwt));
+        }
+        else
+        {
+            var creds = await GetCredentialsAsync(ct).ConfigureAwait(false);
+            var signed = StsLoginSigner.Sign(creds, Time.GetUtcNow(), _iamServerId);
+            body = BuildBody(w =>
+            {
+                w.WriteString("iam_http_request_method", signed.Method);
+                w.WriteString("iam_request_url", signed.Url);
+                w.WriteString("iam_request_body", signed.Body);
+                w.WriteString("iam_request_headers", signed.Headers);
+            });
+        }
 
         byte[] responseBody;
         System.Net.HttpStatusCode status;
@@ -183,7 +201,7 @@ internal sealed class LoginClient
         }
     }
 
-    internal static string LoginUrl(string addr)
+    internal static string LoginUrl(string addr, string path = LoginPath)
     {
         if (!Uri.TryCreate(addr, UriKind.Absolute, out var uri)
             || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
@@ -192,7 +210,7 @@ internal sealed class LoginClient
             throw new ArgumentException($"aws-auth-jwt: invalid server address \"{addr}\": want http(s)://host", nameof(addr));
         }
         // keeps a path prefix such as a reverse proxy's, drops query and fragment
-        return uri.GetLeftPart(UriPartial.Authority) + uri.AbsolutePath.TrimEnd('/') + LoginPath;
+        return uri.GetLeftPart(UriPartial.Authority) + uri.AbsolutePath.TrimEnd('/') + path;
     }
 
     private static void ValidateClaims(KeyValuePair<string, string>[] claims)
@@ -203,7 +221,7 @@ internal sealed class LoginClient
             {
                 throw new ArgumentException("aws-auth-jwt: empty claim name");
             }
-            if (claim.Key == "audience" || claim.Key == "role" || claim.Key.StartsWith("iam_", StringComparison.Ordinal))
+            if (claim.Key is "audience" or "role" or "jwt" || claim.Key.StartsWith("iam_", StringComparison.Ordinal))
             {
                 throw new ArgumentException($"aws-auth-jwt: claim name \"{claim.Key}\" is reserved");
             }
@@ -246,16 +264,43 @@ internal sealed class LoginClient
         return creds;
     }
 
-    private byte[] BuildBody(StsLoginSigner.SignedLoginData signed)
+    /// <summary>
+    /// Reads the Kubernetes service account token, on every login as the kubelet replaces it before it expires.
+    /// </summary>
+    private static async Task<string> ReadKubernetesTokenAsync(string path, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        string raw;
+        try
+        {
+            raw = await FileCompat.ReadAllTextAsync(path, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+#pragma warning disable CA1031 // every failure to read the file is a credentials error
+        catch (Exception e)
+#pragma warning restore CA1031
+        {
+            throw CredentialsException.Kubernetes("read Kubernetes service account token: " + e.Message, e);
+        }
+        var token = raw.Trim();
+        if (token.Length == 0)
+        {
+            throw CredentialsException.Kubernetes($"Kubernetes service account token file {path} is empty", null);
+        }
+        return token;
+    }
+
+    /// <summary>Builds the login body: the credential fields written by <paramref name="writeCredentials"/>, the claims, audience and role.</summary>
+    private byte[] BuildBody(Action<Utf8JsonWriter> writeCredentials)
     {
         using var buffer = new MemoryStream();
         using (var w = new Utf8JsonWriter(buffer))
         {
             w.WriteStartObject();
-            w.WriteString("iam_http_request_method", signed.Method);
-            w.WriteString("iam_request_url", signed.Url);
-            w.WriteString("iam_request_body", signed.Body);
-            w.WriteString("iam_request_headers", signed.Headers);
+            writeCredentials(w);
             foreach (var claim in _claims)
             {
                 w.WriteString(claim.Key, claim.Value);

@@ -50,8 +50,9 @@ Every SDK in `sdks/` ports the Go SDK in [`../sdk`](../sdk) (read `login.go`, `s
 ## Kubernetes login
 
 Optional option `kubernetesTokenFile` (Go: `WithKubernetesTokenFile`, conventional path
-`DefaultKubernetesTokenFile` = `/var/run/secrets/aws-auth-jwt/token`). Not implemented by the JS, PHP and .NET
-SDKs yet. If set, it replaces steps 3–5:
+`DefaultKubernetesTokenFile` = `/var/run/secrets/aws-auth-jwt/token`; JS `kubernetesTokenFile`, PHP
+`kubernetesTokenFile`, .NET `KubernetesTokenFile`, each with a `DEFAULT_KUBERNETES_TOKEN_FILE` /
+`DefaultKubernetesTokenFile` constant). If set, it replaces steps 3–5:
 
 - The login URL ends in `/v1/auth/kubernetes/login` instead of `/v1/auth/aws/login`.
 - The token file is read on **every** login (the kubelet rotates it) and trimmed. Unreadable or empty → the
@@ -75,6 +76,11 @@ Port `source.go` exactly:
 - Refresh fails while the cached token is still valid → return the cached token, don't retry before 5s.
 - Refresh fails without a valid token → throw; for 1s return the same error without contacting the server.
 - A failure caused by the caller's cancellation (AbortSignal / CancellationToken) is not cached.
+- Clock skew: the server sets `iat` to its own time. When a token is received, `skew = iat - now` (seconds,
+  `iat` parsed like `exp` in step 9; no usable `iat` → 0). If `skew > 0` (the local clock is behind the
+  server's), the TokenSource treats the token as expiring at `exp - skew` local time, for both `expiresAt`
+  and the lifetime the margin is computed from. A negative skew (local clock ahead) is ignored: the token is
+  then refreshed early, which is safe. `Token.expiry` stays the token's `exp`.
 - Clock is injectable for tests.
 - PHP with a PSR-16 cache (shared by short-lived processes): besides the token, the processes share the
   failure windows above (`<key>.state`: `nextAttempt` and the error's type, message and status, rethrown

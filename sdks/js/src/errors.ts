@@ -61,14 +61,17 @@ export class LoginError extends Error {
 }
 
 /**
- * Thrown when the caller's AWS credentials cannot be resolved, before the server is
- * contacted. Retrying rarely helps: the AWS credential chain retries transient failures
- * itself. The underlying error is in {@link Error.cause}.
+ * Thrown when the caller's AWS credentials cannot be resolved or its Kubernetes service
+ * account token cannot be read, before the server is contacted. Retrying rarely helps: the
+ * AWS credential chain retries transient failures itself. The underlying error, if any, is
+ * in {@link Error.cause}.
  */
 export class CredentialsError extends Error {
   override readonly name = "CredentialsError";
 
-  constructor(detail: string, options?: { cause?: unknown }) {
-    super(`aws-auth-jwt: no usable AWS credentials: ${detail}`, options);
+  /** @param options.kubernetes The Kubernetes service account token failed, not AWS credentials. */
+  constructor(detail: string, options?: { cause?: unknown; kubernetes?: boolean }) {
+    const what = options?.kubernetes ? "credentials" : "AWS credentials";
+    super(`aws-auth-jwt: no usable ${what}: ${detail}`, options);
   }
 }

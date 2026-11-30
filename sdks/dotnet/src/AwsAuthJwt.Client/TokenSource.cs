@@ -10,10 +10,17 @@ namespace AwsAuthJwt;
 /// the lifetime of the application.
 /// </summary>
 /// <remarks>
+/// <para>
 /// If getting a new token fails while the cached one is still valid, the cached token is returned
 /// and the login is retried at most every 5 seconds. Without a valid token, the error is thrown,
 /// and for one second without contacting the server again. A login cancelled by its caller is not
 /// cached.
+/// </para>
+/// <para>
+/// The server's clock is taken into account: if the token's <c>iat</c> is in the future (the local
+/// clock is behind the server's), the token is refreshed that much earlier; <see cref="Token.Expiry"/>
+/// stays the token's <c>exp</c>.
+/// </para>
 /// </remarks>
 public sealed class TokenSource
 {
@@ -62,7 +69,7 @@ public sealed class TokenSource
     /// waiting for it then start a new one.
     /// </param>
     /// <returns>A token that is valid now.</returns>
-    /// <exception cref="CredentialsException">The AWS credentials could not be resolved.</exception>
+    /// <exception cref="CredentialsException">The AWS credentials could not be resolved, or the Kubernetes token file could not be read.</exception>
     /// <exception cref="LoginException">The server rejected the login.</exception>
     /// <exception cref="AwsAuthJwtException">The login failed otherwise.</exception>
     public async Task<Token> GetTokenAsync(CancellationToken cancellationToken = default)
@@ -142,6 +149,12 @@ public sealed class TokenSource
             if (token is not null)
             {
                 var expiresAt = token.Expiry ?? now + NoExpiryLifetime;
+                if (token.Expiry is not null && Token.ParseIssuedAt(token.Value) is { } issuedAt && issuedAt > now)
+                {
+                    // the local clock is behind the server's (which set iat): the token expires
+                    // that much earlier here. A local clock ahead only makes the refresh early.
+                    expiresAt -= issuedAt - now;
+                }
                 if (now < expiresAt)
                 {
                     _token = token;

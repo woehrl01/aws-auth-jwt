@@ -23,6 +23,9 @@ final class LoginOptions
     /** Timeout of the default HTTP client in seconds. */
     public const DEFAULT_HTTP_TIMEOUT = 30;
 
+    /** The conventional path of a projected service account token for {@see $kubernetesTokenFile}. */
+    public const DEFAULT_KUBERNETES_TOKEN_FILE = '/var/run/secrets/aws-auth-jwt/token';
+
     /**
      * Where the AWS credentials come from: null for the AWS SDK's default provider chain,
      * a provider callable (as returned by {@see \Aws\Credentials\CredentialProvider}) that
@@ -39,7 +42,7 @@ final class LoginOptions
      * @param array<string, string>        $claims         requested claims; the server's policy sees them as
      *                                                     input.requested.<name> and decides which end up in the
      *                                                     token. Names starting with "iam_" and the names
-     *                                                     "audience" and "role" are reserved.
+     *                                                     "audience", "role" and "jwt" are reserved.
      * @param string                       $iamServerId    adds the signed X-Vault-AWS-IAM-Server-ID header. It must
      *                                                     match the server's IAM_SERVER_ID, if the server sets one.
      * @param callable|CredentialsInterface|null $credentials see {@see $credentials}
@@ -57,6 +60,12 @@ final class LoginOptions
      *                                                     {@see Client::login()} ignores it.
      * @param ClockInterface|null          $clock          the current time (signing time and token caching);
      *                                                     defaults to the system clock. Meant for tests.
+     * @param string                       $kubernetesTokenFile if set, logs in with the Kubernetes service account
+     *                                                     token in this file (usually a projected token, see
+     *                                                     {@see DEFAULT_KUBERNETES_TOKEN_FILE}) instead of the AWS
+     *                                                     identity: AWS credentials are not resolved and nothing is
+     *                                                     signed. The file is read on every login, as the kubelet
+     *                                                     rotates it.
      */
     public function __construct(
         public readonly string $audience = self::DEFAULT_AUDIENCE,
@@ -68,6 +77,7 @@ final class LoginOptions
         public readonly ?StreamFactoryInterface $streamFactory = null,
         public readonly float $refreshBefore = 0.0,
         public readonly ?ClockInterface $clock = null,
+        public readonly string $kubernetesTokenFile = '',
     ) {
         $this->credentials = is_callable($credentials) ? \Closure::fromCallable($credentials) : $credentials;
     }

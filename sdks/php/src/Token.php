@@ -59,6 +59,21 @@ final class Token
      */
     public static function parseExpiry(string $jwt): ?\DateTimeImmutable
     {
+        return self::parseTime($jwt, 'exp');
+    }
+
+    /**
+     * Returns the iat claim of a JWT (the server's time when it issued the token), parsed like
+     * {@see parseExpiry()}. The signature is not verified.
+     */
+    public static function parseIssuedAt(string $jwt): ?\DateTimeImmutable
+    {
+        return self::parseTime($jwt, 'iat');
+    }
+
+    /** Reads a NumericDate claim; null if missing, malformed or out of range. */
+    private static function parseTime(string $jwt, string $claim): ?\DateTimeImmutable
+    {
         $parts = explode('.', $jwt);
         if (count($parts) !== 3) {
             return null;
@@ -76,10 +91,10 @@ final class Token
         } catch (\JsonException) {
             return null;
         }
-        if (!is_array($claims) || !isset($claims['exp'])) {
+        if (!is_array($claims) || !isset($claims[$claim])) {
             return null;
         }
-        $exp = $claims['exp'];
+        $exp = $claims[$claim];
         if (!is_int($exp) && !is_float($exp)) {
             return null;
         }
@@ -88,7 +103,7 @@ final class Token
         if (!is_finite($exp) || $exp <= 0 || $exp > 253402300799.0) {
             return null;
         }
-        $expiry = \DateTimeImmutable::createFromFormat('U.u', sprintf('%.6F', $exp), new \DateTimeZone('UTC'));
-        return $expiry === false ? null : $expiry;
+        $time = \DateTimeImmutable::createFromFormat('U.u', sprintf('%.6F', $exp), new \DateTimeZone('UTC'));
+        return $time === false ? null : $time;
     }
 }

@@ -1,7 +1,7 @@
 import type { AwsCredentialIdentityProvider } from "@smithy/types";
 import { abortable } from "./abort.js";
 import { credentialProvider, doLogin, type Fetch, type LoginOptions } from "./login.js";
-import type { Token } from "./token.js";
+import { parseIssuedAt, type Token } from "./token.js";
 
 /** How long a token without exp is used. */
 const NO_EXPIRY_LIFETIME_MS = 5 * 60_000;
@@ -126,7 +126,10 @@ export class TokenSource {
 
     const now = this.#now();
     if (tok) {
-      const expiresAt = tok.expiry ? tok.expiry.getTime() : now + NO_EXPIRY_LIFETIME_MS;
+      // the server sets iat to its own time: if the local clock is behind, the token
+      // expires earlier on it than exp says. A local clock ahead only refreshes early.
+      const skew = (parseIssuedAt(tok.value)?.getTime() ?? now) - now;
+      const expiresAt = tok.expiry ? tok.expiry.getTime() - Math.max(skew, 0) : now + NO_EXPIRY_LIFETIME_MS;
       if (now >= expiresAt) {
         err = new Error("aws-auth-jwt: server issued an already expired token");
       } else {
