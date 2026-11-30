@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"io/fs"
 	"sort"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -239,44 +240,139 @@ func buildPolicyInput(requestData map[string]interface{}, audience, method strin
 	return input
 }
 
-// maxCanaryAudiences caps the string literals of the policy tried as audiences.
-const maxCanaryAudiences = 1000
+// maxCanaryLiterals caps the string literals of the policy tried in canaries.
+const maxCanaryLiterals = 1000
+
+// maxCanaryEvaluations caps the policy evaluations of the startup check per login
+// method. Above it, fewer combinations of the canary's fields are tried.
+const maxCanaryEvaluations = 20000
 
 // permissiveFor returns the login methods for which the policy allows canary
 // identities nobody can have configured: an AWS role of an unknown account and a
-// Kubernetes service account of an unknown issuer. The canaries ask for a random
-// audience and for every string literal of the policy as audience, so a policy
-// allowing them, e.g. "allow := true", "allow if input.auth_method == \"aws\"" or
-// "allow if input.audience == \"payments-api\"", issues tokens to every AWS account
-// or cluster. The precheck isn't evaluated.
+// Kubernetes service account of an unknown issuer. Besides random values, the
+// canaries use the string literals of the policy as audience, AWS role name and
+// Kubernetes namespace / service account, in combination. A policy allowing one,
+// e.g. "allow := true", "allow if input.audience == \"payments-api\"" or
+// "allow if endswith(input.sts.arn, \":role/deploy\")", issues tokens to every AWS
+// account or cluster. The precheck isn't evaluated.
 func (v *AccessValidatior) permissiveFor(methods []string) []string {
 	random := make([]byte, 8)
 	_, _ = rand.Read(random)
 	canary := "aws-auth-jwt-canary-" + hex.EncodeToString(random)
-	identities := map[string]*identity{
-		authMethodAWS: awsIdentity(&UpstreamResponseSuccess{
-			RoleArn:   "arn:aws:iam::000000000000:role/" + canary,
-			AccountId: "000000000000",
-			UserId:    "AROA" + canary,
-		}),
-		authMethodKubernetes: (&kubernetesIdentity{
-			issuer:         "https://" + canary + ".invalid",
-			namespace:      canary,
-			serviceAccount: canary,
-		}).toIdentity(),
-	}
-	audiences := append([]string{canary}, v.stringLiterals(maxCanaryAudiences)...)
-	var permissive []string
-	for _, method := range methods {
-		for _, audience := range audiences {
-			requestData := map[string]interface{}{"role": audience}
-			if v.HasAccess(requestData, audience, identities[method]).Allowed {
-				permissive = append(permissive, method)
-				break
+	literals := v.stringLiterals(maxCanaryLiterals)
+
+	values := append([]string{canary}, literals...)
+	roleNames := []string{canary}
+	seen := map[string]bool{canary: true}
+	for _, literal := range literals {
+		// ":role/deploy" or "role/deploy" in an ARN check becomes the role name "deploy"
+		name := literal[strings.LastIndex(literal, "/")+1:]
+		for _, n := range []string{literal, name} {
+			if n != "" && !seen[n] {
+				seen[n] = true
+				roleNames = append(roleNames, n)
 			}
 		}
 	}
+
+	allows := map[string]func(fields []string) bool{
+		// fields: audience, role name
+		authMethodAWS: func(fields []string) bool {
+			id := awsIdentity(&UpstreamResponseSuccess{
+				RoleArn:   "arn:aws:iam::000000000000:role/" + fields[1],
+				AccountId: "000000000000",
+				UserId:    "AROA" + canary,
+			})
+			return v.HasAccess(map[string]interface{}{"role": fields[0]}, fields[0], id).Allowed
+		},
+		// fields: audience, namespace, service account
+		authMethodKubernetes: func(fields []string) bool {
+			id := (&kubernetesIdentity{
+				issuer:         "https://" + canary + ".invalid",
+				namespace:      fields[1],
+				serviceAccount: fields[2],
+			}).toIdentity()
+			return v.HasAccess(map[string]interface{}{"role": fields[0]}, fields[0], id).Allowed
+		},
+	}
+	dimensions := map[string][][]string{
+		authMethodAWS:        {values, roleNames},
+		authMethodKubernetes: {values, values, values},
+	}
+
+	var permissive []string
+	for _, method := range methods {
+		if anyCombination(dimensions[method], maxCanaryEvaluations, allows[method]) {
+			permissive = append(permissive, method)
+		}
+	}
 	return permissive
+}
+
+// anyCombination reports whether f is true for a combination of one value per
+// dimension; the first value of each dimension is its neutral one. All combinations
+// are tried if they fit into budget, otherwise those varying at most two dimensions,
+// otherwise those varying one.
+func anyCombination(dimensions [][]string, budget int, f func([]string) bool) bool {
+	for varied := len(dimensions); varied >= 1; varied-- {
+		subsets := subsetsOfSize(len(dimensions), varied)
+		total := 0
+		for _, subset := range subsets {
+			n := 1
+			for _, d := range subset {
+				n *= len(dimensions[d])
+			}
+			total += n
+		}
+		if total > budget && varied > 1 {
+			continue
+		}
+		for _, subset := range subsets {
+			fields := make([]string, len(dimensions))
+			for d := range dimensions {
+				fields[d] = dimensions[d][0]
+			}
+			if tryCombinations(dimensions, subset, fields, f) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// tryCombinations sets the dimensions in subset to each of their values in turn.
+func tryCombinations(dimensions [][]string, subset []int, fields []string, f func([]string) bool) bool {
+	if len(subset) == 0 {
+		return f(fields)
+	}
+	d := subset[0]
+	for _, value := range dimensions[d] {
+		fields[d] = value
+		if tryCombinations(dimensions, subset[1:], fields, f) {
+			return true
+		}
+	}
+	fields[d] = dimensions[d][0]
+	return false
+}
+
+// subsetsOfSize returns the subsets of {0, ..., n-1} with k elements.
+func subsetsOfSize(n, k int) [][]int {
+	if k == 0 {
+		return [][]int{{}}
+	}
+	var subsets [][]int
+	for first := 0; first <= n-k; first++ {
+		for _, rest := range subsetsOfSize(n-first-1, k-1) {
+			subset := []int{first}
+			for _, r := range rest {
+				subset = append(subset, first+1+r)
+			}
+			subsets = append(subsets, subset)
+		}
+	}
+	return subsets
 }
 
 // stringLiterals returns up to limit distinct string literals of the policy modules.
