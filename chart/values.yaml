@@ -51,6 +51,17 @@ metrics:
   port: 9090
   service:
     enabled: true
+  # A Prometheus Operator ServiceMonitor scraping the metrics service. Needs the
+  # monitoring.coreos.com/v1 CRDs and metrics.service.enabled.
+  serviceMonitor:
+    enabled: false
+    # labels your Prometheus selects ServiceMonitors by, e.g. release: kube-prometheus-stack
+    labels: {}
+    annotations: {}
+    interval: 30s
+    scrapeTimeout: 10s
+    relabelings: []
+    metricRelabelings: []
 
 resources:
   {}

@@ -87,7 +87,7 @@ Consumers that verify tokens need `/.well-known/jwks.json` (and `/.well-known/op
 
 ### Metrics
 
-`GET /metrics` serves Prometheus metrics on port `9090` (`METRICS_PORT`; chart: `metrics.port`), not on the service port. The chart creates the ClusterIP Service `<fullname>-metrics` with the port `metrics` (disable with `metrics.service.enabled=false`) but no ServiceMonitor; point your scrape configuration at that Service or at the pods' `metrics` port.
+`GET /metrics` serves Prometheus metrics on port `9090` (`METRICS_PORT`; chart: `metrics.port`), not on the service port. The chart creates the ClusterIP Service `<fullname>-metrics` with the port `metrics` (disable with `metrics.service.enabled=false`). Point your scrape configuration at that Service or at the pods' `metrics` port, or, with the Prometheus Operator, set `metrics.serviceMonitor.enabled=true` to create a ServiceMonitor for it. Put the labels your Prometheus selects ServiceMonitors by into `metrics.serviceMonitor.labels` (e.g. `release: kube-prometheus-stack`); `interval`, `scrapeTimeout`, `relabelings` and `metricRelabelings` are passed through.
 
 | Metric                                            | Type      | Description |
 | ------------------------------------------------- | --------- | ----------- |
