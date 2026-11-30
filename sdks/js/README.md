@@ -49,7 +49,11 @@ If a refresh fails while the cached token is still valid, the cached token is re
 login is retried at most every 5 seconds. Without a valid token the error is thrown, and for one
 second the same error is thrown again without contacting the server. A login aborted by the
 caller's `AbortSignal` (`token(signal)`, or the request's `signal` with `fetch`) only fails that
-caller; it is not cached.
+caller; it is not cached. While a still valid token is being refreshed, other callers get the
+cached token right away.
+
+`token.value` is the raw JWT. Its debug forms never contain it: `console.log` / `util.inspect`,
+`String(token)` and `JSON.stringify(token)` show `REDACTED` and the expiry only.
 
 The token goes to every host the wrapped `fetch` is called for, so only use it for services that
 should receive it. On redirects, `fetch` (Node.js, Bun, Deno) drops the `Authorization` header when
@@ -111,16 +115,22 @@ try {
 
 ## Verifying tokens
 
-This package only **obtains** tokens. `token.expiry` is read without verifying the signature and
-only meant for deciding when to refresh. Services receiving the tokens must verify them against the
-server's JWKS (`/.well-known/jwks.json`), for example with [`jose`](https://github.com/panva/jose):
+This package only **obtains** tokens; `token.expiry` is read without verifying the signature. To
+verify tokens in the receiving service, for example with [`jose`](https://github.com/panva/jose):
 
 ```ts
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const jwks = createRemoteJWKSet(new URL("https://auth.example.com/.well-known/jwks.json"));
-const { payload } = await jwtVerify(token, jwks, { audience: "my-api" });
+const { payload } = await jwtVerify(token, jwks, {
+  issuer: "https://auth.example.com", // the server's ISSUER
+  audience: "my-api",
+  algorithms: ["RS256"],
+});
 ```
+
+What to check and how long to cache the JWKS is described in
+[Consuming tokens](https://github.com/woehrl01/aws-auth-jwt/blob/main/docs/consuming-tokens.md).
 
 ## Development
 

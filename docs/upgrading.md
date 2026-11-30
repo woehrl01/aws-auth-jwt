@@ -1,0 +1,34 @@
+# Upgrading
+
+## Upgrading to 1.0.0
+
+This release contains breaking changes:
+
+- **The default policy denies every login.** Previously `opa.policyInline` allowed every authenticated AWS identity to get a token for any audience. If you didn't set `opa.policyInline`, all logins now fail with `401` until you add a policy. The server's built-in policy (no `OPA_POLICY_FOLDER`) denies too.
+- **Policies compile as Rego v1** (OPA 1.x). Rules need `if` (and multi-value rules `contains`); a policy written in the old syntax fails to compile and the server exits at startup. See [Rego v1](policies.md#rego-v1).
+- **Allow-all policies stop the server.** A policy that allows any identity, such as the old chart default `default allow := true`, makes the server exit at startup unless `opa.allowPermissivePolicy` (`ALLOW_PERMISSIVE_POLICY`) is set. This includes policies that only check the audience (e.g. `allow if input.audience == "my-api"`) without restricting the AWS account or the cluster. See [the allow-all check](policies.md#the-allow-all-check).
+- **Audience and role must agree.** A login that sets both `audience` and `role` to different values is rejected with `400`. Policies should check `input.audience` (the token's `aud`) instead of `input.requested.role`.
+- **The pod runs as non-root** (uid/gid `65532`) with a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile. Files mounted via `additionalVolumes` must be readable by that user or group (`fsGroup: 65532` covers secrets and configmaps). The service account token is no longer mounted when `keyRotation.enabled=false`.
+- **`serviceAccount.create=false` requires `serviceAccount.name`** when key rotation and `rbac.create` are enabled. The chart no longer binds the Role to the `default` ServiceAccount.
+- **PodDisruptionBudget:** defaults to `maxUnavailable: 1` (was `minAvailable: 1`) and sets `unhealthyPodEvictionPolicy: AlwaysAllow`. A budget that blocks every voluntary eviction at the lowest replica count (`replicaCount`, or `autoscaling.minReplicas`) now fails the render: `pdb.minAvailable` at or above that count (percentages rounded up, as Kubernetes does), or `pdb.maxUnavailable` of `0` / `0%`.
+- **`jwt.tokenExpirationHours`** now takes effect when set; before, the default `jwt.tokenExpirationDuration: 1h` always overrode it. See [Token lifetime](deployment.md#token-lifetime).
+- **`terminationGracePeriodSeconds`** must be greater than `shutdownDelay` + 10s (defaults: `30` and `5s`).
+- The config checksum moved to the pod template, so the pods restart once on upgrade, and from then on whenever the policy changes.
+- **Signing keys are rotated automatically** (`keyRotation.enabled: true`). A key from `certificateSecretName` is imported once, see below.
+
+## Migrating from a mounted secret (e.g. cert-manager)
+
+Earlier versions mounted a secret configured via `certificateSecretName`, typically one issued by cert-manager. Upgrading needs no changes to your values, apart from the [1.0.0 breaking changes](#upgrading-to-100):
+
+- On first start, the existing key pair is imported **byte for byte** as the first managed key. The key id stays the same, so tokens issued before the upgrade stay valid, and old and new pods sign with the same key during the rolling update.
+- The chart imports from `certificateSecretName` if `jwt.privateKeyFile` and `jwt.publicKeyFile` point into its `/certs` mount, using their file names as data keys. Key files from `additionalVolumes` stay mounted and are imported from there. To configure it explicitly, use `keyRotation.importSecret`, `keyRotation.importPrivateKey` and `keyRotation.importPublicKey`. Outside of the chart, set `KEY_ROTATION_IMPORT_SECRET`, or keep `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`.
+- The import happens **once**. It is recorded on the leader election Lease (annotation `aws-auth-jwt.woehrl01.github.io/legacy-key-imported`), and it is also skipped while the namespace has any managed key secret (of any release). In both cases a fresh key is generated instead and a warning is logged, so a stale secret is never imported again, even if all managed key secrets are lost later. The kid of the imported key is logged at `info`. Afterwards the imported key is rotated like any other, and the original secret is never modified or deleted.
+- If a configured import source is missing, unreadable or invalid, no key is generated. The error is logged and the import retried, so you never silently end up with a different key. To start with a fresh key instead, remove the import configuration.
+
+Before and after the upgrade:
+
+- **Restart the old pods after the last cert-manager renewal, before upgrading.** Old versions read the key files only at startup, so after a renewal the running pods still sign with the previous key while the secret already holds the new one. The upgrade imports what is in the secret, and the kid would change: tokens signed by the old pods during the rollout would not verify.
+- **Remove `certificateSecretName`** (and `keyRotation.importSecret`) from your values once a `<fullname>-signing-key-*` secret exists. Then you can delete the cert-manager `Certificate` and its secret.
+- Use a **dedicated namespace**: the Role covers all secrets in the namespace, and the import guard looks at every managed key secret in it.
+
+To keep the old behaviour (mounted secret, no rotation), set `keyRotation.enabled=false`.

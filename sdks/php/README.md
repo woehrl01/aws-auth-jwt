@@ -5,9 +5,7 @@ caller's AWS IAM identity for a JWT issued by an aws-auth-jwt server: it signs a
 `sts:GetCallerIdentity` request with the caller's AWS credentials (never sending it to AWS
 itself) and lets the server verify it.
 
-This library only **obtains** tokens. Services that receive them must verify them against
-the server's JWKS (`/.well-known/jwks.json`) with any JWT library. The expiry this client reads
-from a token is not verified and only used to decide when to get a new one.
+This library only **obtains** tokens; see [Verifying tokens](#verifying-tokens) for the receiving side.
 
 ## Install
 
@@ -15,7 +13,7 @@ from a token is not verified and only used to decide when to get a new one.
 composer require woehrl01/aws-auth-jwt
 ```
 
-Requires PHP 8.1 or later. AWS credentials come from the
+Requires PHP 8.1 or later, `guzzlehttp/guzzle` 7.4.5 or later and `aws/aws-sdk-php` 3.288.1 or later. AWS credentials come from the
 [AWS SDK for PHP](https://docs.aws.amazon.com/sdk-for-php/v3/developer-guide/guide_credentials.html)
 default provider chain (environment, shared config/credentials files, web identity / IRSA,
 ECS and EC2 instance metadata) unless you pass your own. Its own STS calls (assume role
@@ -104,11 +102,12 @@ $tokens = new TokenSource(
 );
 ```
 
-The entry is stored until the token expires; every process refreshes at the same moment. The
-default key is derived from the address, audience, claims and IAM server ID: if processes
+The entry is stored until the token expires. The default key is derived from the address, audience, claims and IAM server ID: if processes
 with **different AWS identities** share one cache, give each its own `cacheKey`. Cache
-failures are ignored (the token is still cached in memory). There is no cross-process
-locking, so a few processes may log in at the same time when the token is refreshed.
+failures are ignored (the token is still cached in memory). The processes also share the retry
+windows after a failed login, so a down server is not hit by every worker. While one process
+refreshes a still valid token, the others keep using it for up to 30 seconds. There is no atomic
+locking (PSR-16 has none), so a few processes may still log in at the same time.
 
 ## Options
 
@@ -120,7 +119,7 @@ All options are named constructor arguments of `LoginOptions`:
 | `claims`         | `[]`                          | Requested claims, `array<string, string>`. The server's policy sees them as `input.requested.<name>`. `audience`, `role` and names starting with `iam_` are reserved. |
 | `iamServerId`    | `""`                          | Adds the signed `X-Vault-AWS-IAM-Server-ID` header; must match the server's `IAM_SERVER_ID`. |
 | `credentials`    | AWS default provider chain    | A provider callable (e.g. `Aws\Credentials\CredentialProvider::assumeRole(...)`) returning a promise of / or `CredentialsInterface`, or static `Aws\Credentials\Credentials`. Asked on every login; wrap uncached providers in `CredentialProvider::memoize()`. |
-| `httpClient`     | Guzzle, 30s timeout           | Any PSR-18 client used to call the server. The default does not follow redirects (a 3xx is a `LoginException`). A custom client must never follow a redirect from `https` to `http`: for 307/308 it would resend the signed, replayable login request in plain text. |
+| `httpClient`     | Guzzle, 30s timeout           | Any PSR-18 client used to call the server. The SDK follows redirects itself: at most 10 requests, 307/308 resend the login request, 301/302/303 continue with a GET, and a redirect from `https` to `http` is refused. A custom client that follows redirects itself must never follow one from `https` to `http`: for 307/308 it would resend the signed, replayable login request in plain text. |
 | `requestFactory`, `streamFactory` | Guzzle's `HttpFactory` | PSR-17 factories for the login request. |
 | `refreshBefore`  | `0` (automatic)               | Seconds before expiry a `TokenSource` refreshes; capped at half the lifetime. |
 | `clock`          | system clock                  | `Psr\Clock\ClockInterface`, for tests. |
@@ -152,6 +151,26 @@ try {
     throw $e;
 }
 ```
+
+## Verifying tokens
+
+The expiry this client reads from a token is not verified and only used to decide when to get a
+new one. Services that receive the tokens verify them against the server's JWKS, for example with
+[`firebase/php-jwt`](https://github.com/firebase/php-jwt):
+
+```php
+use Firebase\JWT\JWK;
+use Firebase\JWT\JWT;
+
+$jwks = json_decode(file_get_contents('https://auth.example.com/.well-known/jwks.json'), true);
+$claims = JWT::decode($jwt, JWK::parseKeySet($jwks)); // signature, exp, nbf
+if ($claims->iss !== 'https://auth.example.com' || $claims->aud !== 'my-api') {
+    throw new UnexpectedValueException('token not issued for this service');
+}
+```
+
+Cache the key set (php-jwt's `CachedKeySet` does). What to check and how long to cache is described
+in [Consuming tokens](https://github.com/woehrl01/aws-auth-jwt/blob/main/docs/consuming-tokens.md).
 
 ## Development
 

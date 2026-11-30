@@ -136,7 +136,7 @@ keyRotation:
 # Kubernetes login (/v1/auth/kubernetes/login): workloads of any cluster exchange a
 # projected service account token for a token of this server. Which clusters (service
 # account issuers) are trusted is decided by the policy's precheck and allow rules, see
-# opa.policyInline and the README. Tokens are verified offline against the JWKS found via
+# opa.policyInline and docs/kubernetes.md. Tokens are verified offline against the JWKS found via
 # OIDC discovery of their issuer, which is only contacted if the precheck allows it.
 kubernetesAuth:
   enabled: false
@@ -160,7 +160,7 @@ rbac:
 
 opa:
   # content of the policy file, will be mounted as a volume at /policy/policy.rego.
-  # The default denies every login. Replace it with your own rules, see the README.
+  # The default denies every login. Replace it with your own rules, see docs/policies.md.
   policyInline: |
     package awsauthjwt.authz
 

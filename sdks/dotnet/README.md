@@ -4,10 +4,9 @@
 identity for a JWT. The client signs an `sts:GetCallerIdentity` request with its AWS credentials (it never sends it
 to AWS itself) and the server verifies it with STS and issues a token.
 
-This library only *obtains* tokens. Services that receive them must verify them with the server's JWKS
-(`/.well-known/jwks.json`), for example with `Microsoft.AspNetCore.Authentication.JwtBearer`.
+This library only *obtains* tokens; see [Verifying tokens](#verifying-tokens) for the receiving side.
 
-Targets `net8.0` and `netstandard2.0`.
+Targets `net8.0` and `netstandard2.0`. Requires the AWS SDK for .NET v4 (`AWSSDK.Core` and `AWSSDK.SecurityToken` 4.x); projects still on AWSSDK v3 can't use it.
 
 ## Install
 
@@ -136,3 +135,22 @@ All messages start with `aws-auth-jwt: `.
 - `OperationCanceledException`: the caller's `CancellationToken` was cancelled.
 
 Neither exceptions nor `Token.ToString()` contain credentials or the token value.
+
+## Verifying tokens
+
+`Token.Expiry` is read without verifying the token and only used to decide when to get a new one. Services that
+receive the tokens verify them against the server's JWKS, for example in ASP.NET Core with
+`Microsoft.AspNetCore.Authentication.JwtBearer`, which finds the JWKS via OIDC discovery when the server's `ISSUER`
+is its https URL:
+
+```csharp
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(o =>
+    {
+        o.Authority = "https://auth.example.com"; // the server's ISSUER
+        o.Audience = "my-api";
+    });
+```
+
+What to check and how long to cache the JWKS is described in
+[Consuming tokens](https://github.com/woehrl01/aws-auth-jwt/blob/main/docs/consuming-tokens.md).
