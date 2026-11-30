@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -186,5 +187,45 @@ func TestParseExpiry(t *testing.T) {
 		if got := parseExpiry(tok); !got.IsZero() {
 			t.Errorf("%q: exp = %v, want zero", tok, got)
 		}
+	}
+}
+
+func TestLoginTruncatedErrorBody(t *testing.T) {
+	srv := newFakeServer(t, func(w http.ResponseWriter, _ *http.Request, _ int64) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte("short"))
+	})
+	_, err := Login(context.Background(), srv.URL, testCreds)
+	var le *LoginError
+	if !errors.As(err, &le) || le.StatusCode != http.StatusServiceUnavailable || !le.Temporary() {
+		t.Errorf("want a temporary 503 LoginError, got %v", err)
+	}
+}
+
+func TestDefaultConfigRegionFallback(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(dir, "config"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
+	t.Setenv("AWS_PROFILE", "")
+	t.Setenv("AWS_DEFAULT_REGION", "")
+
+	// assume role profiles need a region for the credential chain's STS client
+	t.Setenv("AWS_REGION", "")
+	cfg, err := loadDefaultConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Region != stsRegion {
+		t.Errorf("region = %q, want the fallback %q", cfg.Region, stsRegion)
+	}
+
+	t.Setenv("AWS_REGION", "eu-central-1")
+	cfg, err = loadDefaultConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Region != "eu-central-1" {
+		t.Errorf("region = %q, want the configured eu-central-1", cfg.Region)
 	}
 }

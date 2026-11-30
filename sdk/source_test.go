@@ -351,3 +351,70 @@ func TestOAuth2(t *testing.T) {
 		t.Errorf("Authorization = %q", gotAuth)
 	}
 }
+
+func TestTransportRedirect(t *testing.T) {
+	c := newClock()
+	srv := newFakeServer(t, issue(c.now, time.Hour))
+	ts := NewTokenSource(srv.URL, testCreds, withClock(c))
+
+	var otherAuth string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherAuth = r.Header.Get("Authorization")
+	}))
+	defer other.Close()
+	// the same server under another host name: a different origin
+	otherURL := strings.Replace(other.URL, "127.0.0.1", "localhost", 1)
+
+	var sameAuth string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/elsewhere":
+			http.Redirect(w, r, otherURL+"/", http.StatusFound)
+		case "/moved":
+			http.Redirect(w, r, "/target", http.StatusFound)
+		case "/target":
+			sameAuth = r.Header.Get("Authorization")
+		}
+	}))
+	defer api.Close()
+
+	client := &http.Client{Transport: ts.Transport(nil)}
+	for _, path := range []string{"/elsewhere", "/moved"} {
+		resp, err := client.Get(api.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	if otherAuth != "" {
+		t.Errorf("token sent to another origin after a redirect: %q", otherAuth)
+	}
+	if !strings.HasPrefix(sameAuth, "Bearer ") {
+		t.Errorf("token missing after a same-origin redirect: %q", sameAuth)
+	}
+}
+
+func TestOAuth2ExpiryFollowsRefresh(t *testing.T) {
+	c := newClock()
+	srv := newFakeServer(t, issue(c.now, time.Hour))
+	ts := NewTokenSource(srv.URL, testCreds, withClock(c), WithRefreshBefore(10*time.Minute))
+
+	tok, err := ts.OAuth2().Token()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := c.now().Add(50 * time.Minute); !tok.Expiry.Equal(want) {
+		t.Errorf("Expiry = %v, want the refresh time %v", tok.Expiry, want)
+	}
+
+	// without exp, the token is replaced after 5 minutes, not cached forever
+	srv.setHandler(issue(c.now, 0))
+	noExp := NewTokenSource(srv.URL, testCreds, withClock(c))
+	tok, err = noExp.OAuth2().Token()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := c.now().Add(noExpiryLifetime); !tok.Expiry.Equal(want) {
+		t.Errorf("Expiry = %v, want %v", tok.Expiry, want)
+	}
+}

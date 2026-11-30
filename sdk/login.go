@@ -71,11 +71,12 @@ func (s *settings) login(ctx context.Context, addr string) (*Token, error) {
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		// the status decides whether to retry, even if the body was cut off
+		return nil, &LoginError{StatusCode: resp.StatusCode, Message: errorMessage(respBody)}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("aws-auth-jwt: read login response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, &LoginError{StatusCode: resp.StatusCode, Message: errorMessage(respBody)}
 	}
 	if len(respBody) > maxResponseBytes {
 		return nil, errors.New("aws-auth-jwt: login response too large")

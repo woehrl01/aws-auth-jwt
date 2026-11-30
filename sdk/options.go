@@ -127,7 +127,7 @@ func (s *settings) credentialsProvider(ctx context.Context) (aws.CredentialsProv
 	case s.awsCfg != nil:
 		s.provider = s.awsCfg.Credentials
 	default:
-		cfg, err := config.LoadDefaultConfig(ctx)
+		cfg, err := loadDefaultConfig(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("%w: load AWS config: %w", ErrCredentials, err)
 		}
@@ -137,4 +137,11 @@ func (s *settings) credentialsProvider(ctx context.Context) (aws.CredentialsProv
 		return nil, fmt.Errorf("%w: no credentials provider configured", ErrCredentials)
 	}
 	return s.provider, nil
+}
+
+// loadDefaultConfig loads the default AWS config. The credential chain needs a region
+// for its own STS calls (assume role profiles, web identity), so it falls back to the
+// region the login request is signed for; a configured region is kept.
+func loadDefaultConfig(ctx context.Context) (aws.Config, error) {
+	return config.LoadDefaultConfig(ctx, config.WithDefaultRegion(stsRegion))
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -149,8 +150,9 @@ func (ts *TokenSource) refreshMargin(lifetime time.Duration, hasExpiry bool) tim
 }
 
 // OAuth2 adapts the TokenSource to [oauth2.TokenSource], for example for
-// [oauth2.NewClient]. Its logins are not bound to a request context; the HTTP
-// client's timeout still applies.
+// [oauth2.NewClient]. The returned tokens expire when the TokenSource would replace
+// them, so caches such as [oauth2.ReuseTokenSource] keep to its refresh policy. Its
+// logins are not bound to a request context; the HTTP client's timeout still applies.
 func (ts *TokenSource) OAuth2() oauth2.TokenSource {
 	return oauth2Source{ts}
 }
@@ -162,12 +164,26 @@ func (o oauth2Source) Token() (*oauth2.Token, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &oauth2.Token{AccessToken: tok.Value, TokenType: "Bearer", Expiry: tok.Expiry}, nil
+	return &oauth2.Token{AccessToken: tok.Value, TokenType: "Bearer", Expiry: o.ts.replaceAt(tok)}, nil
+}
+
+// replaceAt returns when tok is replaced: its refresh time while it is the cached token.
+func (ts *TokenSource) replaceAt(tok *Token) time.Time {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.token == tok {
+		return ts.refreshAt
+	}
+	return tok.Expiry
 }
 
 // Transport returns an [http.RoundTripper] that sets "Authorization: Bearer <token>" on
 // every request and then calls base (http.DefaultTransport if nil). Logins use the
 // request's context.
+//
+// The token is sent to every host the client is used for, so use it only for the APIs
+// that should receive the token. Redirects are followed with the token only to the same
+// scheme and host as the original request.
 func (ts *TokenSource) Transport(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
@@ -181,6 +197,10 @@ type transport struct {
 }
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !sameOrigin(req, initialRequest(req)) {
+		// a redirect elsewhere: net/http dropped the caller's credentials, so do we
+		return t.base.RoundTrip(req)
+	}
 	tok, err := t.ts.Token(req.Context())
 	if err != nil {
 		// a RoundTripper must close the body, even on errors
@@ -192,4 +212,16 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	r := req.Clone(req.Context())
 	r.Header.Set("Authorization", "Bearer "+tok.Value)
 	return t.base.RoundTrip(r)
+}
+
+// initialRequest returns the first request of a redirect chain.
+func initialRequest(req *http.Request) *http.Request {
+	for req.Response != nil && req.Response.Request != nil {
+		req = req.Response.Request
+	}
+	return req
+}
+
+func sameOrigin(a, b *http.Request) bool {
+	return strings.EqualFold(a.URL.Scheme, b.URL.Scheme) && strings.EqualFold(a.URL.Host, b.URL.Host)
 }
