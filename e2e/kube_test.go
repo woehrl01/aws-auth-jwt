@@ -170,7 +170,7 @@ func forwardPods(t *testing.T, ns string, want int) map[string]target {
 	var pods []string
 	eventually(t, 2*time.Minute, fmt.Sprintf("%d ready pods in %s", want, ns), func(ctx context.Context) error {
 		var err error
-		if pods, err = readyPods(suiteCtx, ns); err != nil {
+		if pods, err = readyPods(ctx, ns); err != nil {
 			return err
 		}
 		if len(pods) != want {
@@ -239,7 +239,7 @@ func waitForKeys(t *testing.T, ns string, n int, timeout time.Duration) []keySec
 	var keys []keySecret
 	eventually(t, timeout, fmt.Sprintf("%d signing key secrets in %s", n, ns), func(ctx context.Context) error {
 		var err error
-		if keys, err = keySecrets(suiteCtx, ns); err != nil {
+		if keys, err = keySecrets(ctx, ns); err != nil {
 			return err
 		}
 		if len(keys) != n {
