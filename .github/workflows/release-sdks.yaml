@@ -49,6 +49,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           npm install -g npm@latest
+          # npm only packs a LICENSE from the package directory
+          cp ../../LICENSE .
           npm version --no-git-tag-version "${TAG#sdks/js/v}"
           npm publish --access public --provenance
 
