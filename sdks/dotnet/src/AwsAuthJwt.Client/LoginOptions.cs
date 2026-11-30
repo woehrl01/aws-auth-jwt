@@ -35,13 +35,19 @@ public class LoginOptions
     /// The AWS credentials to log in with, for example <c>AssumeRoleAWSCredentials</c>. By default the
     /// AWS SDK's default credential chain is used (environment, profiles, web identity/IRSA, ECS,
     /// EC2 instance metadata). They are asked on every login, so rotating credentials keep working.
+    /// The chain's own STS calls (web identity, assume-role profiles) use the configured region and fall
+    /// back to us-east-1 (done by the AWS SDK).
     /// The request is always signed for the global STS endpoint in us-east-1.
     /// </summary>
     public AWSCredentials? Credentials { get; set; }
 
     /// <summary>
-    /// The client used to call the server. By default a shared client is used. Do not pass a client
-    /// whose handlers add the token of this library, the login would call itself.
+    /// The client used to call the server. By default a shared client is used, which follows at most 10
+    /// redirects and never one from <c>https</c> to <c>http</c> (for 307/308 that would resend the signed,
+    /// replayable login request in plain text). A custom client follows redirects by its own rules and
+    /// should not follow <c>https</c> to <c>http</c> either: <c>SocketsHttpHandler</c> (.NET Core / .NET 5+)
+    /// refuses them, .NET Framework's <c>HttpClientHandler</c> does not, so disable <c>AllowAutoRedirect</c>
+    /// there. Do not pass a client whose handlers add the token of this library, the login would call itself.
     /// </summary>
     public HttpClient? HttpClient { get; set; }
 

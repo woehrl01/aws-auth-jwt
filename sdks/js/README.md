@@ -12,7 +12,9 @@ npm install @woehrl01/aws-auth-jwt
 
 AWS credentials come from the AWS SDK's default Node.js credential chain (environment, shared
 config and SSO, IRSA / web identity, EKS Pod Identity, ECS and EC2 roles) unless you pass
-`credentials`.
+`credentials`. The chain's own STS calls (assume role profiles, web identity) use the configured
+region (`AWS_REGION`, `AWS_DEFAULT_REGION` or the profile's `region`), or `us-east-1` if there is
+none; the AWS SDK then logs a warning about the default STS region.
 
 ## One token
 
@@ -49,6 +51,11 @@ second the same error is thrown again without contacting the server. A login abo
 caller's `AbortSignal` (`token(signal)`, or the request's `signal` with `fetch`) only fails that
 caller; it is not cached.
 
+The token goes to every host the wrapped `fetch` is called for, so only use it for services that
+should receive it. On redirects, `fetch` (Node.js, Bun, Deno) drops the `Authorization` header when
+the origin (scheme, host, port) changes and keeps it on the same origin; a custom `fetch` passed to
+`wrapFetch` should do the same.
+
 ## Options
 
 | Option            | Applies to          | Description                                                                                                                                                                                                  |
@@ -57,20 +64,32 @@ caller; it is not cached.
 | `claims`          | both                | Requested claims (`Record<string, string>`), seen by the server's policy as `input.requested.<name>`. Names starting with `iam_`, and `audience` and `role` are reserved.                                    |
 | `iamServerId`     | both                | Adds the signed `X-Vault-AWS-IAM-Server-ID` header. Must match the server's `IAM_SERVER_ID`, if it sets one.                                                                                                 |
 | `credentials`     | both                | Static `AwsCredentialIdentity` or an `AwsCredentialIdentityProvider` (for example `fromTemporaryCredentials` from `@aws-sdk/credential-providers`). It is called on every login, so it should cache. |
-| `fetch`           | both                | `fetch` used to call the server. Default `globalThis.fetch`.                                                                                                                                                 |
-| `timeoutMs`       | both                | Login request timeout. Default `30000`; `0` disables it.                                                                                                                                                     |
+| `fetch`           | both                | `fetch` used to call the server. Default `globalThis.fetch`. See [Redirects](#redirects).                                                                                                                    |
+| `timeoutMs`       | both                | Login request timeout, including redirects and reading the response. Default `30000`; `0` disables it.                                                                                                      |
 | `signal`          | `login`             | Aborts the login. With `TokenSource`, pass the signal to `token(signal)` instead.                                                                                                                            |
 | `refreshBeforeMs` | `TokenSource`       | How long before expiry a token is replaced. Default: the smaller of 1 minute and 20% of its lifetime; always capped at half the lifetime. A token without `exp` is used for 5 minutes.                        |
 
 The request is always signed for the global STS endpoint in `us-east-1`; your configured region
 does not matter.
 
+### Redirects
+
+The login request is sent with `redirect: "manual"` (also to a custom `fetch`) and the SDK follows
+redirects itself, at most 10: 307 and 308 resend the `PUT` with its body, 301, 302 and 303 continue
+with a `GET` without body. A redirect from `https` to `http` is refused
+(`aws-auth-jwt: login: refusing to follow redirect from https to http`): for 307/308 it would send
+the signed, replayable login request in plain text. A custom `fetch` must return redirect
+responses as they are; one returning opaque redirects (browsers) fails, as this package targets
+server runtimes.
+
 ## Errors
 
 All error messages start with `aws-auth-jwt: `.
 
 - `LoginError`: the server answered with a non-2xx status. `statusCode`, `body` (response body,
-  truncated to 512 bytes) and `temporary` (`true` for 429 and 5xx, where retrying may help).
+  truncated to 512 bytes) and `temporary` (`true` for 429 and 5xx, where retrying may help). The
+  status decides: a non-2xx response whose body can't be read completely is still a `LoginError`,
+  with whatever was read.
 - `CredentialsError`: no usable AWS credentials; the original error is in `cause`. Nothing was
   sent to the server.
 - Aborting via your `AbortSignal` rejects with the signal's `reason`.

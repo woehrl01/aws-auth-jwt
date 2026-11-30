@@ -327,6 +327,48 @@ describe("TokenSource.fetch", () => {
     }
   });
 
+  test("redirects keep the token on the same origin only", async () => {
+    const c = new Clock();
+    const srv = new FakeServer(issue(c.now, 60 * MIN));
+    const ts = source(srv, c);
+
+    let otherAuth = "unset" as string | null;
+    // another port: another origin
+    const other = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        otherAuth = req.headers.get("authorization");
+        return new Response("other");
+      },
+    });
+    let sameAuth = "unset" as string | null;
+    const api = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        switch (new URL(req.url).pathname) {
+          case "/elsewhere":
+            return Response.redirect(`http://127.0.0.1:${other.port}/`, 302);
+          case "/moved":
+            return new Response(null, { status: 302, headers: { Location: "/target" } });
+          default:
+            sameAuth = req.headers.get("authorization");
+            return new Response("target");
+        }
+      },
+    });
+    try {
+      expect(await (await ts.fetch(`http://127.0.0.1:${api.port}/elsewhere`)).text()).toBe("other");
+      expect(await (await ts.fetch(`http://127.0.0.1:${api.port}/moved`)).text()).toBe("target");
+      expect(otherAuth).toBeNull();
+      expect(sameAuth).toBe(`Bearer ${(await ts.token()).value}`);
+    } finally {
+      api.stop(true);
+      other.stop(true);
+    }
+  });
+
   test("wrapFetch uses the given fetch", async () => {
     const c = new Clock();
     const srv = new FakeServer(issue(c.now, 60 * MIN));

@@ -12,6 +12,10 @@ use Woehrl01\AwsAuthJwt\Exception\AwsAuthJwtException;
 /**
  * A PSR-18 client that sets "Authorization: Bearer <token>" on every request and then
  * sends it with the wrapped client. The caller's request is not modified.
+ *
+ * The token goes to every host this client is used for. Redirects are up to the wrapped
+ * client: Guzzle's sendRequest() does not follow them. A client that follows redirects
+ * itself must remove the Authorization header when redirecting to another origin.
  */
 final class AuthenticatedClient implements ClientInterface
 {

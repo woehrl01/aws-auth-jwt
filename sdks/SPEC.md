@@ -12,6 +12,8 @@ Every SDK in `sdks/` ports the Go SDK in [`../sdk`](../sdk) (read `login.go`, `s
 2. Requested claims: names must not be empty, `audience`, `role` or start with `iam_` → error before any I/O.
 3. Resolve AWS credentials (default chain of the language's AWS SDK, or a user-given provider / static
    credentials). Failure → a distinct *credentials error* type, wrapping the cause.
+   The default chain needs a region for its own STS calls (assume role profiles, web identity / IRSA):
+   if none is configured, it falls back to `us-east-1`; a configured region is kept.
 4. Sign (SigV4, never send) `POST https://sts.amazonaws.com/` with body
    `Action=GetCallerIdentity&Version=2011-06-15`, `Content-Type: application/x-www-form-urlencoded; charset=utf-8`,
    service `sts`, region **always** `us-east-1`. If an IAM server ID is configured, set
@@ -24,9 +26,13 @@ Every SDK in `sdks/` ports the Go SDK in [`../sdk`](../sdk) (read `login.go`, `s
    `X-Vault-AWS-IAM-Server-ID` (if any). Host/Content-Length may be omitted. Plus the requested claims as
    string fields, plus `audience` and `role` both set to the audience (default `"generic"`).
 6. `PUT` it with `Content-Type: application/json`, `Accept: application/json`. Default HTTP timeout 30s.
+   The default HTTP client never follows a redirect from `https` to `http` (for 307/308 that would resend
+   the signed, replayable login request in plain text); it fails with an error instead. Other redirects
+   follow the language's usual rules (at most 10). Document that a custom HTTP client should do the same.
 7. Non-2xx → *login error* with `statusCode` and `message` (response body trimmed, truncated to 512 chars + `…`),
    and `temporary`/`isTemporary` = status is 429 or ≥ 500. Message format like Go:
-   `aws-auth-jwt: login failed: 401 Unauthorized: <message>`.
+   `aws-auth-jwt: login failed: 401 Unauthorized: <message>`. The status decides: a non-2xx response whose
+   body can't be read completely is still a login error (with whatever body was read), not a transport error.
 8. Response capped at 1 MiB. Token = `auth.client_token`; missing/empty → error.
 9. `expiry` = JWT `exp` (payload base64url, padding tolerated, number possibly fractional), read **without**
    verifying. Malformed / missing / ≤0 / non-finite → no expiry (null).
@@ -49,6 +55,12 @@ Port `source.go` exactly:
 
 Each SDK plugs the TokenSource into the language's common HTTP client so every request gets
 `Authorization: Bearer <token>` (see the language-specific brief).
+
+Redirects: the token is only sent to the scheme and host of the original request. A redirect to another
+origin must not carry it (whether the HTTP client strips it or the integration doesn't add it). A
+same-origin redirect should keep it, but where the HTTP client strips it on every redirect (.NET's
+`HttpClientHandler`, the PHP middleware pushed inside Guzzle's redirect handling) dropping it is acceptable. Each SDK has a test for both cases, and its docs say the token goes to every
+host the client is used for.
 
 ## Tests
 

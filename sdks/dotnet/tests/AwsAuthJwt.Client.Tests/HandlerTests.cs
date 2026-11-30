@@ -95,4 +95,45 @@ public class HandlerTests
         }
         Assert.Equal(1, server.Logins);
     }
+
+    [Fact]
+    public async Task RedirectsDoNotCarryTheToken()
+    {
+        // real HttpClientHandler, two loopback servers (different ports, so different origins)
+        using var other = new LoopbackServer((_, response) => response.StatusCode = 200);
+        using var api = new LoopbackServer((request, response) =>
+        {
+            switch (request.Path)
+            {
+                case "/cross":
+                    LoopbackServer.Redirect(response, 307, other.At("/target"));
+                    break;
+                case "/same":
+                    LoopbackServer.Redirect(response, 307, new Uri("/target", UriKind.Relative));
+                    break;
+                default:
+                    response.StatusCode = 200;
+                    break;
+            }
+        });
+        var server = new FakeServer(Fake.Issue(TimeProvider.System, TimeSpan.FromHours(1)));
+        var source = Source(server);
+        using var http = new HttpClient(new BearerTokenHandler(source, new HttpClientHandler()));
+        var expected = "Bearer " + (await source.GetTokenAsync()).Value;
+
+        using (var response = await http.GetAsync(api.At("/cross")))
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+        Assert.Equal(expected, api.Requests.Single(r => r.Path == "/cross").Authorization);
+        Assert.Null(other.Requests.Single(r => r.Path == "/target").Authorization);
+
+        // HttpClientHandler drops Authorization on every redirect, also a same-origin one
+        using (var response = await http.GetAsync(api.At("/same")))
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+        Assert.Equal(expected, api.Requests.Single(r => r.Path == "/same").Authorization);
+        Assert.Null(api.Requests.Single(r => r.Path == "/target").Authorization);
+    }
 }

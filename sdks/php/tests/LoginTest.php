@@ -9,6 +9,8 @@ use Aws\Credentials\Credentials;
 use Aws\Exception\CredentialsException as AwsCredentialsException;
 use GuzzleHttp\Client as GuzzleClient;
 use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\FnStream;
 use GuzzleHttp\Psr7\PumpStream;
@@ -393,5 +395,124 @@ final class LoginTest extends TestCase
         }
         self::assertSame(Login::MAX_RESPONSE_BYTES + 1, $pulled);
         self::assertTrue($closed, 'the body must be closed');
+    }
+
+    /** @return iterable<string, array{int, string}> */
+    public static function redirectProvider(): iterable
+    {
+        yield '307 https to http' => [307, 'http://auth.example.com/v1/auth/aws/login'];
+        yield '308 https to http' => [308, 'http://auth.example.com/v1/auth/aws/login'];
+        yield '302 https to http' => [302, 'http://auth.example.com/v1/auth/aws/login'];
+        yield '307 same origin' => [307, 'https://auth.example.com/other'];
+    }
+
+    /**
+     * Pins that the default client (Guzzle via PSR-18 sendRequest(), which disables
+     * allow_redirects) never follows a redirect, so the signed login request is never resent
+     * in plain text. The stack includes Guzzle's redirect middleware, as in production.
+     */
+    #[DataProvider('redirectProvider')]
+    public function testDefaultHttpClientDoesNotFollowRedirects(int $status, string $location): void
+    {
+        $mock = new MockHandler([
+            new Response($status, ['Location' => $location]),
+            FakeHttpClient::tokenResponse('tok'),
+        ]);
+        $client = new GuzzleClient(Login::defaultHttpClientConfig() + ['handler' => HandlerStack::create($mock)]);
+
+        try {
+            Client::login(self::ADDR, new LoginOptions(credentials: new Credentials('a', 'b'), httpClient: $client));
+            self::fail('expected a LoginException');
+        } catch (LoginException $e) {
+            self::assertSame($status, $e->statusCode);
+        }
+        self::assertCount(1, $mock, 'the redirect must not be followed');
+        self::assertSame('https', $mock->getLastRequest()?->getUri()->getScheme());
+    }
+
+    /**
+     * A body stream that returns $first and then fails, like a connection reset mid-body.
+     */
+    private static function failingBody(string $first): FnStream
+    {
+        $reads = 0;
+        return new FnStream([
+            'isSeekable' => static fn (): bool => false,
+            'eof' => static fn (): bool => false,
+            'read' => static function () use (&$reads, $first): string {
+                if ($reads++ === 0) {
+                    return $first;
+                }
+                throw new \RuntimeException('connection reset');
+            },
+            'close' => static function (): void {
+            },
+        ]);
+    }
+
+    public function testErrorStatusWinsOverBodyReadFailure(): void
+    {
+        $http = new FakeHttpClient(static fn (): ResponseInterface => new Response(503, [], self::failingBody('upstream unavail')));
+        try {
+            Client::login(self::ADDR, self::options($http));
+            self::fail('expected a LoginException');
+        } catch (LoginException $e) {
+            self::assertSame(503, $e->statusCode);
+            self::assertSame('upstream unavail', $e->responseMessage);
+            self::assertTrue($e->isTemporary());
+        }
+    }
+
+    public function testSuccessBodyReadFailureIsTransportError(): void
+    {
+        $http = new FakeHttpClient(static fn (): ResponseInterface => new Response(200, [], self::failingBody('{"auth":')));
+        try {
+            Client::login(self::ADDR, self::options($http));
+            self::fail('expected a RuntimeException');
+        } catch (RuntimeException $e) {
+            self::assertNotInstanceOf(LoginException::class, $e);
+            self::assertSame('aws-auth-jwt: read login response: connection reset', $e->getMessage());
+            self::assertInstanceOf(\RuntimeException::class, $e->getPrevious());
+        }
+    }
+
+    /** @return iterable<string, array{array<string, string|false>, string|null, string}> */
+    public static function regionProvider(): iterable
+    {
+        $none = ['AWS_REGION' => false, 'AWS_DEFAULT_REGION' => false];
+        yield 'nothing configured' => [$none, null, 'us-east-1'];
+        yield 'AWS_REGION' => [['AWS_REGION' => 'eu-west-1', 'AWS_DEFAULT_REGION' => 'eu-central-1'], "[default]\nregion = ap-south-1\n", 'eu-west-1'];
+        yield 'AWS_DEFAULT_REGION' => [['AWS_REGION' => false, 'AWS_DEFAULT_REGION' => 'eu-central-1'], "[default]\nregion = ap-south-1\n", 'eu-central-1'];
+        yield 'shared config' => [$none, "[default]\nregion = ap-south-1\n", 'ap-south-1'];
+        yield 'shared config without region' => [$none, "[default]\noutput = json\n", 'us-east-1'];
+    }
+
+    /**
+     * @param array<string, string|false> $env
+     */
+    #[DataProvider('regionProvider')]
+    public function testDefaultProviderRegion(array $env, ?string $configFile, string $want): void
+    {
+        $dir = sys_get_temp_dir() . '/aws-auth-jwt-test-' . bin2hex(random_bytes(4));
+        mkdir($dir);
+        $file = $dir . '/config';
+        if ($configFile !== null) {
+            file_put_contents($file, $configFile);
+        }
+        $env += ['AWS_CONFIG_FILE' => $file, 'AWS_PROFILE' => false];
+        $saved = [];
+        foreach ($env as $name => $value) {
+            $saved[$name] = getenv($name);
+            putenv($value === false ? $name : $name . '=' . $value);
+        }
+        try {
+            self::assertSame(['region' => $want], Login::defaultProviderConfig());
+        } finally {
+            foreach ($saved as $name => $value) {
+                putenv($value === false ? $name : $name . '=' . $value);
+            }
+            @unlink($file);
+            rmdir($dir);
+        }
     }
 }

@@ -440,6 +440,26 @@ final class TokenSourceTest extends TestCase
         self::assertFalse($sent[1]->hasHeader('Authorization'));
     }
 
+    /**
+     * Guzzle's PSR-18 sendRequest() does not follow redirects, so with AuthenticatedClient the
+     * token never reaches the redirect target, whether same- or cross-origin.
+     */
+    #[DataProvider('redirectStatusProvider')]
+    public function testAuthenticatedGuzzleClientDoesNotFollowRedirects(int $status): void
+    {
+        $ts = $this->source(new FakeHttpClient(FakeHttpClient::issue($this->clock, 3600)));
+        foreach (['https://other.example.com/b', '/b'] as $location) {
+            $mock = new MockHandler([new Response($status, ['Location' => $location]), new Response(200)]);
+            $client = new AuthenticatedClient(new GuzzleClient(['handler' => HandlerStack::create($mock)]), $ts);
+
+            $response = $client->sendRequest(new Request('GET', 'https://api.example.com/a'));
+
+            self::assertSame($status, $response->getStatusCode());
+            self::assertCount(1, $mock, 'the redirect to ' . $location . ' must not be followed');
+            self::assertSame('Bearer ' . $ts->token()->value, $mock->getLastRequest()?->getHeaderLine('Authorization'));
+        }
+    }
+
     public function testPushToWithoutRedirectMiddleware(): void
     {
         $ts = $this->source(new FakeHttpClient(FakeHttpClient::issue($this->clock, 3600)));

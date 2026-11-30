@@ -18,7 +18,9 @@ composer require woehrl01/aws-auth-jwt
 Requires PHP 8.1 or later. AWS credentials come from the
 [AWS SDK for PHP](https://docs.aws.amazon.com/sdk-for-php/v3/developer-guide/guide_credentials.html)
 default provider chain (environment, shared config/credentials files, web identity / IRSA,
-ECS and EC2 instance metadata) unless you pass your own.
+ECS and EC2 instance metadata) unless you pass your own. Its own STS calls (assume role
+profiles, web identity / IRSA) use the configured region (`AWS_REGION`, `AWS_DEFAULT_REGION` or
+the profile's `region` in `~/.aws/config`) and fall back to `us-east-1` if there is none.
 
 ## Get one token
 
@@ -69,6 +71,14 @@ token when following a redirect to another origin (it keeps it for same-origin r
 pushed inside, the middleware does not add the token to redirected requests, so it is not sent
 after any redirect.
 
+`AuthenticatedClient` leaves redirects to the wrapped client. Guzzle's PSR-18 `sendRequest()`
+does not follow them, so the token is only sent to the requested URL. If you wrap a client that
+follows redirects itself, it must remove the `Authorization` header when redirecting to another
+origin.
+
+Either way, the token is sent to every host you use the client for: only use it for services
+that should receive it.
+
 Caching behaviour (same as the Go SDK):
 
 - The token is reused until `expiry - margin`; the margin is `refreshBefore` if set, else the
@@ -110,7 +120,7 @@ All options are named constructor arguments of `LoginOptions`:
 | `claims`         | `[]`                          | Requested claims, `array<string, string>`. The server's policy sees them as `input.requested.<name>`. `audience`, `role` and names starting with `iam_` are reserved. |
 | `iamServerId`    | `""`                          | Adds the signed `X-Vault-AWS-IAM-Server-ID` header; must match the server's `IAM_SERVER_ID`. |
 | `credentials`    | AWS default provider chain    | A provider callable (e.g. `Aws\Credentials\CredentialProvider::assumeRole(...)`) returning a promise of / or `CredentialsInterface`, or static `Aws\Credentials\Credentials`. Asked on every login; wrap uncached providers in `CredentialProvider::memoize()`. |
-| `httpClient`     | Guzzle, 30s timeout           | Any PSR-18 client used to call the server. |
+| `httpClient`     | Guzzle, 30s timeout           | Any PSR-18 client used to call the server. The default does not follow redirects (a 3xx is a `LoginException`). A custom client must never follow a redirect from `https` to `http`: for 307/308 it would resend the signed, replayable login request in plain text. |
 | `requestFactory`, `streamFactory` | Guzzle's `HttpFactory` | PSR-17 factories for the login request. |
 | `refreshBefore`  | `0` (automatic)               | Seconds before expiry a `TokenSource` refreshes; capped at half the lifetime. |
 | `clock`          | system clock                  | `Psr\Clock\ClockInterface`, for tests. |
@@ -127,7 +137,7 @@ start with `aws-auth-jwt: `.
 |-----------|------|
 | `InvalidArgumentException` | Invalid server address (must be `http(s)://host[/prefix]`) or claim name; thrown before any I/O. |
 | `CredentialsException` | No usable AWS credentials; the cause is `getPrevious()`. The server was not contacted. |
-| `LoginException` | The server rejected the login: `statusCode`, `responseMessage` (body, truncated to 512 chars) and `isTemporary()` (429 or 5xx). |
+| `LoginException` | The server rejected the login (any non-2xx status, also when its body could not be read completely): `statusCode`, `responseMessage` (body read so far, truncated to 512 chars) and `isTemporary()` (429 or 5xx). |
 | `RuntimeException` | Transport errors (cause in `getPrevious()`), unusable or too large (> 1 MiB) responses, an already expired token. |
 
 ```php

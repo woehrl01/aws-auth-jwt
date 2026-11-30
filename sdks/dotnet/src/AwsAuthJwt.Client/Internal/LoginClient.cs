@@ -17,6 +17,9 @@ internal sealed class LoginClient
     /// <summary>Caps the response body kept in a <see cref="LoginException"/>.</summary>
     internal const int MaxErrorMessage = 512;
 
+    /// <summary>The most redirects followed with the default client, like Go's net/http.</summary>
+    internal const int MaxRedirects = 10;
+
     private static readonly Lazy<HttpClient> SharedHttpClient = new(CreateHttpClient);
 
     private readonly string _audience;
@@ -37,6 +40,7 @@ internal sealed class LoginClient
         _iamServerId = options.IamServerId;
         _credentials = options.Credentials;
         _httpClient = options.HttpClient;
+        FollowRedirects = options.HttpClient is null;
         _timeout = options.Timeout;
         Time = options.TimeProvider ?? TimeProvider.System;
         if (_timeout <= TimeSpan.Zero && _timeout != System.Threading.Timeout.InfiniteTimeSpan)
@@ -46,6 +50,12 @@ internal sealed class LoginClient
     }
 
     internal TimeProvider Time { get; }
+
+    /// <summary>
+    /// Whether redirects are followed here: true for the default client, which does not follow them itself.
+    /// A custom client follows (or not) by its own rules.
+    /// </summary>
+    internal bool FollowRedirects { get; set; }
 
     /// <summary>Validates what can be checked before any I/O.</summary>
     internal string Validate(string addr)
@@ -73,16 +83,21 @@ internal sealed class LoginClient
             }
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Put, endpoint);
-                request.Content = new ByteArrayContent(body);
-                request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-                request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-
                 var http = _httpClient ?? SharedHttpClient.Value;
-                using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+                using var response = await SendAsync(http, new Uri(endpoint), body, cts.Token).ConfigureAwait(false);
                 status = response.StatusCode;
                 reasonPhrase = response.ReasonPhrase;
-                responseBody = await ReadCappedAsync(response.Content, MaxResponseBytes + 1, cts.Token).ConfigureAwait(false);
+                using var buffer = new MemoryStream();
+                try
+                {
+                    await ReadCappedAsync(response.Content, buffer, MaxResponseBytes + 1, cts.Token).ConfigureAwait(false);
+                }
+                catch (Exception e) when (!IsSuccess(status) && !ct.IsCancellationRequested
+                    && e is IOException or HttpRequestException or OperationCanceledException)
+                {
+                    // the status decides whether to retry, even if the body was cut off
+                }
+                responseBody = buffer.ToArray();
             }
             catch (OperationCanceledException e) when (!ct.IsCancellationRequested)
             {
@@ -99,8 +114,7 @@ internal sealed class LoginClient
             }
         }
 
-        var code = (int)status;
-        if (code < 200 || code > 299)
+        if (!IsSuccess(status))
         {
             throw new LoginException(status, ErrorMessage(responseBody), reasonPhrase);
         }
@@ -111,6 +125,62 @@ internal sealed class LoginClient
 
         var token = ParseClientToken(responseBody);
         return new Token(token, Token.ParseExpiry(token));
+    }
+
+    private static bool IsSuccess(System.Net.HttpStatusCode status) => (int)status is >= 200 and <= 299;
+
+    /// <summary>
+    /// Sends the login request. With the default client, which does not follow redirects itself, redirects are
+    /// followed here like Go's net/http does (at most <see cref="MaxRedirects"/>; 301/302/303 become a GET without
+    /// body, 307/308 resend the request), except from https to http: for 307/308 that would send the signed,
+    /// replayable login request in plain text.
+    /// </summary>
+    private async Task<HttpResponseMessage> SendAsync(HttpClient http, Uri uri, byte[] body, CancellationToken ct)
+    {
+        var method = HttpMethod.Put;
+        byte[]? content = body;
+        for (var redirects = 0; ; redirects++)
+        {
+            HttpResponseMessage response;
+            using (var request = new HttpRequestMessage(method, uri))
+            {
+                if (content is not null)
+                {
+                    request.Content = new ByteArrayContent(content);
+                    request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                }
+                request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+                response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            }
+
+            var code = (int)response.StatusCode;
+            var location = response.Headers.Location;
+            if (!FollowRedirects || code is not (301 or 302 or 303 or 307 or 308) || location is null)
+            {
+                return response;
+            }
+            var next = new Uri(uri, location);
+            if (next.Scheme != Uri.UriSchemeHttp && next.Scheme != Uri.UriSchemeHttps)
+            {
+                // like HttpClientHandler: not followed, the redirect is the answer
+                return response;
+            }
+            response.Dispose();
+            if (redirects >= MaxRedirects)
+            {
+                throw new AwsAuthJwtException($"aws-auth-jwt: login: stopped after {MaxRedirects} redirects");
+            }
+            if (uri.Scheme == Uri.UriSchemeHttps && next.Scheme != Uri.UriSchemeHttps)
+            {
+                throw new AwsAuthJwtException("aws-auth-jwt: refusing to follow redirect from https to " + next.Scheme);
+            }
+            if (code is 301 or 302 or 303)
+            {
+                method = HttpMethod.Get;
+                content = null;
+            }
+            uri = next;
+        }
     }
 
     internal static string LoginUrl(string addr)
@@ -199,14 +269,14 @@ internal sealed class LoginClient
         return buffer.ToArray();
     }
 
-    private static async Task<byte[]> ReadCappedAsync(HttpContent content, int limit, CancellationToken ct)
+    /// <summary>Reads up to <paramref name="limit"/> bytes into <paramref name="buffer"/>, which keeps what was read if this throws.</summary>
+    private static async Task ReadCappedAsync(HttpContent content, MemoryStream buffer, int limit, CancellationToken ct)
     {
 #if NET8_0_OR_GREATER
         using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
 #else
         using var stream = await content.ReadAsStreamAsync().ConfigureAwait(false);
 #endif
-        using var buffer = new MemoryStream();
         var chunk = new byte[16 * 1024];
         while (buffer.Length < limit)
         {
@@ -222,7 +292,6 @@ internal sealed class LoginClient
             }
             buffer.Write(chunk, 0, n);
         }
-        return buffer.ToArray();
     }
 
     internal static string ErrorMessage(byte[] body)
@@ -264,12 +333,14 @@ internal sealed class LoginClient
 
     private static HttpClient CreateHttpClient()
     {
+        // redirects are followed by SendAsync, which refuses https -> http on every runtime
+        // (.NET Framework's HttpClientHandler would follow such a redirect)
 #if NET8_0_OR_GREATER
         // recycle connections so DNS changes of the server are picked up
-        var handler = new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) };
-        return new HttpClient(handler) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+        var handler = new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5), AllowAutoRedirect = false };
 #else
-        return new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+        var handler = new HttpClientHandler { AllowAutoRedirect = false };
 #endif
+        return new HttpClient(handler) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
     }
 }

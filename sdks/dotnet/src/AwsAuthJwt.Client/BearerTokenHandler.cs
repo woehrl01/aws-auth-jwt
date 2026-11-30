@@ -6,6 +6,12 @@ namespace AwsAuthJwt;
 /// A <see cref="DelegatingHandler"/> that sets <c>Authorization: Bearer &lt;token&gt;</c> on every
 /// request, with the token of a <see cref="TokenSource"/>. Logins use the request's cancellation token.
 /// </summary>
+/// <remarks>
+/// The token goes to every host the client is used for. Redirects are followed by the inner handler
+/// (<c>HttpClientHandler</c>/<c>SocketsHttpHandler</c>), which removes the <c>Authorization</c> header
+/// on every redirect, so a redirect to another origin never carries the token; a redirect to the same
+/// origin does not carry it either.
+/// </remarks>
 /// <example>
 /// <code>
 /// var source = new TokenSource("https://auth.example.com");

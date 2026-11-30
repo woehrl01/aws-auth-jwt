@@ -278,4 +278,27 @@ public class LoginTests
         Assert.False(new Token("t", DateTimeOffset.UtcNow.AddMinutes(-1)).IsValid);
         Assert.False(new Token("", null).IsValid);
     }
+
+    [Fact]
+    public async Task StatusDecidesWhenBodyReadFails()
+    {
+        // a non-2xx response cut off mid-body is still a login error with what was read
+        var server = new FakeServer((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        {
+            Content = new StreamContent(new BrokenStream("no signing key")),
+        }));
+        var e = await Assert.ThrowsAsync<LoginException>(() => AwsAuthJwtClient.LoginAsync(Fake.Addr, Options(server)));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, e.StatusCode);
+        Assert.Equal("no signing key", e.ResponseMessage);
+        Assert.True(e.IsTransient);
+
+        // a 2xx response cut off is a transport error
+        server.SetResponder((_, _, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new BrokenStream("{\"auth\"")),
+        }));
+        var e2 = await Assert.ThrowsAsync<AwsAuthJwtException>(() => AwsAuthJwtClient.LoginAsync(Fake.Addr, Options(server)));
+        Assert.IsNotType<LoginException>(e2);
+        Assert.StartsWith("aws-auth-jwt: read login response: ", e2.Message, StringComparison.Ordinal);
+    }
 }

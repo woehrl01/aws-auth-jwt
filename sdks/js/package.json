@@ -34,7 +34,7 @@
   },
   "dependencies": {
     "@aws-crypto/sha256-js": "^5.2.0",
-    "@aws-sdk/credential-provider-node": "^3.723.0",
+    "@aws-sdk/credential-provider-node": "^3.920.0",
     "@smithy/protocol-http": "^5.0.0",
     "@smithy/signature-v4": "^5.0.0",
     "@smithy/types": "^4.0.0"

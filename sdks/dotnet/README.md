@@ -57,6 +57,12 @@ services.AddHttpClient("my-api", c => c.BaseAddress = new Uri("https://api.examp
 
 Without that package: `.AddHttpMessageHandler(() => new BearerTokenHandler(source))`.
 
+The token goes to every host the client is used for, so only use the client (or `BaseAddress`) for the APIs
+that should receive it. Redirects are followed by the inner handler (`HttpClientHandler`/`SocketsHttpHandler`),
+which removes the `Authorization` header on every redirect (.NET and .NET Framework alike): a redirect to another
+origin never carries the token. Unlike the Go SDK, a redirect to the same origin does not carry it either (the
+handler sits outside the redirect loop), so such an API answers 401; call the final URL instead.
+
 Refresh behaviour:
 
 - A token is replaced `RefreshBefore` before its expiry; by default the smaller of 1 minute and 20% of its
@@ -77,7 +83,7 @@ Refresh behaviour:
 | `Claims` | none | Requested claims; the server's policy sees them as `input.requested.<name>`. Names starting with `iam_` and `audience`/`role` are reserved. |
 | `IamServerId` | none | Value of the signed `X-Vault-AWS-IAM-Server-ID` header; must match the server's `IAM_SERVER_ID`. |
 | `Credentials` | AWS SDK default chain | Any `Amazon.Runtime.AWSCredentials`, e.g. `AssumeRoleAWSCredentials`. Asked on every login, so rotating credentials (IRSA, ECS, instance profiles) keep working. |
-| `HttpClient` | shared client | Client for the login request. Must not be a client that adds this library's token itself. |
+| `HttpClient` | shared client | Client for the login request. Must not be a client that adds this library's token itself. See [Redirects](#redirects). |
 | `Timeout` | 30 s | Per login; `Timeout.InfiniteTimeSpan` disables it. Also applies to a custom `HttpClient`. |
 | `TimeProvider` | `TimeProvider.System` | Clock for signing and token lifetimes (tests). |
 | `RefreshBefore` | see above | `TokenSource` only. |
@@ -97,8 +103,22 @@ dotnet add package AWSSDK.SSO
 dotnet add package AWSSDK.SSOOIDC
 ```
 
+The chain's own STS calls (web identity / IRSA, `role_arn` profiles) need a region: the AWS SDK uses the
+configured one (`AWS_REGION`, `AWS_DEFAULT_REGION`, the profile's `region`, EC2 instance metadata) and falls back to
+`us-east-1` if there is none (`AssumeRoleWithWebIdentityCredentials`/`AssumeRoleAWSCredentials` do that
+themselves), so this library sets no region and changes no global AWS settings.
+
 The STS request is always signed for the global endpoint `https://sts.amazonaws.com/` in `us-east-1`, whatever
 region is configured.
+
+### Redirects
+
+The default client follows at most 10 redirects of the login request (301/302/303 become a `GET` without body,
+307/308 resend the request) and never one from `https` to `http`: for 307/308 that would send the signed, replayable
+login request in plain text. It fails with `aws-auth-jwt: refusing to follow redirect from https to http`.
+
+A custom `HttpClient` follows redirects by its own rules and should refuse `https` → `http` too. `SocketsHttpHandler`
+(.NET Core / .NET 5+) does; .NET Framework's `HttpClientHandler` does not, so set `AllowAutoRedirect = false` there.
 
 ## Errors
 
@@ -109,8 +129,10 @@ All messages start with `aws-auth-jwt: `.
 - `CredentialsException`: the AWS credentials could not be resolved; the cause is the `InnerException`.
 - `LoginException`: the server rejected the login. `StatusCode`, `ResponseMessage` (trimmed body, at most 512
   characters) and `IsTransient` (429 or 5xx), message like `aws-auth-jwt: login failed: 401 Unauthorized: ...`.
-- `AwsAuthJwtException` (base of the above): transport error, timeout, invalid or oversized (> 1 MiB) response,
-  response without token, already expired token.
+  The status decides: an error response whose body can't be read completely is still a `LoginException`, with what
+  was read.
+- `AwsAuthJwtException` (base of the above): transport error, timeout, refused or too many redirects, invalid or
+  oversized (> 1 MiB) response, response without token, already expired token.
 - `OperationCanceledException`: the caller's `CancellationToken` was cancelled.
 
 Neither exceptions nor `Token.ToString()` contain credentials or the token value.

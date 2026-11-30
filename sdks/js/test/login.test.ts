@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { CredentialsError, DEFAULT_AUDIENCE, login, LoginError } from "../src/index.js";
 import { errorMessage } from "../src/login.js";
 import {
@@ -11,6 +14,7 @@ import {
   testSecretKey,
   testSessionToken,
   tokenResponse,
+  withEnv,
 } from "./helpers.js";
 
 const LOGIN_PATH = "/v1/auth/aws/login";
@@ -216,19 +220,7 @@ describe("login", () => {
       AWS_DEFAULT_PROFILE: undefined,
       AWS_CREDENTIAL_EXPIRATION: undefined,
     };
-    const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
-    const apply = (env: Record<string, string | undefined>) => {
-      for (const [k, v] of Object.entries(env)) {
-        if (v === undefined) delete process.env[k];
-        else process.env[k] = v;
-      }
-    };
-    apply(vars);
-    try {
-      await login(srv.url);
-    } finally {
-      apply(saved);
-    }
+    await withEnv(vars, () => login(srv.url));
     const headers = JSON.parse(decode(srv.lastRequest().iam_request_headers as string));
     expect(headers.Authorization[0]).toContain("Credential=AKIDFROMENV/");
     expect(headers["X-Amz-Security-Token"]).toEqual(["token-from-env"]);
@@ -284,5 +276,196 @@ describe("login", () => {
     expect(err).not.toBeInstanceOf(CredentialsError);
     expect(Date.now() - start).toBeLessThan(2000);
     expect(srv.logins).toBe(0);
+  });
+
+  test("resends the login request on 307 and 308", async () => {
+    for (const status of [307, 308]) {
+      const target = new FakeServer(issue(Date.now, 3600_000));
+      const front = new FakeServer((req) =>
+        new URL(req.url).pathname === "/moved"
+          ? Response.redirect(target.url + LOGIN_PATH, status) // another origin
+          : new Response(null, { status, headers: { Location: "/moved" } }), // relative
+      );
+      await login(front.url, opts);
+      expect(front.paths).toEqual([LOGIN_PATH, "/moved"]);
+      expect(front.methods).toEqual(["PUT", "PUT"]);
+      expect(target.methods).toEqual(["PUT"]);
+      expect(target.headers[0]!.get("content-type")).toBe("application/json");
+      expect(target.lastRequest().audience).toBe(DEFAULT_AUDIENCE);
+      expect(target.lastRequest().iam_request_headers).toBe(front.requests[0]!.iam_request_headers);
+    }
+  });
+
+  test("continues with a GET without body on 301, 302 and 303", async () => {
+    for (const status of [301, 302, 303]) {
+      let body = "unset";
+      const target = new FakeServer(async (req, n) => {
+        body = await req.clone().text();
+        return issue(Date.now, 3600_000)(req, n);
+      });
+      const front = new FakeServer(() => Response.redirect(target.url + "/elsewhere", status));
+      await login(front.url, opts);
+      expect(target.methods).toEqual(["GET"]);
+      expect(target.paths).toEqual(["/elsewhere"]);
+      expect(target.headers[0]!.get("content-type")).toBeNull();
+      expect(body).toBe("");
+    }
+  });
+
+  test("refuses a redirect from https to http", async () => {
+    const calls: [string, RequestInit | undefined][] = [];
+    const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push([String(input), init]);
+      return new Response(null, { status: 308, headers: { Location: "http://auth.example.com" + LOGIN_PATH } });
+    };
+    await expect(login("https://auth.example.com", { ...opts, fetch })).rejects.toThrow(
+      "aws-auth-jwt: login: refusing to follow redirect from https to http",
+    );
+    expect(calls.length).toBe(1); // the signed request was not sent in plain text
+    expect(calls[0]![1]?.redirect).toBe("manual");
+  });
+
+  test("follows https redirects with a custom fetch", async () => {
+    const urls: string[] = [];
+    const tok = await login("https://auth.example.com", {
+      ...opts,
+      fetch: async (input) => {
+        urls.push(String(input));
+        return urls.length === 1
+          ? new Response(null, { status: 307, headers: { Location: "https://auth2.example.com/v2" } })
+          : tokenResponse("a.b.c");
+      },
+    });
+    expect(tok.value).toBe("a.b.c");
+    expect(urls).toEqual(["https://auth.example.com" + LOGIN_PATH, "https://auth2.example.com/v2"]);
+  });
+
+  test("stops after 10 redirects", async () => {
+    const srv = new FakeServer(() => new Response(null, { status: 307, headers: { Location: LOGIN_PATH } }));
+    await expect(login(srv.url, opts)).rejects.toThrow("aws-auth-jwt: login: stopped after 10 redirects");
+    expect(srv.logins).toBe(10);
+  });
+
+  test("returns a redirect without Location as is", async () => {
+    const srv = new FakeServer(() => new Response("moved", { status: 302 }));
+    const err = (await login(srv.url, opts).catch((e: unknown) => e)) as LoginError;
+    expect(err).toBeInstanceOf(LoginError);
+    expect(err.statusCode).toBe(302);
+    expect(err.body).toBe("moved");
+  });
+
+  test("rejects an opaque redirect", async () => {
+    const opaque = Object.defineProperty(new Response(null), "type", { value: "opaqueredirect" });
+    await expect(login("https://auth.example.com", { ...opts, fetch: async () => opaque })).rejects.toThrow(
+      /^aws-auth-jwt: login: got an opaque redirect response/,
+    );
+  });
+
+  test("the timeout covers redirects", async () => {
+    const stalled = new FakeServer(() => new Promise<Response>(() => {}));
+    const front = new FakeServer(() => Response.redirect(stalled.url + LOGIN_PATH, 307));
+    await expect(login(front.url, { ...opts, timeoutMs: 50 })).rejects.toThrow(
+      "aws-auth-jwt: login: timed out after 50ms",
+    );
+    expect(stalled.logins).toBe(1);
+  });
+
+  /** A response whose body fails after "partial". */
+  const brokenBody = (status: number) => {
+    let pulls = 0;
+    return new Response(
+      new ReadableStream({
+        pull(c) {
+          if (pulls++ === 0) c.enqueue(new TextEncoder().encode("partial"));
+          else c.error(new Error("connection reset"));
+        },
+      }),
+      { status },
+    );
+  };
+
+  test("the status decides when the body can't be read", async () => {
+    const addr = "https://auth.example.com";
+    const err = (await login(addr, { ...opts, fetch: async () => brokenBody(503) }).catch(
+      (e: unknown) => e,
+    )) as LoginError;
+    expect(err).toBeInstanceOf(LoginError);
+    expect(err.statusCode).toBe(503);
+    expect(err.temporary).toBe(true);
+    expect(err.body).toBe("partial");
+
+    await expect(login(addr, { ...opts, fetch: async () => brokenBody(200) })).rejects.toThrow(
+      "aws-auth-jwt: read login response: connection reset",
+    );
+  });
+
+  test("the default chain's STS calls fall back to us-east-1", async () => {
+    // an assume role profile: the chain calls sts:AssumeRole, here on a fake STS endpoint
+    const regions: string[] = [];
+    const sts = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const auth = req.headers.get("authorization") ?? "";
+        regions.push(/Credential=AKIDBASE\/\d{8}\/([^/]+)\/sts\//.exec(auth)?.[1] ?? auth);
+        return new Response(
+          `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult>` +
+            `<Credentials><AccessKeyId>AKIDASSUMED</AccessKeyId><SecretAccessKey>s</SecretAccessKey>` +
+            `<SessionToken>t</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials>` +
+            `<AssumedRoleUser><Arn>arn:aws:sts::123456789012:assumed-role/r/s</Arn>` +
+            `<AssumedRoleId>AROA:s</AssumedRoleId></AssumedRoleUser></AssumeRoleResult></AssumeRoleResponse>`,
+          { headers: { "Content-Type": "text/xml" } },
+        );
+      },
+    });
+    const srv = new FakeServer(issue(Date.now, 3600_000));
+    // [want, AWS_REGION, profile region]
+    const cases: [string, string | undefined, string | undefined][] = [
+      ["us-east-1", undefined, undefined],
+      ["eu-central-1", "eu-central-1", undefined],
+      ["eu-west-1", undefined, "eu-west-1"],
+    ];
+    try {
+      for (const [want, envRegion, profileRegion] of cases) {
+        // a fresh directory per case: the AWS SDK caches parsed files by path
+        const dir = mkdtempSync(join(tmpdir(), "aws-auth-jwt-"));
+        try {
+          writeFileSync(
+            join(dir, "config"),
+            "[profile assume]\nrole_arn = arn:aws:iam::123456789012:role/r\nsource_profile = base\n" +
+              (profileRegion ? `region = ${profileRegion}\n` : ""),
+          );
+          writeFileSync(join(dir, "credentials"), "[base]\naws_access_key_id = AKIDBASE\naws_secret_access_key = s\n");
+          await withEnv(
+            {
+              AWS_CONFIG_FILE: join(dir, "config"),
+              AWS_SHARED_CREDENTIALS_FILE: join(dir, "credentials"),
+              AWS_PROFILE: "assume",
+              AWS_ENDPOINT_URL_STS: `http://127.0.0.1:${sts.port}`,
+              AWS_REGION: envRegion,
+              AWS_DEFAULT_REGION: undefined,
+              AWS_ACCESS_KEY_ID: undefined,
+              AWS_SECRET_ACCESS_KEY: undefined,
+              AWS_SESSION_TOKEN: undefined,
+              AWS_DEFAULT_PROFILE: undefined,
+              AWS_WEB_IDENTITY_TOKEN_FILE: undefined,
+              AWS_ROLE_ARN: undefined,
+              AWS_ENDPOINT_URL: undefined,
+              AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: undefined,
+              AWS_EC2_METADATA_DISABLED: "true",
+            },
+            () => login(srv.url),
+          );
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+        expect(regions[regions.length - 1]).toBe(want);
+        const headers = JSON.parse(decode(srv.lastRequest().iam_request_headers as string));
+        expect(headers.Authorization[0]).toContain("Credential=AKIDASSUMED/");
+      }
+    } finally {
+      sts.stop(true);
+    }
+    expect(regions.length).toBe(cases.length);
   });
 });

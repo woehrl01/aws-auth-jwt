@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Woehrl01\AwsAuthJwt\Internal;
 
+use Aws\Configuration\ConfigurationResolver;
 use Aws\Credentials\CredentialProvider;
 use Aws\Credentials\CredentialsInterface;
 use GuzzleHttp\Client as GuzzleClient;
@@ -56,15 +57,40 @@ final class Login
         $this->provider = $this->options->credentials;
     }
 
+    /** The region the default credential chain uses for its own STS calls if none is configured. */
+    public const FALLBACK_REGION = 'us-east-1';
+
     /**
      * The config of the default Guzzle client. It streams the response, so that no more than
      * MAX_RESPONSE_BYTES + 1 bytes are downloaded instead of buffering the whole body first.
+     *
+     * Redirects are not followed: the login is sent with PSR-18 sendRequest(), for which Guzzle
+     * disables allow_redirects, so a 3xx response is a LoginException. In particular the signed
+     * (replayable) login request is never resent to an http:// URL after an https:// one.
      *
      * @return array{timeout: int, stream: true}
      */
     public static function defaultHttpClientConfig(): array
     {
         return ['timeout' => LoginOptions::DEFAULT_HTTP_TIMEOUT, 'stream' => true];
+    }
+
+    /**
+     * The config of the AWS SDK's default credential chain. Its own STS calls (assume role
+     * profiles, web identity / IRSA) need a region: a configured one (AWS_REGION,
+     * AWS_DEFAULT_REGION, or the profile's region in the shared config file) is kept,
+     * otherwise it falls back to us-east-1, the region the login request is signed for.
+     *
+     * @return array{region: string}
+     */
+    public static function defaultProviderConfig(): array
+    {
+        $region = getenv('AWS_REGION') ?: getenv('AWS_DEFAULT_REGION') ?: null;
+        if ($region === null) {
+            $ini = ConfigurationResolver::ini('region', 'string');
+            $region = is_string($ini) && $ini !== '' ? $ini : self::FALLBACK_REGION;
+        }
+        return ['region' => $region];
     }
 
     public function login(string $addr): Token
@@ -101,10 +127,15 @@ final class Login
             throw new RuntimeException('aws-auth-jwt: login: ' . $e->getMessage(), 0, $e);
         }
 
-        $respBody = self::readBody($response);
+        [$respBody, $readError] = self::readBody($response);
         $status = $response->getStatusCode();
+        // the status decides: a rejected login stays a LoginException even if its body
+        // could not be read completely
         if ($status < 200 || $status > 299) {
             throw new LoginException($status, self::errorMessage($respBody));
+        }
+        if ($readError !== null) {
+            throw new RuntimeException('aws-auth-jwt: read login response: ' . $readError->getMessage(), 0, $readError);
         }
         if (strlen($respBody) > self::MAX_RESPONSE_BYTES) {
             throw new RuntimeException('aws-auth-jwt: login response too large');
@@ -186,16 +217,19 @@ final class Login
 
     /**
      * Reads at most MAX_RESPONSE_BYTES + 1 bytes, so oversized responses are detected, and
-     * closes the body so a streamed response is not downloaded further.
+     * closes the body so a streamed response is not downloaded further. Returns what was read
+     * and the read error, if any.
+     *
+     * @return array{string, ?\RuntimeException}
      */
-    private static function readBody(ResponseInterface $response): string
+    private static function readBody(ResponseInterface $response): array
     {
         $stream = $response->getBody();
+        $data = '';
         try {
             if ($stream->isSeekable() && $stream->tell() !== 0) {
                 $stream->rewind();
             }
-            $data = '';
             while (strlen($data) <= self::MAX_RESPONSE_BYTES && !$stream->eof()) {
                 $chunk = $stream->read(self::MAX_RESPONSE_BYTES + 1 - strlen($data));
                 if ($chunk === '') {
@@ -203,9 +237,9 @@ final class Login
                 }
                 $data .= $chunk;
             }
-            return $data;
+            return [$data, null];
         } catch (\RuntimeException $e) {
-            throw new RuntimeException('aws-auth-jwt: read login response: ' . $e->getMessage(), 0, $e);
+            return [$data, $e];
         } finally {
             $stream->close();
         }
@@ -214,7 +248,7 @@ final class Login
     private function credentials(): CredentialsInterface
     {
         try {
-            $this->provider ??= \Closure::fromCallable(CredentialProvider::defaultProvider());
+            $this->provider ??= \Closure::fromCallable(CredentialProvider::defaultProvider(self::defaultProviderConfig()));
             $provider = $this->provider;
             $creds = $provider instanceof CredentialsInterface ? $provider : $provider();
             if ($creds instanceof PromiseInterface) {

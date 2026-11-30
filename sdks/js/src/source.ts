@@ -91,6 +91,11 @@ export class TokenSource {
    * Returns a `fetch` that sets `Authorization: Bearer <token>` on every request and then
    * calls `base` (default `globalThis.fetch` at call time). Logins use the request's signal.
    * The caller's headers and Request objects are not modified.
+   *
+   * The token goes to every host the returned `fetch` is called for, so only use it for
+   * services that should receive it. On redirects, `fetch` (Node.js, Bun, Deno) drops the
+   * `Authorization` header when the origin changes and keeps it on the same origin; a
+   * custom `base` should do the same.
    */
   wrapFetch(base?: Fetch): Fetch {
     return async (input, init) => {
