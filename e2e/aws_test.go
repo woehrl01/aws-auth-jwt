@@ -19,11 +19,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/iam"
-	"github.com/aws/aws-sdk-go/service/sts"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 )
 
 const stsHost = "sts.amazonaws.com"
@@ -243,38 +242,37 @@ func newServingCert(host string) (caPEM, certPEM, keyPEM []byte, err error) {
 // cases log in with, and obtains credentials for them.
 func provisionIdentities(flociURL string) error {
 	logf("provisioning IAM identities in floci")
-	sess, err := session.NewSession(&aws.Config{
-		Region:      aws.String(awsRegion),
-		Endpoint:    aws.String(flociURL),
-		Credentials: credentials.NewStaticCredentials("test", "test", ""),
-	})
-	if err != nil {
-		return err
+	ctx := context.Background()
+	cfg := aws.Config{
+		Region:       awsRegion,
+		BaseEndpoint: aws.String(flociURL),
+		Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
 	}
-	iamClient := iam.New(sess)
-	stsClient := sts.New(sess)
+	iamClient := iam.NewFromConfig(cfg)
+	stsClient := sts.NewFromConfig(cfg)
 
 	trustPolicy := fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::%s:root"},"Action":"sts:AssumeRole"}]}`, accountID)
-	assume := func(roleName string) (*credentials.Credentials, error) {
-		role, err := iamClient.CreateRole(&iam.CreateRoleInput{
+	assume := func(roleName string) (aws.Credentials, error) {
+		role, err := iamClient.CreateRole(ctx, &iam.CreateRoleInput{
 			RoleName:                 aws.String(roleName),
 			AssumeRolePolicyDocument: aws.String(trustPolicy),
 		})
 		if err != nil {
-			return nil, fmt.Errorf("create role %s: %w", roleName, err)
+			return aws.Credentials{}, fmt.Errorf("create role %s: %w", roleName, err)
 		}
-		out, err := stsClient.AssumeRole(&sts.AssumeRoleInput{
+		out, err := stsClient.AssumeRole(ctx, &sts.AssumeRoleInput{
 			RoleArn:         role.Role.Arn,
 			RoleSessionName: aws.String("e2e-session"),
-			DurationSeconds: aws.Int64(3600),
+			DurationSeconds: aws.Int32(3600),
 		})
 		if err != nil {
-			return nil, fmt.Errorf("assume role %s: %w", roleName, err)
+			return aws.Credentials{}, fmt.Errorf("assume role %s: %w", roleName, err)
 		}
 		c := out.Credentials
-		return credentials.NewStaticCredentials(*c.AccessKeyId, *c.SecretAccessKey, *c.SessionToken), nil
+		return aws.Credentials{AccessKeyID: *c.AccessKeyId, SecretAccessKey: *c.SecretAccessKey, SessionToken: *c.SessionToken}, nil
 	}
 
+	var err error
 	if adminCreds, err = assume("admin"); err != nil {
 		return err
 	}
@@ -282,15 +280,15 @@ func provisionIdentities(flociURL string) error {
 		return err
 	}
 
-	if _, err := iamClient.CreateUser(&iam.CreateUserInput{UserName: aws.String("developer")}); err != nil {
+	if _, err := iamClient.CreateUser(ctx, &iam.CreateUserInput{UserName: aws.String("developer")}); err != nil {
 		return fmt.Errorf("create user: %w", err)
 	}
-	key, err := iamClient.CreateAccessKey(&iam.CreateAccessKeyInput{UserName: aws.String("developer")})
+	key, err := iamClient.CreateAccessKey(ctx, &iam.CreateAccessKeyInput{UserName: aws.String("developer")})
 	if err != nil {
 		return fmt.Errorf("create access key: %w", err)
 	}
 	developerAccessKeyID = *key.AccessKey.AccessKeyId
-	developerCreds = credentials.NewStaticCredentials(developerAccessKeyID, *key.AccessKey.SecretAccessKey, "")
+	developerCreds = aws.Credentials{AccessKeyID: developerAccessKeyID, SecretAccessKey: *key.AccessKey.SecretAccessKey}
 	return nil
 }
 

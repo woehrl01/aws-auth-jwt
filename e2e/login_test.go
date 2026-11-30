@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
 func TestLogin(t *testing.T) {
@@ -18,7 +18,7 @@ func TestLogin(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		creds      func() *credentials.Credentials
+		creds      func() aws.Credentials
 		extra      map[string]any
 		wantStatus int
 		// wantClaims must be present in the issued token with exactly these values.
@@ -30,7 +30,7 @@ func TestLogin(t *testing.T) {
 	}{
 		{
 			name:       "assumed role gets token with default audience and policy claims",
-			creds:      func() *credentials.Credentials { return adminCreds },
+			creds:      func() aws.Credentials { return adminCreds },
 			wantStatus: http.StatusOK,
 			wantClaims: map[string]any{
 				"sub":        adminArn,
@@ -44,7 +44,7 @@ func TestLogin(t *testing.T) {
 		},
 		{
 			name:       "IAM user with role uses role as audience",
-			creds:      func() *credentials.Credentials { return developerCreds },
+			creds:      func() aws.Credentials { return developerCreds },
 			extra:      map[string]any{"role": "awesome-role"},
 			wantStatus: http.StatusOK,
 			wantClaims: map[string]any{
@@ -61,7 +61,7 @@ func TestLogin(t *testing.T) {
 			// input.audience is what the policy sees, so a policy written against
 			// it matches the aud of the token even if no role is requested
 			name:         "audience only is the policy's input.audience",
-			creds:        func() *credentials.Credentials { return developerCreds },
+			creds:        func() aws.Credentials { return developerCreds },
 			extra:        map[string]any{"audience": "awesome-role"},
 			wantStatus:   http.StatusOK,
 			wantClaims:   map[string]any{"aud": "awesome-role", "azp": "awesome-role", "audience_customerid": float64(5678)},
@@ -69,7 +69,7 @@ func TestLogin(t *testing.T) {
 		},
 		{
 			name:       "same audience and role",
-			creds:      func() *credentials.Credentials { return developerCreds },
+			creds:      func() aws.Credentials { return developerCreds },
 			extra:      map[string]any{"role": "awesome-role", "audience": "awesome-role"},
 			wantStatus: http.StatusOK,
 			wantClaims: map[string]any{"aud": "awesome-role", "customerid": float64(1234), "audience_customerid": float64(5678)},
@@ -77,31 +77,31 @@ func TestLogin(t *testing.T) {
 		{
 			// formerly the audience silently won, while the policy decided on the role
 			name:       "conflicting audience and role",
-			creds:      func() *credentials.Credentials { return developerCreds },
+			creds:      func() aws.Credentials { return developerCreds },
 			extra:      map[string]any{"role": "awesome-role", "audience": "my-audience"},
 			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "audience of wrong type",
-			creds:      func() *credentials.Credentials { return developerCreds },
+			creds:      func() aws.Credentials { return developerCreds },
 			extra:      map[string]any{"audience": 42},
 			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "role of wrong type",
-			creds:      func() *credentials.Credentials { return developerCreds },
+			creds:      func() aws.Credentials { return developerCreds },
 			extra:      map[string]any{"role": []string{"awesome-role"}},
 			wantStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "policy denies by input.audience",
-			creds:      func() *credentials.Credentials { return developerCreds },
+			creds:      func() aws.Credentials { return developerCreds },
 			extra:      map[string]any{"audience": "forbidden-audience"},
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name:       "requested claim is mapped by policy",
-			creds:      func() *credentials.Credentials { return developerCreds },
+			creds:      func() aws.Credentials { return developerCreds },
 			extra:      map[string]any{"someclaim": "ABC"},
 			wantStatus: http.StatusOK,
 			wantClaims: map[string]any{"someclaim": "ABC", "aud": "generic"},
@@ -109,7 +109,7 @@ func TestLogin(t *testing.T) {
 		{
 			// the policy returns sub, iss, aud, azp, kid, iat, nbf and exp claims; exp is checked below
 			name:       "policy cannot override reserved claims",
-			creds:      func() *credentials.Credentials { return developerCreds },
+			creds:      func() aws.Credentials { return developerCreds },
 			extra:      map[string]any{"inject_reserved": true},
 			wantStatus: http.StatusOK,
 			wantClaims: map[string]any{
@@ -123,28 +123,27 @@ func TestLogin(t *testing.T) {
 		},
 		{
 			name:       "identity rejected by policy",
-			creds:      func() *credentials.Credentials { return untrustedCreds },
+			creds:      func() aws.Credentials { return untrustedCreds },
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name: "access key unknown to STS",
-			creds: func() *credentials.Credentials {
-				return credentials.NewStaticCredentials("AKIAE2EUNKNOWN000001", "secret", "")
+			creds: func() aws.Credentials {
+				return aws.Credentials{AccessKeyID: "AKIAE2EUNKNOWN000001", SecretAccessKey: "secret"}
 			},
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name: "request signed with wrong secret",
-			creds: func() *credentials.Credentials {
-				return credentials.NewStaticCredentials(developerAccessKeyID, "wrong-secret", "")
+			creds: func() aws.Credentials {
+				return aws.Credentials{AccessKeyID: developerAccessKeyID, SecretAccessKey: "wrong-secret"}
 			},
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name: "temporary credentials without session token",
-			creds: func() *credentials.Credentials {
-				v, _ := adminCreds.Get()
-				return credentials.NewStaticCredentials(v.AccessKeyID, v.SecretAccessKey, "")
+			creds: func() aws.Credentials {
+				return aws.Credentials{AccessKeyID: adminCreds.AccessKeyID, SecretAccessKey: adminCreds.SecretAccessKey}
 			},
 			wantStatus: http.StatusUnauthorized,
 		},

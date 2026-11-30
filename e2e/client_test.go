@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
@@ -11,12 +12,11 @@ import (
 	"net/http"
 	"testing"
 	"time"
+	"woehrl01/aws_auth_jwt/internal/awslogin"
 
-	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/hashicorp/go-hclog"
-	"github.com/hashicorp/go-secure-stdlib/awsutil"
 )
 
 var httpClient = &http.Client{Timeout: 30 * time.Second}
@@ -70,7 +70,7 @@ func (tg target) login(t *testing.T, payload map[string]any) response {
 }
 
 // issueToken logs in with creds and returns the issued JWT.
-func (tg target) issueToken(t *testing.T, creds *credentials.Credentials) string {
+func (tg target) issueToken(t *testing.T, creds aws.Credentials) string {
 	t.Helper()
 	token, err := tg.tryIssueToken(t, creds)
 	if err != nil {
@@ -80,7 +80,7 @@ func (tg target) issueToken(t *testing.T, creds *credentials.Credentials) string
 }
 
 // tryIssueToken is like issueToken, but returns an error instead of failing the test.
-func (tg target) tryIssueToken(t *testing.T, creds *credentials.Credentials) (string, error) {
+func (tg target) tryIssueToken(t *testing.T, creds aws.Credentials) (string, error) {
 	b, err := json.Marshal(loginRequest(t, creds, nil))
 	if err != nil {
 		return "", err
@@ -156,17 +156,17 @@ func (tg target) fetchJWKS(t *testing.T, dropX5c bool) (jwks, error) {
 }
 
 // loginRequest builds a signed sts:GetCallerIdentity login payload, the same
-// way the Vault AWS auth client does, merged with additional fields.
-func loginRequest(t *testing.T, creds *credentials.Credentials, extra map[string]any) map[string]any {
+// way the client does, merged with additional fields.
+func loginRequest(t *testing.T, creds aws.Credentials, extra map[string]any) map[string]any {
 	t.Helper()
 	return loginRequestWithServerID(t, creds, "", extra)
 }
 
 // loginRequestWithServerID is like loginRequest, but also signs the
 // X-Vault-AWS-IAM-Server-ID header with the given value, if not empty.
-func loginRequestWithServerID(t *testing.T, creds *credentials.Credentials, serverID string, extra map[string]any) map[string]any {
+func loginRequestWithServerID(t *testing.T, creds aws.Credentials, serverID string, extra map[string]any) map[string]any {
 	t.Helper()
-	data, err := awsutil.GenerateLoginData(creds, serverID, awsRegion, hclog.NewNullLogger())
+	data, err := awslogin.GenerateLoginData(context.Background(), creds, time.Now(), serverID)
 	if err != nil {
 		t.Fatalf("generate login data: %v", err)
 	}

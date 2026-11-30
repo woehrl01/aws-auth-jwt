@@ -42,7 +42,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws/credentials"
+	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
 const (
@@ -157,11 +157,11 @@ var (
 // Identities provisioned in floci by TestMain.
 var (
 	// adminCreds are temporary credentials of the assumed role "admin" (allowed, gets the admin claim).
-	adminCreds *credentials.Credentials
+	adminCreds aws.Credentials
 	// developerCreds are long-term access keys of the IAM user "developer" (allowed).
-	developerCreds *credentials.Credentials
+	developerCreds aws.Credentials
 	// untrustedCreds are temporary credentials of the assumed role "untrusted" (rejected by policy).
-	untrustedCreds *credentials.Credentials
+	untrustedCreds aws.Credentials
 	// developerAccessKeyID is used to build credentials with a wrong secret.
 	developerAccessKeyID string
 )

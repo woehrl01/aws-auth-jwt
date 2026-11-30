@@ -6,11 +6,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
-	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
+	"woehrl01/aws_auth_jwt/internal/awslogin"
 )
 
 func decodeField(t *testing.T, data map[string]interface{}, key string) string {
@@ -20,71 +18,6 @@ func decodeField(t *testing.T, data map[string]interface{}, key string) string {
 		t.Fatalf("%s is not valid base64: %v", key, err)
 	}
 	return string(raw)
-}
-
-func TestGenerateLoginData(t *testing.T) {
-	creds := aws.Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secret", SessionToken: "session-token"}
-	signingTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-
-	data, err := generateLoginData(context.Background(), creds, signingTime, "")
-	if err != nil {
-		t.Fatalf("generateLoginData failed: %v", err)
-	}
-
-	if data["iam_http_request_method"] != http.MethodPost {
-		t.Errorf("unexpected method: %v", data["iam_http_request_method"])
-	}
-	if got := decodeField(t, data, "iam_request_url"); got != stsEndpoint {
-		t.Errorf("unexpected url: %s", got)
-	}
-	if got := decodeField(t, data, "iam_request_body"); got != stsLoginBody {
-		t.Errorf("unexpected body: %s", got)
-	}
-
-	var headers http.Header
-	if err := json.Unmarshal([]byte(decodeField(t, data, "iam_request_headers")), &headers); err != nil {
-		t.Fatalf("headers are not valid JSON: %v", err)
-	}
-
-	auth := headers.Get("Authorization")
-	if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260102/us-east-1/sts/aws4_request") {
-		t.Errorf("unexpected Authorization header: %s", auth)
-	}
-	if !strings.Contains(auth, "SignedHeaders=") || !strings.Contains(auth, "host") {
-		t.Errorf("Authorization header does not sign host: %s", auth)
-	}
-	if headers.Get("X-Amz-Date") != "20260102T030405Z" {
-		t.Errorf("unexpected X-Amz-Date: %s", headers.Get("X-Amz-Date"))
-	}
-	if headers.Get("X-Amz-Security-Token") != "session-token" {
-		t.Errorf("session token header missing")
-	}
-	if _, ok := headers[iamServerIDHeader]; ok {
-		t.Errorf("server id header must not be set without a server id")
-	}
-}
-
-func TestGenerateLoginDataWithIAMServerID(t *testing.T) {
-	creds := aws.Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secret"}
-
-	data, err := generateLoginData(context.Background(), creds, time.Now(), "my-server")
-	if err != nil {
-		t.Fatalf("generateLoginData failed: %v", err)
-	}
-
-	var headers http.Header
-	if err := json.Unmarshal([]byte(decodeField(t, data, "iam_request_headers")), &headers); err != nil {
-		t.Fatalf("headers are not valid JSON: %v", err)
-	}
-	if got := headers.Get(iamServerIDHeader); got != "my-server" {
-		t.Errorf("unexpected server id header: %q", got)
-	}
-	auth := headers.Get("Authorization")
-	signed := auth[strings.Index(auth, "SignedHeaders=")+len("SignedHeaders="):]
-	signed = signed[:strings.Index(signed, ",")]
-	if !strings.Contains(";"+signed+";", ";x-vault-aws-iam-server-id;") {
-		t.Errorf("server id header is not signed: %s", auth)
-	}
 }
 
 func TestDoLoginDoesNotSendVaultToken(t *testing.T) {
@@ -122,7 +55,7 @@ func TestDoLoginDoesNotSendVaultToken(t *testing.T) {
 	if err := json.Unmarshal([]byte(decodeField(t, gotBody, "iam_request_headers")), &headers); err != nil {
 		t.Fatalf("headers are not valid JSON: %v", err)
 	}
-	if headers.Get(iamServerIDHeader) != "my-server" {
+	if headers.Get(awslogin.IAMServerIDHeader) != "my-server" {
 		t.Errorf("server id header missing: %v", headers)
 	}
 }
