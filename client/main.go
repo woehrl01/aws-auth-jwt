@@ -1,5 +1,6 @@
 // Command client logs in to an aws-auth-jwt server with the AWS identity of the
-// environment and prints the issued JWT to stdout. It is a thin wrapper around the Go
+// environment, or with a Kubernetes service account token (--kubernetes-token-file),
+// and prints the issued JWT to stdout. It is a thin wrapper around the Go
 // SDK (github.com/woehrl01/aws-auth-jwt/sdk), which documents the protocol.
 package main
 
@@ -24,11 +25,13 @@ import (
 const loginRetries = 2
 
 type Config struct {
-	Addr        string    `mapstructure:"addr"`
-	Role        string    `mapstructure:"role"`
-	Claims      []string  `mapstructure:"claims"`
-	IAMServerID string    `mapstructure:"iam-server-id"`
-	TLS         TLSConfig `mapstructure:",squash"`
+	Addr        string   `mapstructure:"addr"`
+	Role        string   `mapstructure:"role"`
+	Claims      []string `mapstructure:"claims"`
+	IAMServerID string   `mapstructure:"iam-server-id"`
+	// KubernetesTokenFile switches to the Kubernetes login.
+	KubernetesTokenFile string    `mapstructure:"kubernetes-token-file"`
+	TLS                 TLSConfig `mapstructure:",squash"`
 }
 
 // loadConfig reads the configuration from the command line arguments and the environment.
@@ -38,6 +41,7 @@ func loadConfig(args []string) (*Config, error) {
 	fs.String("role", sdk.DefaultAudience, "Requested audience of the token")
 	fs.StringSlice("claims", []string{}, "Requested claims as name=value")
 	fs.String("iam-server-id", "", "Value of the signed X-Vault-AWS-IAM-Server-ID header, must match the server's IAM_SERVER_ID (env AWS_AUTH_JWT_IAM_SERVER_ID)")
+	fs.String("kubernetes-token-file", "", "Log in with the projected Kubernetes service account token in this file instead of the AWS identity, e.g. "+sdk.DefaultKubernetesTokenFile+" (env AWS_AUTH_JWT_KUBERNETES_TOKEN_FILE)")
 	fs.String("ca-cert", "", "PEM encoded CA certificate to verify the server (env AWS_AUTH_JWT_CA_CERT or VAULT_CACERT)")
 	fs.String("ca-path", "", "Directory of PEM encoded CA certificates to verify the server (env AWS_AUTH_JWT_CA_PATH or VAULT_CAPATH)")
 	fs.String("client-cert", "", "PEM encoded client certificate for mutual TLS (env AWS_AUTH_JWT_CLIENT_CERT or VAULT_CLIENT_CERT)")
@@ -52,7 +56,8 @@ func loadConfig(args []string) (*Config, error) {
 		return nil, err
 	}
 	envs := map[string][]string{
-		"iam-server-id": {"AWS_AUTH_JWT_IAM_SERVER_ID"},
+		"iam-server-id":         {"AWS_AUTH_JWT_IAM_SERVER_ID"},
+		"kubernetes-token-file": {"AWS_AUTH_JWT_KUBERNETES_TOKEN_FILE"},
 		// VAULT_* names are still honored, as the client used to be based on the Vault client
 		"ca-cert":         {"AWS_AUTH_JWT_CA_CERT", "VAULT_CACERT"},
 		"ca-path":         {"AWS_AUTH_JWT_CA_PATH", "VAULT_CAPATH"},
@@ -120,11 +125,15 @@ func loginOptions(config *Config) ([]sdk.Option, error) {
 		}
 		claims[name] = value
 	}
-	return []sdk.Option{
+	opts := []sdk.Option{
 		sdk.WithAudience(config.Role),
 		sdk.WithClaims(claims),
 		sdk.WithIAMServerID(config.IAMServerID),
-	}, nil
+	}
+	if config.KubernetesTokenFile != "" {
+		opts = append(opts, sdk.WithKubernetesTokenFile(config.KubernetesTokenFile))
+	}
+	return opts, nil
 }
 
 // loginWithRetry logs in, retrying up to retries times on network errors and

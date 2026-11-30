@@ -1,9 +1,11 @@
 package main
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/open-policy-agent/opa/v1/rego"
+	log "github.com/sirupsen/logrus"
 )
 
 func TestAccessValidatior_HasAccess(t *testing.T) {
@@ -192,7 +194,7 @@ func TestAccessValidatior_HasAccess(t *testing.T) {
 				AccountId: "123456789012",
 				UserId:    "AIDAJQABLZS4A3QDU576Q",
 			}
-			result := v.HasAccess(requestData, tc.audience, upstreamResponse)
+			result := v.HasAccess(requestData, tc.audience, awsIdentity(upstreamResponse))
 			if result.Allowed != tc.expectedResult {
 				t.Errorf("Unexpected result: %v", result)
 			}
@@ -212,12 +214,74 @@ func TestDefaultPolicyDeniesEverything(t *testing.T) {
 	captureLogs(t)
 
 	v := NewAccessValidatorFromDefault()
-	result := v.HasAccess(map[string]interface{}{"role": "generic"}, "generic", &UpstreamResponseSuccess{
+	result := v.HasAccess(map[string]interface{}{"role": "generic"}, "generic", awsIdentity(&UpstreamResponseSuccess{
 		RoleArn:   "arn:aws:iam::123456789012:role/role-name",
 		AccountId: "123456789012",
 		UserId:    "AIDAJQABLZS4A3QDU576Q",
-	})
+	}))
 	if result.Allowed {
 		t.Errorf("default policy must deny")
+	}
+}
+
+func TestPermissiveFor(t *testing.T) {
+	both := []string{authMethodAWS, authMethodKubernetes}
+	for name, tc := range map[string]struct {
+		policy string
+		want   []string
+	}{
+		"allow all":           {"allow := true", both},
+		"any AWS identity":    {`allow if input.auth_method == "aws"`, []string{authMethodAWS}},
+		"any service account": {`allow if input.auth_method == "kubernetes"`, []string{authMethodKubernetes}},
+		"deny list":           {`allow if input.sts.account_id != "999999999999"`, []string{authMethodAWS}},
+		"any ARN":             {`allow if startswith(input.sts.arn, "arn:aws:iam::")`, []string{authMethodAWS}},
+		"any https issuer":    {`allow if startswith(input.kubernetes.issuer, "https://")`, []string{authMethodKubernetes}},
+		"default deny":        {"default allow := false", nil},
+		"one account":         {`allow if input.sts.account_id == "123456789012"`, nil},
+		"one audience":        {`allow if input.audience == "payments-api"`, nil},
+		"precheck only":       {"precheck := true", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := NewAccessValidatorInternal(rego.Module("policy.rego", "package awsauthjwt.authz\n\n"+tc.policy+"\n"))
+			if got := v.permissiveFor(both); !slices.Equal(got, tc.want) {
+				t.Errorf("permissiveFor = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("example policy", func(t *testing.T) {
+		if got := NewAccessValidatorInternal(rego.Module("policy.rego", examplePolicy)).permissiveFor(both); len(got) != 0 {
+			t.Errorf("permissiveFor = %v, want none", got)
+		}
+	})
+}
+
+func TestCheckPolicyNotPermissive(t *testing.T) {
+	captureLogs(t)
+	fatal := false
+	log.StandardLogger().ExitFunc = func(int) { fatal = true }
+	t.Cleanup(func() {
+		log.StandardLogger().ExitFunc = nil
+		initSettings()
+	})
+	allowAll := NewAccessValidatorInternal(rego.Module("policy.rego", "package awsauthjwt.authz\n\nallow := true\n"))
+
+	checkPolicyNotPermissive(allowAll)
+	if !fatal {
+		t.Errorf("an allow-all policy must stop the server")
+	}
+
+	fatal = false
+	settings.allowPermissivePolicy = true
+	checkPolicyNotPermissive(allowAll)
+	if fatal {
+		t.Errorf("ALLOW_PERMISSIVE_POLICY=true must allow it")
+	}
+
+	fatal = false
+	settings.allowPermissivePolicy = false
+	checkPolicyNotPermissive(NewAccessValidatorInternal(rego.Module("policy.rego", "package awsauthjwt.authz\n\nallow if input.auth_method == \"kubernetes\"\n")))
+	if fatal {
+		t.Errorf("Kubernetes rules must not be checked while the Kubernetes login is disabled")
 	}
 }

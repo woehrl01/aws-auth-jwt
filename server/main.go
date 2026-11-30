@@ -31,6 +31,10 @@ var (
 		Name: "aws_auth_jwt_successful_login_total",
 		Help: "The total number of successful login requests",
 	}, []string{"role"})
+	precheckDeniedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "aws_auth_jwt_precheck_denied_total",
+		Help: "The total number of logins denied by the policy's precheck, before the credential was verified",
+	}, []string{"method"})
 	failedLoginsTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "aws_auth_jwt_failed_login_total",
 		Help: "The total number of failed login requests",
@@ -101,10 +105,17 @@ func startServer(ctx context.Context) {
 	defer stopProvider()
 	keys, keysReady, providerStopped := setupKeyProvider(providerCtx)
 
+	validator := NewAccessValidator()
+	checkPolicyNotPermissive(validator)
 	loginHandler := &loginHandler{
 		keys:      keys,
 		upstream:  NewSTSUpstream(settings.iamServerID),
-		validator: NewAccessValidator(),
+		validator: validator,
+	}
+
+	var kubernetesLogin http.Handler
+	if settings.kubernetesAuth.enabled {
+		kubernetesLogin = newKubernetesLoginHandler(settings.kubernetesAuth, keys, loginHandler.validator)
 	}
 
 	wellKnownHandler := &wellKnownHandler{
@@ -115,6 +126,9 @@ func startServer(ctx context.Context) {
 
 	mux := http.NewServeMux()
 	mux.Handle("/v1/auth/aws/login", loginHandler)
+	if kubernetesLogin != nil {
+		mux.Handle("/v1/auth/kubernetes/login", kubernetesLogin)
+	}
 	mux.Handle("/.well-known/jwks.json", wellKnownHandler)
 	mux.Handle("/.well-known/openid-configuration", newDiscoveryHandler(settings.issuer))
 	mux.Handle("/metrics", promhttp.Handler())
@@ -142,6 +156,35 @@ func startServer(ctx context.Context) {
 	case <-time.After(providerStopTimeout):
 		log.Warn("Signing key management did not stop in time")
 	}
+}
+
+// checkPolicyNotPermissive refuses to start with a policy that issues tokens to
+// any AWS account or any cluster, unless that is explicitly allowed.
+func checkPolicyNotPermissive(v *AccessValidatior) {
+	methods := []string{authMethodAWS}
+	if settings.kubernetesAuth.enabled {
+		methods = append(methods, authMethodKubernetes)
+	}
+	permissive := v.permissiveFor(methods)
+	if len(permissive) == 0 {
+		return
+	}
+	if settings.allowPermissivePolicy {
+		log.Warnf("The policy allows %v logins of any identity for any audience (ALLOW_PERMISSIVE_POLICY=true)", permissive)
+		return
+	}
+	log.Fatalf("The policy allows %v logins of any identity for any audience, e.g. it contains \"allow := true\". Restrict it to your AWS accounts / clusters, or set ALLOW_PERMISSIVE_POLICY=true for testing", permissive)
+}
+
+// newKubernetesLoginHandler sets up the Kubernetes login.
+func newKubernetesLoginHandler(cfg kubernetesAuthSettings, keys keyProvider, v validator) http.Handler {
+	verifier, err := newKubernetesVerifier(cfg)
+	if err != nil {
+		log.Fatalf("Invalid Kubernetes login settings: %s", err)
+	}
+	log.WithFields(log.Fields{"audience": cfg.audience, "max_token_ttl": cfg.maxTokenTTL}).Info("Kubernetes login enabled, the policy's precheck decides which issuers are trusted")
+	log.Warn("Make sure the policy checks input.auth_method, the same policy decides about AWS and Kubernetes logins")
+	return &kubernetesLoginHandler{keys: keys, verifier: verifier, validator: v}
 }
 
 func newHTTPServer(handler http.Handler) *http.Server {

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"io/fs"
 
 	log "github.com/sirupsen/logrus"
@@ -11,12 +13,28 @@ import (
 )
 
 type AccessValidatior struct {
-	rego    *rego.PreparedEvalQuery
-	context context.Context
+	rego     *rego.PreparedEvalQuery
+	precheck *rego.PreparedEvalQuery
+	context  context.Context
 }
 
 type validator interface {
-	HasAccess(requestData map[string]interface{}, audience string, upstreamResponse *UpstreamResponseSuccess) ValidatorResult
+	// Precheck decides with the unverified request, before the server contacts STS
+	// or the issuer of a service account token, whether the login may proceed.
+	Precheck(requestData map[string]interface{}, audience string, req *precheckRequest) bool
+	// HasAccess decides about the authenticated caller.
+	HasAccess(requestData map[string]interface{}, audience string, id *identity) ValidatorResult
+}
+
+// precheckRequest is the unverified part of a login request the precheck sees.
+type precheckRequest struct {
+	method string
+	// input is merged into the precheck input, e.g. {"kubernetes": {"issuer": ...}}.
+	input map[string]interface{}
+	// requireRule denies if the policy has no precheck rule. Logins whose
+	// verification contacts a server chosen by the caller (the issuer of a service
+	// account token) require it, AWS logins don't, for backward compatibility.
+	requireRule bool
 }
 
 type ValidatorResult struct {
@@ -47,6 +65,18 @@ func (l regoLogWrapper) Print(ctx print.Context, s string) error {
 func NewAccessValidatorInternal(moduleLoader func(r *rego.Rego)) *AccessValidatior {
 	ctx := context.Background()
 
+	// precheck is collected into an array, which is empty if the rule is undefined
+	precheck, err := rego.New(
+		rego.Query(`precheck = [p | p := data.awsauthjwt.authz.precheck]`),
+		moduleLoader,
+		rego.EnablePrintStatements(settings.getLogLevel() == log.DebugLevel),
+		rego.PrintHook(&regoLogWrapper{}),
+	).PrepareForEval(ctx)
+	if err != nil {
+		log.Fatalf("Failed to prepare precheck query: %v", err)
+		return nil
+	}
+
 	query, err := rego.New(
 		// allow and claims are evaluated independently: a policy without (or with an
 		// undefined) claims rule only means "no additional claims" and must not deny.
@@ -66,8 +96,9 @@ func NewAccessValidatorInternal(moduleLoader func(r *rego.Rego)) *AccessValidati
 	}
 
 	return &AccessValidatior{
-		rego:    &query,
-		context: ctx,
+		rego:     &query,
+		precheck: &precheck,
+		context:  ctx,
 	}
 }
 
@@ -103,10 +134,35 @@ func NewAccessValidatorFromDefault() *AccessValidatior {
 	`))
 }
 
-func (v *AccessValidatior) HasAccess(requestData map[string]interface{}, audience string, upstreamResponse *UpstreamResponseSuccess) ValidatorResult {
+func (v *AccessValidatior) Precheck(requestData map[string]interface{}, audience string, req *precheckRequest) bool {
 	defer measureTime(policyEvaluationDuration)()
 
-	input := buildValidationInput(requestData, audience, upstreamResponse)
+	input := buildPolicyInput(requestData, audience, req.method, req.input)
+	results, err := v.precheck.Eval(v.context, rego.EvalInput(input))
+	if err != nil || len(results) == 0 {
+		log.Warnf("Failed to evaluate precheck: %v", err)
+		return false
+	}
+	values, _ := results[0].Bindings["precheck"].([]interface{})
+	if len(values) == 0 {
+		if req.requireRule {
+			log.Debugf("No precheck rule in the policy, denying the %s login", req.method)
+			return false
+		}
+		return true
+	}
+	allowed, ok := values[0].(bool)
+	if !ok {
+		log.Warnf("precheck is not a bool: %v", values[0])
+		return false
+	}
+	return allowed
+}
+
+func (v *AccessValidatior) HasAccess(requestData map[string]interface{}, audience string, id *identity) ValidatorResult {
+	defer measureTime(policyEvaluationDuration)()
+
+	input := buildValidationInput(requestData, audience, id)
 
 	results, err := v.rego.Eval(v.context, rego.EvalInput(input))
 
@@ -140,27 +196,58 @@ func firstClaims(binding interface{}) (map[string]interface{}, bool) {
 }
 
 // buildValidationInput builds the policy input. audience is the effective audience,
-// i.e. the value the token's aud claim will have.
-func buildValidationInput(requestData map[string]interface{}, audience string, upstreamResponse *UpstreamResponseSuccess) map[string]interface{} {
+// i.e. the value the token's aud claim will have. Credential fields of the request
+// are not passed to the policy.
+func buildValidationInput(requestData map[string]interface{}, audience string, id *identity) map[string]interface{} {
+	return buildPolicyInput(requestData, audience, id.method, id.policyInput)
+}
+
+func buildPolicyInput(requestData map[string]interface{}, audience, method string, extra map[string]interface{}) map[string]interface{} {
 	inputRequested := map[string]interface{}{}
 	for key, value := range requestData {
-		switch key {
-		case "iam_http_request_method", "iam_request_url", "iam_request_body", "iam_request_headers":
-			continue
-		default:
+		if !isCredentialField(key) {
 			inputRequested[key] = value
 		}
 	}
 
 	input := map[string]interface{}{
-		"audience":  audience,
-		"requested": inputRequested,
-		"sts": map[string]interface{}{
-			"arn":        upstreamResponse.RoleArn,
-			"account_id": upstreamResponse.AccountId,
-			"user_id":    upstreamResponse.UserId,
-		},
+		"auth_method": method,
+		"audience":    audience,
+		"requested":   inputRequested,
 	}
-
+	for key, value := range extra {
+		input[key] = value
+	}
 	return input
+}
+
+// permissiveFor returns the login methods for which the policy allows canary
+// identities nobody can have configured: an AWS role of an unknown account and a
+// Kubernetes service account of an unknown issuer, each for a random audience. A
+// policy allowing them, e.g. "allow := true" or "allow if input.auth_method ==
+// \"aws\"", issues tokens to every AWS account or cluster.
+func (v *AccessValidatior) permissiveFor(methods []string) []string {
+	random := make([]byte, 8)
+	_, _ = rand.Read(random)
+	canary := "aws-auth-jwt-canary-" + hex.EncodeToString(random)
+	identities := map[string]*identity{
+		authMethodAWS: awsIdentity(&UpstreamResponseSuccess{
+			RoleArn:   "arn:aws:iam::000000000000:role/" + canary,
+			AccountId: "000000000000",
+			UserId:    "AROA" + canary,
+		}),
+		authMethodKubernetes: (&kubernetesIdentity{
+			issuer:         "https://" + canary + ".invalid",
+			namespace:      canary,
+			serviceAccount: canary,
+		}).toIdentity(),
+	}
+	var permissive []string
+	for _, method := range methods {
+		requestData := map[string]interface{}{"role": canary}
+		if v.HasAccess(requestData, canary, identities[method]).Allowed {
+			permissive = append(permissive, method)
+		}
+	}
+	return permissive
 }

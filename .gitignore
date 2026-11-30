@@ -6,3 +6,7 @@ test_policies
 /vendor/
 /composer.lock
 /sdks/php/.phpunit.cache/
+
+# binaries built with go build in the module directories
+/server/server
+/client/client

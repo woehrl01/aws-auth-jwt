@@ -133,6 +133,24 @@ keyRotation:
   importPrivateKey: ""
   importPublicKey: ""
 
+# Kubernetes login (/v1/auth/kubernetes/login): workloads of any cluster exchange a
+# projected service account token for a token of this server. Which clusters (service
+# account issuers) are trusted is decided by the policy's precheck and allow rules, see
+# opa.policyInline and the README. Tokens are verified offline against the JWKS found via
+# OIDC discovery of their issuer, which is only contacted if the precheck allows it.
+kubernetesAuth:
+  enabled: false
+  # the audience workloads request their projected token for. Tokens must be issued for
+  # exactly this audience, so a token that is also valid for an API server is rejected.
+  audience: aws-auth-jwt
+  # longest accepted lifetime (exp - iat) of a presented token, i.e. the maximum
+  # expirationSeconds of the projected token
+  maxTokenTTL: 1h
+  # PEM file with CAs trusted for discovery in addition to the system roots, e.g. for
+  # API servers serving the discovery documents themselves. Mount it with
+  # additionalVolumes / additionalVolumeMounts.
+  caFile: ""
+
 rbac:
   # create a Role/RoleBinding allowing to manage the signing key secrets and the leader election lease.
   # The Role grants get/list/watch/create/update/delete on ALL secrets in the release namespace,
@@ -146,14 +164,52 @@ opa:
   policyInline: |
     package awsauthjwt.authz
 
+    # precheck runs before the server calls STS (AWS) or fetches the keys of a service
+    # account issuer (Kubernetes), with the unverified request: input.auth_method,
+    # input.audience, input.requested, for AWS input.aws.account_id and, for
+    # Kubernetes, input.kubernetes.issuer /
+    # namespace / service_account as claimed by the token. Kubernetes logins are denied
+    # if it is undefined, AWS logins proceed (add "default precheck := false" to deny them).
+
     # Deny unless a rule below allows the request.
     default allow := false
 
     # Example: issue tokens for "my-api" to identities of one AWS account,
     # and add a claim for one role.
     #
+    # precheck if {
+    #     input.auth_method == "aws"
+    #     aws_account_trusted
+    #     input.audience == "my-api"
+    # }
+    #
+    # # decoded from the unverified access key id
+    # aws_account_trusted if input.aws.account_id in {"123456789012"}
+    #
+    # # access keys created before 2019 don't contain the account
+    # aws_account_trusted if not input.aws.account_id_known
+    #
     # allow if {
+    #     input.auth_method == "aws"
     #     input.sts.account_id == "123456789012"
+    #     input.audience == "my-api"
+    # }
+    #
+    # Example: the same for a service account of a trusted cluster (kubernetesAuth.enabled).
+    # EKS issuer: aws eks describe-cluster --query cluster.identity.oidc.issuer
+    #
+    # issuers := {"https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLE": "prod-eu"}
+    #
+    # precheck if {
+    #     input.auth_method == "kubernetes"
+    #     issuers[input.kubernetes.issuer]
+    # }
+    #
+    # allow if {
+    #     input.auth_method == "kubernetes"
+    #     issuers[input.kubernetes.issuer] == "prod-eu"
+    #     input.kubernetes.namespace == "payments"
+    #     input.kubernetes.service_account == "payments-api"
     #     input.audience == "my-api"
     # }
     #
@@ -162,6 +218,9 @@ opa:
     # }
 
   additionalFiles: {}
+  # the server refuses to start with a policy that allows any AWS identity or any
+  # service account for any audience (e.g. "allow := true"). true allows it, for testing only.
+  allowPermissivePolicy: false
 
 logLevel: info
 

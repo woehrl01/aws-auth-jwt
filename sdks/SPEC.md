@@ -37,6 +37,19 @@ Every SDK in `sdks/` ports the Go SDK in [`../sdk`](../sdk) (read `login.go`, `s
 9. `expiry` = JWT `exp` (payload base64url, padding tolerated, number possibly fractional), read **without**
    verifying. Malformed / missing / ≤0 / non-finite → no expiry (null).
 
+## Kubernetes login
+
+Optional option `kubernetesTokenFile` (Go: `WithKubernetesTokenFile`, conventional path
+`DefaultKubernetesTokenFile` = `/var/run/secrets/aws-auth-jwt/token`). Not implemented by the JS, PHP and .NET
+SDKs yet. If set, it replaces steps 3–5:
+
+- The login URL ends in `/v1/auth/kubernetes/login` instead of `/v1/auth/aws/login`.
+- The token file is read on **every** login (the kubelet rotates it) and trimmed. Unreadable or empty → the
+  *credentials error*, before any I/O. AWS credentials are not resolved and nothing is signed.
+- Body (JSON): `jwt: <token>`, plus the requested claims, `audience` and `role` as in step 5. `jwt` is a
+  reserved claim name, like `audience` and `role`.
+- Everything else (method, headers, redirects, errors, response, expiry, TokenSource) is unchanged.
+
 ## TokenSource (cached, for long-running services)
 
 Port `source.go` exactly:

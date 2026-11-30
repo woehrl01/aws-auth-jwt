@@ -19,7 +19,8 @@
 //
 // Environment variables:
 //
-//	E2E_CLUSTER_NAME   kind cluster name (default: aws-auth-jwt-e2e)
+//	E2E_CLUSTER_NAME   kind cluster name (default: aws-auth-jwt-e2e); the Kubernetes login
+//	                   test creates a second cluster with the suffix -remote
 //	E2E_KEEP_CLUSTER   if "true", the cluster is not deleted after the run
 //	E2E_REUSE_CLUSTER  if "true", an existing cluster with the same name is reused: the
 //	                   test namespaces are deleted before the run and the cluster is kept
@@ -54,6 +55,7 @@ const (
 	migrationNamespace  = "aws-auth-jwt-migration"
 	fileImportNamespace = "aws-auth-jwt-file-import"
 	serverIDNamespace   = "aws-auth-jwt-server-id"
+	kubernetesNamespace = "aws-auth-jwt-kubernetes"
 	// releaseName contains the chart name, so it is also the chart's fullname in every namespace.
 	releaseName = "aws-auth-jwt"
 
@@ -86,7 +88,7 @@ const (
 
 // testNamespaces are owned by the suite. They are deleted before the run when
 // a cluster is reused.
-var testNamespaces = []string{appNamespace, flociNamespace, rotationNamespace, migrationNamespace, fileImportNamespace, serverIDNamespace}
+var testNamespaces = []string{appNamespace, flociNamespace, rotationNamespace, migrationNamespace, fileImportNamespace, serverIDNamespace, kubernetesNamespace}
 
 // policy is the OPA policy deployed with every release. It is valid for the
 // current and the legacy server; input.audience is undefined on the latter.
@@ -193,7 +195,7 @@ func run(m *testing.M) int {
 	defer os.RemoveAll(workDir)
 
 	k = &kube{kubeconfig: filepath.Join(workDir, "kubeconfig")}
-	created, err := setupCluster(ctx, k.kubeconfig)
+	created, err := setupCluster(ctx, cluster, k.kubeconfig, "")
 	// a reused cluster is never deleted
 	if created && os.Getenv("E2E_KEEP_CLUSTER") != "true" {
 		defer func() {

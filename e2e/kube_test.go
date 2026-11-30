@@ -294,33 +294,40 @@ func consistently(t *testing.T, duration time.Duration, what string, f func() er
 	}
 }
 
-// setupCluster creates the kind cluster, or reuses an existing one if
-// E2E_REUSE_CLUSTER is set, and writes its kubeconfig. created reports whether
-// the cluster was created by this run, i.e. whether it may be deleted.
-func setupCluster(ctx context.Context, kubeconfig string) (created bool, err error) {
+// setupCluster creates the kind cluster name, or reuses an existing one if
+// E2E_REUSE_CLUSTER is set, and writes its kubeconfig. config is an optional kind
+// cluster config. created reports whether the cluster was created by this run, i.e.
+// whether it may be deleted.
+func setupCluster(ctx context.Context, name, kubeconfig, config string) (created bool, err error) {
 	out, err := exec.CommandContext(ctx, "kind", "get", "clusters").Output()
 	if err != nil {
 		return false, fmt.Errorf("kind get clusters: %w", err)
 	}
 	exists := false
 	for _, c := range strings.Fields(string(out)) {
-		exists = exists || c == cluster
+		exists = exists || c == name
 	}
 
 	switch {
 	case exists && os.Getenv("E2E_REUSE_CLUSTER") == "true":
-		logf("reusing kind cluster %s", cluster)
+		logf("reusing kind cluster %s", name)
 	case exists:
-		return false, fmt.Errorf("kind cluster %q already exists; delete it or set E2E_REUSE_CLUSTER=true", cluster)
+		return false, fmt.Errorf("kind cluster %q already exists; delete it or set E2E_REUSE_CLUSTER=true", name)
 	default:
-		logf("creating kind cluster %s", cluster)
+		logf("creating kind cluster %s", name)
+		args := []string{"create", "cluster", "--name", name, "--kubeconfig", kubeconfig, "--wait", "120s"}
+		var stdin io.Reader
+		if config != "" {
+			args = append(args, "--config", "-")
+			stdin = strings.NewReader(config)
+		}
 		// kind removes a partially created cluster itself
-		if err := execCmd(ctx, "", nil, nil, "kind", "create", "cluster", "--name", cluster, "--kubeconfig", kubeconfig, "--wait", "120s"); err != nil {
+		if err := execCmd(ctx, "", nil, stdin, "kind", args...); err != nil {
 			return false, err
 		}
 		created = true
 	}
-	return created, execCmd(ctx, "", nil, nil, "kind", "export", "kubeconfig", "--name", cluster, "--kubeconfig", kubeconfig)
+	return created, execCmd(ctx, "", nil, nil, "kind", "export", "kubeconfig", "--name", name, "--kubeconfig", kubeconfig)
 }
 
 // loadImage loads a locally built docker image into the kind nodes.

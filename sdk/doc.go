@@ -1,6 +1,7 @@
 // Package sdk is the Go client for aws-auth-jwt. It exchanges the caller's AWS identity
 // (a signed, never executed sts:GetCallerIdentity request) for a JWT issued by an
-// aws-auth-jwt server.
+// aws-auth-jwt server. With [WithKubernetesTokenFile], a projected Kubernetes service
+// account token is exchanged instead.
 //
 // There are two levels:
 //

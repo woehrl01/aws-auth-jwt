@@ -374,7 +374,11 @@ func (m *mockUpstream) executeUpstreamLogin(ctx context.Context, requestData map
 
 type mockValidator struct{}
 
-func (m *mockValidator) HasAccess(requestData map[string]interface{}, audience string, upstreamResponse *UpstreamResponseSuccess) ValidatorResult {
+func (m *mockValidator) Precheck(requestData map[string]interface{}, audience string, req *precheckRequest) bool {
+	return requestData["precheck"] != "deny"
+}
+
+func (m *mockValidator) HasAccess(requestData map[string]interface{}, audience string, id *identity) ValidatorResult {
 	if requestData["user"] == "jane.doe" {
 		return Deny()
 	} else {
