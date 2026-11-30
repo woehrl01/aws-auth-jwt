@@ -358,6 +358,44 @@ What the service does for you, and what you need to configure:
 
 ## Client usage
 
+### Go SDK
+
+The Go SDK is a separate module with a small dependency footprint (AWS SDK v2 and `golang.org/x/oauth2`, no Vault). It requires Go 1.24 or newer.
+
+```bash
+go get github.com/woehrl01/aws-auth-jwt/sdk
+```
+
+AWS credentials are picked up the usual way (environment, shared config and SSO, IRSA, EKS Pod Identity, ECS and EC2 roles). Pass `WithAWSConfig(cfg)` or `WithCredentials(provider)`, for example an assume role provider, to use others.
+
+**One token**, for scripts and jobs:
+
+```go
+import awsjwt "github.com/woehrl01/aws-auth-jwt/sdk"
+
+tok, err := awsjwt.Login(ctx, "https://auth.example.com",
+    awsjwt.WithAudience("my-api"),                        // the token's aud, default "generic"
+    awsjwt.WithClaims(map[string]string{"someclaim": "ABC"}), // input.requested.* in the policy
+    // awsjwt.WithIAMServerID("auth.example.com"),        // if the server sets IAM_SERVER_ID
+)
+// tok.Value is the JWT, tok.Expiry its exp
+```
+
+**Long-running services** use a `TokenSource`. It caches the token, gets a new one shortly before it expires (1 minute, or 20% of the lifetime for short-lived tokens), and lets concurrent callers share one login. If a refresh fails while the cached token is still valid, the cached token keeps being used.
+
+```go
+src := awsjwt.NewTokenSource("https://auth.example.com", awsjwt.WithAudience("payments-api"))
+
+// every request carries "Authorization: Bearer <token>"
+client := &http.Client{Transport: src.Transport(nil)}
+resp, err := client.Get("https://payments.example.com/v1/orders")
+
+// or hand it to anything that takes an oauth2.TokenSource
+client = oauth2.NewClient(ctx, src.OAuth2())
+```
+
+A rejected login returns an `*awsjwt.LoginError` with the HTTP status. `Temporary()` reports whether a retry may help (429 and 5xx). Errors from resolving the AWS credentials wrap `awsjwt.ErrCredentials`. The SDK only obtains tokens; to verify them, use the JWKS with a JOSE library such as go-jose or go-oidc.
+
 ### CLI
 
 Prebuilt Linux binaries (`amd64` / `arm64`) are attached to every [release](https://github.com/woehrl01/aws-auth-jwt/releases), and a container image is available at `ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt-client`.
@@ -368,7 +406,9 @@ chmod +x aws_auth_jwt_client
 ./aws_auth_jwt_client --addr https://auth.example.com --role my-api --claims someclaim=ABC
 ```
 
-If the server sets `IAM_SERVER_ID`, pass the same value with `--iam-server-id` (or `AWS_AUTH_JWT_IAM_SERVER_ID`).
+If the server sets `IAM_SERVER_ID`, pass the same value with `--iam-server-id` (or `AWS_AUTH_JWT_IAM_SERVER_ID`). Network errors and temporary server errors (429, 5xx) are retried twice.
+
+The CLI is built on the [Go SDK](#go-sdk). Of the Vault client variables earlier versions read, only the TLS ones below are still honored; others such as `VAULT_SKIP_VERIFY` or `VAULT_CLIENT_TIMEOUT` are ignored.
 
 To verify the server against a private CA, use `--ca-cert` (a PEM file) or `--ca-path` (a directory of PEM files). For mutual TLS, use `--client-cert` and `--client-key`. To verify the certificate against a different host name than the one in `--addr` (for example when connecting through an IP address or a tunnel), use `--tls-server-name`. Each flag can also be set with an environment variable: `AWS_AUTH_JWT_CA_CERT`, `AWS_AUTH_JWT_CA_PATH`, `AWS_AUTH_JWT_CLIENT_CERT`, `AWS_AUTH_JWT_CLIENT_KEY` and `AWS_AUTH_JWT_TLS_SERVER_NAME`. The Vault client variables `VAULT_CACERT`, `VAULT_CAPATH`, `VAULT_CLIENT_CERT`, `VAULT_CLIENT_KEY` and `VAULT_TLS_SERVER_NAME` are also honored. The client won't follow redirects from HTTPS to HTTP.
 
@@ -381,7 +421,7 @@ curl -H "Authorization: Bearer $TOKEN" https://my-api.example.com/
 
 ### Go (via the Vault SDK)
 
-Because the login API is Vault-compatible, you can use the official Vault client:
+Because the login API is Vault-compatible, the official Vault client works too, if you already depend on it:
 
 ```go
 package main
@@ -420,7 +460,7 @@ func main() {
 
 ### Other languages
 
-Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request (without sending it) and `PUT` the method, URL, body and headers to `/v1/auth/aws/login`. If the server sets `IAM_SERVER_ID`, add the `X-Vault-AWS-IAM-Server-ID` header **before** signing. The algorithm is documented step by step in [`client/main.go`](client/main.go).
+Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request (without sending it) and `PUT` the method, URL, body and headers to `/v1/auth/aws/login`. If the server sets `IAM_SERVER_ID`, add the `X-Vault-AWS-IAM-Server-ID` header **before** signing. See [`sdk/sign.go`](sdk/sign.go) (signing) and [`sdk/login.go`](sdk/login.go) (the login request) for a reference implementation. Send the audience as both `audience` and `role`, so that policies and servers using either field work.
 
 ## Observability
 
@@ -446,6 +486,8 @@ make client         # request a token from the local server
 make jwks           # fetch the JWKS
 make test           # run the test suite
 ```
+
+The Go SDK in [`sdk/`](sdk/) is its own module (`github.com/woehrl01/aws-auth-jwt/sdk`); the main module uses it through a `replace` directive. Keep it on Go 1.24 and on the oldest dependency versions that work, because importers inherit them as minimums (CI tests it on Go 1.24 and the latest Go). SDK releases are tagged separately and by hand, as `sdk/vX.Y.Z`. These tags don't trigger the image release.
 
 ## Testing
 

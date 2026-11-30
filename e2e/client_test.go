@@ -8,11 +8,11 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
+	"github.com/woehrl01/aws-auth-jwt/internal/awslogin"
 	"io"
 	"net/http"
 	"testing"
 	"time"
-	"woehrl01/aws_auth_jwt/internal/awslogin"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	jose "github.com/go-jose/go-jose/v4"

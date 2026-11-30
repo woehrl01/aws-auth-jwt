@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -107,7 +106,7 @@ func TestNewHTTPClientVerifiesServerWithCA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sendLogin(context.Background(), client, server.URL, map[string]interface{}{}); err == nil {
+	if _, err := testLogin(client, server.URL); err == nil {
 		t.Errorf("expected certificate verification to fail without CA")
 	}
 
@@ -120,7 +119,7 @@ func TestNewHTTPClientVerifiesServerWithCA(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			token, err := sendLogin(context.Background(), client, server.URL, map[string]interface{}{})
+			token, err := testLogin(client, server.URL)
 			if err != nil || token != "the-token" {
 				t.Errorf("login failed: %v", err)
 			}
@@ -143,7 +142,7 @@ func TestNewHTTPClientSendsClientCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sendLogin(context.Background(), client, server.URL, map[string]interface{}{}); err == nil {
+	if _, err := testLogin(client, server.URL); err == nil {
 		t.Errorf("expected login without client certificate to fail")
 	}
 
@@ -151,7 +150,7 @@ func TestNewHTTPClientSendsClientCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if token, err := sendLogin(context.Background(), client, server.URL, map[string]interface{}{}); err != nil || token != "the-token" {
+	if token, err := testLogin(client, server.URL); err != nil || token != "the-token" {
 		t.Errorf("login with client certificate failed: %v", err)
 	}
 }
@@ -179,7 +178,7 @@ func TestNewHTTPClientRejectsInvalidTLSConfig(t *testing.T) {
 	}
 }
 
-func TestSendLoginRefusesHTTPSToHTTPRedirect(t *testing.T) {
+func TestLoginRefusesHTTPSToHTTPRedirect(t *testing.T) {
 	var plaintextRequests atomic.Int32
 	var leakedBody atomic.Value
 	plaintext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -199,7 +198,7 @@ func TestSendLoginRefusesHTTPSToHTTPRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = sendLogin(context.Background(), client, secure.URL, map[string]interface{}{"iam_request_headers": "signed"})
+	_, err = testLogin(client, secure.URL)
 	if err == nil || !strings.Contains(err.Error(), "refusing to follow redirect") {
 		t.Errorf("expected redirect to be refused, got: %v", err)
 	}
@@ -244,7 +243,7 @@ func TestNewHTTPClientTLSServerName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sendLogin(context.Background(), client, addr, map[string]interface{}{}); err == nil {
+	if _, err := testLogin(client, addr); err == nil {
 		t.Errorf("expected host name verification to fail for localhost")
 	}
 
@@ -252,7 +251,7 @@ func TestNewHTTPClientTLSServerName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if token, err := sendLogin(context.Background(), client, addr, map[string]interface{}{}); err != nil || token != "the-token" {
+	if token, err := testLogin(client, addr); err != nil || token != "the-token" {
 		t.Errorf("login with server name override failed: %v", err)
 	}
 }

@@ -4,6 +4,7 @@ WORKDIR /app
 
 # download dependencies
 COPY go.mod go.sum ./
+COPY sdk/go.mod sdk/go.sum ./sdk/
 RUN go mod download
 
 # build
