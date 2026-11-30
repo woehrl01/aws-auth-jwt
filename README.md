@@ -480,7 +480,7 @@ const resp = await tokens.fetch("https://my-api.example.com/things"); // Authori
 // composer require woehrl01/aws-auth-jwt
 $tokens = new Woehrl01\AwsAuthJwt\TokenSource('https://auth.example.com', new Woehrl01\AwsAuthJwt\LoginOptions(audience: 'my-api'));
 $stack = GuzzleHttp\HandlerStack::create();
-$stack->push($tokens->middleware());
+$tokens->pushTo($stack); // outside redirect handling, so the token is not sent to other origins
 $api = new GuzzleHttp\Client(['base_uri' => 'https://my-api.example.com', 'handler' => $stack]);
 ```
 

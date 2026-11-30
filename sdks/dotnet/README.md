@@ -82,6 +82,21 @@ Refresh behaviour:
 | `TimeProvider` | `TimeProvider.System` | Clock for signing and token lifetimes (tests). |
 | `RefreshBefore` | see above | `TokenSource` only. |
 
+### Credential sources
+
+Without `Credentials`, the AWS SDK default chain is used: environment variables, shared credentials/config
+profiles (static keys, `credential_process`, `role_arn` assume-role), web identity (`AWS_WEB_IDENTITY_TOKEN_FILE`,
+e.g. EKS IRSA), EKS Pod Identity, ECS container credentials and EC2 instance profiles. The package depends on
+`AWSSDK.SecurityToken`, which the SDK needs at runtime for web identity and assume-role profiles.
+
+SSO (IAM Identity Center) profiles additionally need the `AWSSDK.SSO` and `AWSSDK.SSOOIDC` packages, which this
+library does not reference because SSO is mostly used on developer machines:
+
+```sh
+dotnet add package AWSSDK.SSO
+dotnet add package AWSSDK.SSOOIDC
+```
+
 The STS request is always signed for the global endpoint `https://sts.amazonaws.com/` in `us-east-1`, whatever
 region is configured.
 

@@ -76,6 +76,21 @@ internal sealed class FailingCredentials(Exception error) : AWSCredentials
     public override Task<ImmutableCredentials> GetCredentialsAsync() => Task.FromException<ImmutableCredentials>(error);
 }
 
+/// <summary>Credentials whose first <c>stalledCalls</c> lookups never complete; later ones return <see cref="Fake.Credentials"/>.</summary>
+internal sealed class StalledCredentials(int stalledCalls) : AWSCredentials
+{
+    private int _calls;
+
+    public int Calls => Volatile.Read(ref _calls);
+
+    public override ImmutableCredentials GetCredentials() => throw new NotSupportedException();
+
+    public override Task<ImmutableCredentials> GetCredentialsAsync() =>
+        Interlocked.Increment(ref _calls) <= stalledCalls
+            ? new TaskCompletionSource<ImmutableCredentials>().Task
+            : Fake.Credentials.GetCredentialsAsync();
+}
+
 internal static class Fake
 {
     public const string Addr = "http://auth.test";

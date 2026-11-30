@@ -153,11 +153,16 @@ internal sealed class LoginClient
             var provider = _credentials ?? _resolvedCredentials;
             if (provider is null)
             {
-                provider = await DefaultAWSCredentialsIdentityResolver.GetCredentialsAsync().ConfigureAwait(false)
+                // the SDK's tasks take no token: stop waiting on cancellation, leave them running
+                provider = await DefaultAWSCredentialsIdentityResolver.GetCredentialsAsync().WaitOrCancelAsync(ct).ConfigureAwait(false)
                     ?? throw new InvalidOperationException("no credentials provider configured");
                 _resolvedCredentials = provider;
             }
-            creds = await provider.GetCredentialsAsync().ConfigureAwait(false);
+            creds = await provider.GetCredentialsAsync().WaitOrCancelAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception e)
         {

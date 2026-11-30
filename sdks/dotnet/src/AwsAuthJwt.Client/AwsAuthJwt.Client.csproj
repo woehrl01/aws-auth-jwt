@@ -8,6 +8,8 @@
 
   <ItemGroup>
     <PackageReference Include="AWSSDK.Core" Version="4.0.3.3" />
+    <!-- AWSSDK.Core loads this assembly at runtime for web identity (IRSA, EKS) and assume-role profile credentials -->
+    <PackageReference Include="AWSSDK.SecurityToken" Version="4.0.5.1" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">

@@ -246,6 +246,23 @@ public class LoginTests
     }
 
     [Fact]
+    public async Task CallerCancellationWhileResolvingCredentials()
+    {
+        var server = new FakeServer(Fake.Issue(TimeProvider.System, TimeSpan.FromHours(1)));
+        var options = Options(server);
+        var credentials = new StalledCredentials(int.MaxValue);
+        options.Credentials = credentials;
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+
+        var start = DateTime.UtcNow;
+        var e = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => AwsAuthJwtClient.LoginAsync(Fake.Addr, options, cts.Token));
+        Assert.True(DateTime.UtcNow - start < TimeSpan.FromSeconds(5));
+        Assert.Equal(cts.Token, e.CancellationToken);
+        Assert.Equal(1, credentials.Calls);
+        Assert.Equal(0, server.Logins);
+    }
+
+    [Fact]
     public void TokenToStringHidesTheValue()
     {
         var token = new Token("secret.jwt.value", DateTimeOffset.FromUnixTimeSeconds(1767323045));

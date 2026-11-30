@@ -11,6 +11,7 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
 use Woehrl01\AwsAuthJwt\AuthenticatedClient;
@@ -360,5 +361,94 @@ final class TokenSourceTest extends TestCase
             self::assertSame(401, $e->statusCode);
         }
         self::assertSame(0, $api->logins());
+    }
+
+    /**
+     * Sends $uri through a HandlerStack::create() stack whose first response redirects to
+     * $location, and returns the requests that reached the transport.
+     *
+     * @param \Closure(HandlerStack, TokenSource): void $install
+     * @return list<RequestInterface>
+     */
+    private function redirect(\Closure $install, int $status, string $uri, string $location): array
+    {
+        $ts = $this->source(new FakeHttpClient(FakeHttpClient::issue($this->clock, 3600)));
+        /** @var list<RequestInterface> $sent */
+        $sent = [];
+        $record = static function (Response $response) use (&$sent): \Closure {
+            return static function (RequestInterface $r) use (&$sent, $response): Response {
+                $sent[] = $r;
+                return $response;
+            };
+        };
+        $mock = new MockHandler([
+            $record(new Response($status, ['Location' => $location])),
+            $record(new Response(200)),
+        ]);
+        $stack = HandlerStack::create($mock);
+        $install($stack, $ts);
+        (new GuzzleClient(['handler' => $stack]))->get($uri);
+
+        self::assertCount(2, $sent);
+        self::assertSame('Bearer ' . $ts->token()->value, $sent[0]->getHeaderLine('Authorization'));
+        return $sent;
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function redirectStatusProvider(): iterable
+    {
+        yield '302' => [302];
+        yield '307' => [307];
+    }
+
+    #[DataProvider('redirectStatusProvider')]
+    public function testPushToCrossOriginRedirectDropsToken(int $status): void
+    {
+        $sent = $this->redirect(
+            static fn (HandlerStack $stack, TokenSource $ts) => $ts->pushTo($stack),
+            $status,
+            'https://api.example.com/a',
+            'https://other.example.com/b',
+        );
+        self::assertSame('other.example.com', $sent[1]->getUri()->getHost());
+        self::assertFalse($sent[1]->hasHeader('Authorization'));
+    }
+
+    #[DataProvider('redirectStatusProvider')]
+    public function testPushToSameOriginRedirectKeepsToken(int $status): void
+    {
+        $sent = $this->redirect(
+            static fn (HandlerStack $stack, TokenSource $ts) => $ts->pushTo($stack),
+            $status,
+            'https://api.example.com/a',
+            '/b',
+        );
+        self::assertSame('/b', $sent[1]->getUri()->getPath());
+        self::assertSame($sent[0]->getHeaderLine('Authorization'), $sent[1]->getHeaderLine('Authorization'));
+    }
+
+    #[DataProvider('redirectStatusProvider')]
+    public function testPushedMiddlewareDoesNotLeakOnCrossOriginRedirect(int $status): void
+    {
+        $sent = $this->redirect(
+            static fn (HandlerStack $stack, TokenSource $ts) => $stack->push($ts->middleware()),
+            $status,
+            'https://api.example.com/a',
+            'https://other.example.com/b',
+        );
+        self::assertSame('other.example.com', $sent[1]->getUri()->getHost());
+        self::assertFalse($sent[1]->hasHeader('Authorization'));
+    }
+
+    public function testPushToWithoutRedirectMiddleware(): void
+    {
+        $ts = $this->source(new FakeHttpClient(FakeHttpClient::issue($this->clock, 3600)));
+        $mock = new MockHandler([new Response(204)]);
+        $stack = new HandlerStack($mock);
+        $ts->pushTo($stack);
+        (new GuzzleClient(['handler' => $stack]))->get('https://api.example.com/');
+        $request = $mock->getLastRequest();
+        self::assertNotNull($request);
+        self::assertSame('Bearer ' . $ts->token()->value, $request->getHeaderLine('Authorization'));
     }
 }

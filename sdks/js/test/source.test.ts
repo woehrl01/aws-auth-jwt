@@ -202,6 +202,33 @@ describe("TokenSource", () => {
     expect(srv.logins).toBe(2);
   });
 
+  test("an aborted leader stalled on credentials is not cached", async () => {
+    const c = new Clock();
+    const srv = new FakeServer(issue(c.now, 60 * MIN));
+    let calls = 0;
+    const ts = source(srv, c, {
+      credentials: () => (++calls === 1 ? new Promise(() => {}) : Promise.resolve(testCreds)),
+    });
+
+    const ctrl = new AbortController();
+    const reason = new Error("leader cancelled");
+    const leader = ts.token(ctrl.signal).catch((e: unknown) => e);
+    await until(() => calls > 0);
+
+    const waiter = ts.token();
+    await new Promise((r) => setTimeout(r, 20));
+    ctrl.abort(reason);
+
+    expect(await leader).toBe(reason);
+    // the in-flight slot is released: the waiter logs in itself
+    const tok: Token = await waiter;
+    expect(tok.valid(c.now())).toBe(true);
+    expect(calls).toBe(2);
+    expect(srv.logins).toBe(1);
+    // the abort is not cached either
+    expect(await ts.token()).toBe(tok);
+  });
+
   test("an already aborted signal does not log in", async () => {
     const c = new Clock();
     const srv = new FakeServer(issue(c.now, 60 * MIN));

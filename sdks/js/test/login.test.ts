@@ -269,4 +269,20 @@ describe("login", () => {
     expect(await login(srv.url, { ...opts, signal: ctrl.signal }).catch((e: unknown) => e)).toBe(reason);
     expect(srv.logins).toBe(1);
   });
+
+  test("an abort interrupts a stalled credential provider", async () => {
+    const srv = new FakeServer(() => tokenResponse(fakeJWT(null, 1)));
+    const ctrl = new AbortController();
+    const reason = new Error("caller gave up");
+    setTimeout(() => ctrl.abort(reason), 20);
+    const start = Date.now();
+    const err = await login(srv.url, {
+      credentials: () => new Promise(() => {}),
+      signal: ctrl.signal,
+    }).catch((e: unknown) => e);
+    expect(err).toBe(reason);
+    expect(err).not.toBeInstanceOf(CredentialsError);
+    expect(Date.now() - start).toBeLessThan(2000);
+    expect(srv.logins).toBe(0);
+  });
 });

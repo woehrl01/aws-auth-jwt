@@ -39,6 +39,13 @@ namespace AwsAuthJwt.Internal
             await task.ConfigureAwait(false);
 #endif
         }
+
+        /// <summary>Waits for <paramref name="task"/>'s result, or throws if <paramref name="ct"/> is cancelled first.</summary>
+        internal static async Task<T> WaitOrCancelAsync<T>(this Task<T> task, CancellationToken ct)
+        {
+            await ((Task)task).WaitOrCancelAsync(ct).ConfigureAwait(false);
+            return await task.ConfigureAwait(false);
+        }
     }
 }
 

@@ -1,4 +1,5 @@
 import type { AwsCredentialIdentityProvider } from "@smithy/types";
+import { abortable } from "./abort.js";
 import { credentialProvider, doLogin, type Fetch, type LoginOptions } from "./login.js";
 import type { Token } from "./token.js";
 
@@ -69,7 +70,7 @@ export class TokenSource {
 
       if (this.#inflight) {
         // the outcome is in the cache; if the login was aborted by its caller, this
-        // caller starts a new one
+        // caller starts a new one (#refresh never rejects)
         await abortable(this.#inflight, signal);
         continue;
       }
@@ -147,15 +148,4 @@ export class TokenSource {
     const margin = before > 0 ? before : Math.min(MAX_REFRESH_BEFORE_MS, lifetime / 5);
     return Math.min(margin, lifetime / 2);
   }
-}
-
-/** Waits for p, or rejects with the signal's reason when it aborts first. */
-function abortable(p: Promise<unknown>, signal: AbortSignal | undefined): Promise<unknown> {
-  if (!signal) return p;
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    if (signal.aborted) return onAbort();
-    signal.addEventListener("abort", onAbort, { once: true });
-    p.then(resolve, resolve).finally(() => signal.removeEventListener("abort", onAbort));
-  });
 }

@@ -7,8 +7,11 @@ namespace Woehrl01\AwsAuthJwt\Tests;
 use Aws\Credentials\CredentialProvider;
 use Aws\Credentials\Credentials;
 use Aws\Exception\CredentialsException as AwsCredentialsException;
+use GuzzleHttp\Client as GuzzleClient;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Psr7\FnStream;
+use GuzzleHttp\Psr7\PumpStream;
 use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -353,5 +356,42 @@ final class LoginTest extends TestCase
             return $response;
         });
         self::assertSame('tok', Client::login(self::ADDR, self::options($http))->value);
+    }
+
+    public function testDefaultHttpClientStreams(): void
+    {
+        self::assertSame(
+            ['timeout' => LoginOptions::DEFAULT_HTTP_TIMEOUT, 'stream' => true],
+            Login::defaultHttpClientConfig(),
+        );
+        $client = (new \ReflectionProperty(Login::class, 'httpClient'))->getValue(new Login());
+        self::assertInstanceOf(GuzzleClient::class, $client);
+        self::assertTrue($client->getConfig('stream'));
+        self::assertSame(LoginOptions::DEFAULT_HTTP_TIMEOUT, $client->getConfig('timeout'));
+    }
+
+    public function testOversizedResponseIsNotReadFully(): void
+    {
+        $pulled = 0;
+        $closed = false;
+        $body = FnStream::decorate(
+            new PumpStream(static function (int $length) use (&$pulled): string {
+                $pulled += $length;
+                return str_repeat('a', $length);
+            }),
+            ['close' => static function () use (&$closed): void {
+                $closed = true;
+            }],
+        );
+        $http = new FakeHttpClient(static fn (): ResponseInterface => new Response(200, [], $body));
+
+        try {
+            Client::login(self::ADDR, self::options($http));
+            self::fail('expected an exception');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('too large', $e->getMessage());
+        }
+        self::assertSame(Login::MAX_RESPONSE_BYTES + 1, $pulled);
+        self::assertTrue($closed, 'the body must be closed');
     }
 }

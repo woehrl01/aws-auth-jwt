@@ -51,7 +51,7 @@ $tokens = new TokenSource('https://auth.example.com', new LoginOptions(audience:
 
 // Guzzle
 $stack = HandlerStack::create();
-$stack->push($tokens->middleware());
+$tokens->pushTo($stack); // = $stack->before('allow_redirects', $tokens->middleware(), 'aws_auth_jwt')
 $api = new Guzzle(['base_uri' => 'https://billing.example.com', 'handler' => $stack]);
 $api->get('/invoices');
 
@@ -62,6 +62,12 @@ $psr18 = new AuthenticatedClient(new Guzzle(), $tokens);
 $request = $tokens->authorize($request);   // adds the header
 $jwt = $tokens->token()->value;
 ```
+
+Add the middleware with `pushTo()` (or `before('allow_redirects', ...)`), not with
+`$stack->push()`: it must run outside Guzzle's redirect handling, so that Guzzle can remove the
+token when following a redirect to another origin (it keeps it for same-origin redirects). If
+pushed inside, the middleware does not add the token to redirected requests, so it is not sent
+after any redirect.
 
 Caching behaviour (same as the Go SDK):
 

@@ -221,6 +221,32 @@ public class TokenSourceTests
     }
 
     [Fact]
+    public async Task LeaderCancelledWhileResolvingCredentials()
+    {
+        var clock = Fake.Clock();
+        var server = new FakeServer(Fake.Issue(clock, Hour));
+        var options = Fake.Options(server, clock);
+        var credentials = new StalledCredentials(1);
+        options.Credentials = credentials;
+        var source = new TokenSource(Fake.Addr, options);
+
+        using var cts = new CancellationTokenSource();
+        var leader = source.GetTokenAsync(cts.Token); // stalled in the credentials provider
+        await WaitFor(() => credentials.Calls > 0);
+
+        var waiter = source.GetTokenAsync();
+        await Task.Delay(20);
+        Assert.False(waiter.IsCompleted);
+        await cts.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leader);
+        // the cancellation is not cached: the waiter logs in itself
+        await waiter.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, credentials.Calls);
+        Assert.Equal(1, server.Logins);
+    }
+
+    [Fact]
     public async Task ExpiredToken()
     {
         var (clock, server, source) = Setup(TimeSpan.FromMinutes(-1));

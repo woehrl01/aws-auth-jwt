@@ -49,11 +49,22 @@ final class Login
         $this->options = $options ?? new LoginOptions();
         $this->clock = $this->options->clock ?? new SystemClock();
         $this->httpClient = $this->options->httpClient
-            ?? new GuzzleClient(['timeout' => LoginOptions::DEFAULT_HTTP_TIMEOUT]);
+            ?? new GuzzleClient(self::defaultHttpClientConfig());
         $factory = new HttpFactory();
         $this->requestFactory = $this->options->requestFactory ?? $factory;
         $this->streamFactory = $this->options->streamFactory ?? $factory;
         $this->provider = $this->options->credentials;
+    }
+
+    /**
+     * The config of the default Guzzle client. It streams the response, so that no more than
+     * MAX_RESPONSE_BYTES + 1 bytes are downloaded instead of buffering the whole body first.
+     *
+     * @return array{timeout: int, stream: true}
+     */
+    public static function defaultHttpClientConfig(): array
+    {
+        return ['timeout' => LoginOptions::DEFAULT_HTTP_TIMEOUT, 'stream' => true];
     }
 
     public function login(string $addr): Token
@@ -173,11 +184,14 @@ final class Login
         return $msg;
     }
 
-    /** Reads at most MAX_RESPONSE_BYTES + 1 bytes, so oversized responses are detected. */
+    /**
+     * Reads at most MAX_RESPONSE_BYTES + 1 bytes, so oversized responses are detected, and
+     * closes the body so a streamed response is not downloaded further.
+     */
     private static function readBody(ResponseInterface $response): string
     {
+        $stream = $response->getBody();
         try {
-            $stream = $response->getBody();
             if ($stream->isSeekable() && $stream->tell() !== 0) {
                 $stream->rewind();
             }
@@ -192,6 +206,8 @@ final class Login
             return $data;
         } catch (\RuntimeException $e) {
             throw new RuntimeException('aws-auth-jwt: read login response: ' . $e->getMessage(), 0, $e);
+        } finally {
+            $stream->close();
         }
     }
 

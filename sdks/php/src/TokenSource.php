@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Woehrl01\AwsAuthJwt;
 
+use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\PromiseInterface;
 use Psr\Http\Message\RequestInterface;
@@ -127,11 +128,38 @@ final class TokenSource
     }
 
     /**
-     * A Guzzle middleware that sets "Authorization: Bearer <token>" on every request:
+     * Adds {@see middleware()} to a Guzzle handler stack, outside its redirect handling:
      *
      *     $stack = HandlerStack::create();
-     *     $stack->push($source->middleware());
+     *     $tokens->pushTo($stack);
      *     $client = new \GuzzleHttp\Client(['handler' => $stack]);
+     *
+     * The middleware is added before "allow_redirects" (or pushed if the stack has none), so
+     * the token is set once on the original request. Guzzle then keeps it for same-origin
+     * redirects and removes it for cross-origin ones.
+     */
+    public function pushTo(HandlerStack $stack, string $name = 'aws_auth_jwt'): void
+    {
+        try {
+            $stack->before('allow_redirects', $this->middleware(), $name);
+        } catch (\InvalidArgumentException) {
+            $stack->push($this->middleware(), $name);
+        }
+    }
+
+    /**
+     * A Guzzle middleware that sets "Authorization: Bearer <token>" on every request. Add it
+     * with {@see pushTo()}, or outside the redirect middleware yourself:
+     *
+     *     $stack = HandlerStack::create();
+     *     $stack->before('allow_redirects', $tokens->middleware(), 'aws_auth_jwt');
+     *     $client = new \GuzzleHttp\Client(['handler' => $stack]);
+     *
+     * Avoid $stack->push(): it places the middleware inside the redirect middleware, where
+     * it would set the token again on cross-origin redirects after Guzzle removed it. As a
+     * safeguard, the middleware never adds the token to a request Guzzle sends to follow a
+     * redirect, so when pushed, the token is not sent after any redirect, not even a
+     * same-origin one.
      *
      * If no token can be obtained, the request is rejected with the login exception.
      *
@@ -141,10 +169,14 @@ final class TokenSource
     {
         return function (callable $handler): callable {
             return function (RequestInterface $request, array $options) use ($handler): PromiseInterface {
-                try {
-                    $request = $this->authorize($request);
-                } catch (AwsAuthJwtException $e) {
-                    return Create::rejectionFor($e);
+                // set by Guzzle's RedirectMiddleware on the requests that follow a redirect;
+                // only it knows whether the redirect is cross-origin
+                if (($options['__redirect_count'] ?? 0) === 0) {
+                    try {
+                        $request = $this->authorize($request);
+                    } catch (AwsAuthJwtException $e) {
+                        return Create::rejectionFor($e);
+                    }
                 }
                 $promise = $handler($request, $options);
                 return $promise instanceof PromiseInterface ? $promise : Create::promiseFor($promise);

@@ -1,4 +1,5 @@
 import type { AwsCredentialIdentity, AwsCredentialIdentityProvider } from "@smithy/types";
+import { abortable } from "./abort.js";
 import { CredentialsError, LoginError } from "./errors.js";
 import { signedLoginData } from "./sign.js";
 import { parseExpiry, Token } from "./token.js";
@@ -41,7 +42,10 @@ export interface LoginOptions {
   credentials?: AwsCredentialIdentity | AwsCredentialIdentityProvider;
   /** The `fetch` used to call the server. Default `globalThis.fetch`. */
   fetch?: Fetch;
-  /** Timeout of the login request in milliseconds. Default 30000. 0 disables it. */
+  /**
+   * Timeout of the login request in milliseconds. Default 30000. 0 disables it. It does
+   * not cover resolving AWS credentials; use the call's `signal` for that.
+   */
   timeoutMs?: number;
 }
 
@@ -97,7 +101,9 @@ export async function doLogin(
   validateClaims(options.claims);
   signal?.throwIfAborted();
 
-  const credentials = await resolveCredentials(provider);
+  // a stalled provider must not hold up an aborted login; the provider call itself is
+  // left running. timeoutMs only covers the request, like the Go SDK's HTTP timeout.
+  const credentials = await abortable(resolveCredentials(provider), signal);
   signal?.throwIfAborted();
   const data: Record<string, string> = await signedLoginData(credentials, new Date(now()), options.iamServerId);
   Object.assign(data, options.claims);
