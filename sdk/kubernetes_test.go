@@ -46,7 +46,7 @@ func TestKubernetesLogin(t *testing.T) {
 		}
 	}
 	if !tok.Expiry.Equal(exp) {
-		t.Errorf("unexpected token %+v", tok)
+		t.Errorf("unexpected token %q, expiry %v", tok.Value, tok.Expiry)
 	}
 
 	// the token file is read on every login, as the kubelet rotates it

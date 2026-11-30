@@ -27,7 +27,9 @@ const (
 var errExpiredToken = errors.New("aws-auth-jwt: server issued an already expired token")
 
 // TokenSource returns a cached token and gets a new one shortly before it expires.
-// It is safe for concurrent use; concurrent callers share a single login.
+// It is safe for concurrent use; concurrent callers share a single login. While the
+// cached token is still valid, only the caller that started a refresh waits for it; the
+// others get the cached token.
 //
 // If getting a new token fails while the cached one is still valid, the cached token is
 // returned and the login is retried at most every 5 seconds. Without a valid token, the
@@ -76,7 +78,12 @@ func (ts *TokenSource) Token(ctx context.Context) (*Token, error) {
 		}
 
 		if call := ts.inflight; call != nil {
+			tok := ts.token
 			ts.mu.Unlock()
+			if valid {
+				// only the caller that started the refresh waits for it
+				return tok, nil
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()

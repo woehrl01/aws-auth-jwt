@@ -44,8 +44,9 @@ final class LoginOptions
      *                                                     match the server's IAM_SERVER_ID, if the server sets one.
      * @param callable|CredentialsInterface|null $credentials see {@see $credentials}
      * @param ClientInterface|null         $httpClient     PSR-18 client used to call the server; defaults to Guzzle
-     *                                                     with a 30s timeout, which does not follow redirects. A
-     *                                                     custom client must not follow a redirect from https to
+     *                                                     with a 30s timeout. The SDK follows redirects itself (at
+     *                                                     most 10, never from https to http). A custom client that
+     *                                                     follows redirects itself must not follow one from https to
      *                                                     http: for 307/308 it would resend the signed, replayable
      *                                                     login request in plain text.
      * @param RequestFactoryInterface|null $requestFactory PSR-17 factory; defaults to Guzzle's

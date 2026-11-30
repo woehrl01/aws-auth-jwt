@@ -155,6 +155,30 @@ describe("TokenSource", () => {
     for (const tok of tokens) expect(tok).toBe(tokens[0]!);
   });
 
+  test("other callers get the still valid token while a refresh hangs", async () => {
+    const c = new Clock();
+    const srv = new FakeServer(issue(c.now, 10 * MIN));
+    const ts = source(srv, c);
+    const first = await ts.token();
+
+    const release = deferred();
+    srv.handler = async (req, n) => {
+      await release.promise;
+      return issue(c.now, 10 * MIN)(req, n);
+    };
+    c.advance(9 * MIN + 30 * SEC); // inside the refresh window, still valid
+
+    const leader = ts.token();
+    await until(() => srv.logins > 1);
+    try {
+      expect(await ts.token(AbortSignal.timeout(1000))).toBe(first);
+    } finally {
+      release.resolve();
+    }
+    expect(await leader).not.toBe(first);
+    expect(srv.logins).toBe(2);
+  });
+
   test("a waiter can give up without affecting the login", async () => {
     const c = new Clock();
     const release = deferred();

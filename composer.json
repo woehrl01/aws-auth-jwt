@@ -13,8 +13,8 @@
     "require": {
         "php": ">=8.1",
         "ext-json": "*",
-        "aws/aws-sdk-php": "^3.0",
-        "guzzlehttp/guzzle": "^7.0",
+        "aws/aws-sdk-php": "^3.288.1",
+        "guzzlehttp/guzzle": "^7.4.5",
         "guzzlehttp/promises": "^1.5 || ^2.0",
         "guzzlehttp/psr7": "^2.0",
         "psr/clock": "^1.0",
@@ -45,6 +45,7 @@
         "analyse": "phpstan analyse -c sdks/php/phpstan.neon.dist --no-progress --memory-limit=1G"
     },
     "config": {
-        "sort-packages": true
+        "sort-packages": true,
+        "vendor-dir": "sdks/php/vendor"
     }
 }

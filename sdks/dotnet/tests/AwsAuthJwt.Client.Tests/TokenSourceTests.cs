@@ -165,6 +165,36 @@ public class TokenSourceTests
     }
 
     [Fact]
+    public async Task WaitersGetCachedTokenWhileRefreshHangs()
+    {
+        var (clock, server, source) = Setup(TimeSpan.FromMinutes(10));
+        var first = await source.GetTokenAsync();
+
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var issue = Fake.Issue(clock, TimeSpan.FromMinutes(10));
+        server.SetResponder(async (r, n, ct) =>
+        {
+            await release.Task;
+            return await issue(r, n, ct);
+        });
+        clock.Advance(TimeSpan.FromMinutes(9) + TimeSpan.FromSeconds(30)); // inside the refresh window, still valid
+
+        var leader = source.GetTokenAsync();
+        await WaitFor(() => server.Logins > 1);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            Assert.Same(first, await source.GetTokenAsync(cts.Token));
+        }
+        finally
+        {
+            release.SetResult(true);
+        }
+        Assert.NotSame(first, await leader);
+        Assert.Equal(2, server.Logins);
+    }
+
+    [Fact]
     public async Task WaiterCancel()
     {
         var clock = Fake.Clock();

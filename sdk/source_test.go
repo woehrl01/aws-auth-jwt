@@ -418,3 +418,46 @@ func TestOAuth2ExpiryFollowsRefresh(t *testing.T) {
 		t.Errorf("Expiry = %v, want %v", tok.Expiry, want)
 	}
 }
+
+func TestTokenSourceWaitersServeCachedDuringRefresh(t *testing.T) {
+	c := newClock()
+	srv := newFakeServer(t, issue(c.now, 10*time.Minute))
+	ts := NewTokenSource(srv.URL, testCreds, withClock(c))
+	first := mustToken(t, ts)
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock) // runs before the server is closed
+	srv.setHandler(func(w http.ResponseWriter, r *http.Request, n int64) {
+		<-release
+		issue(c.now, 10*time.Minute)(w, r, n)
+	})
+	c.advance(9*time.Minute + 30*time.Second) // inside the refresh window, still valid
+
+	leader := make(chan *Token)
+	go func() {
+		tok, _ := ts.Token(context.Background())
+		leader <- tok
+	}()
+	for srv.logins.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+
+	// the refresh hangs; other callers get the still valid token without waiting
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	tok, err := ts.Token(ctx)
+	if err != nil {
+		t.Fatalf("waiter: %v", err)
+	}
+	if tok != first {
+		t.Error("waiter: expected the cached token")
+	}
+
+	unblock()
+	if tok := <-leader; tok == nil || tok == first {
+		t.Error("leader: expected the new token")
+	}
+	wantLogins(t, srv, 2)
+}

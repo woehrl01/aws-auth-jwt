@@ -25,7 +25,8 @@ export interface TokenSourceOptions extends LoginOptions {
 
 /**
  * Returns a cached token and gets a new one shortly before it expires. Concurrent callers
- * share a single login.
+ * share a single login. While the cached token is still valid, only the caller that started
+ * a refresh waits for it; the others get the cached token.
  *
  * If getting a new token fails while the cached one is still valid, the cached token is
  * returned and the login is retried at most every 5 seconds. Without a valid token, the
@@ -69,6 +70,8 @@ export class TokenSource {
       }
 
       if (this.#inflight) {
+        // only the caller that started the refresh waits for it
+        if (valid) return this.#token!;
         // the outcome is in the cache; if the login was aborted by its caller, this
         // caller starts a new one (#refresh never rejects)
         await abortable(this.#inflight, signal);

@@ -10,6 +10,8 @@ use Aws\Credentials\CredentialsInterface;
 use GuzzleHttp\Client as GuzzleClient;
 use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\HttpFactory;
+use GuzzleHttp\Psr7\Uri;
+use GuzzleHttp\Psr7\UriResolver;
 use Psr\Clock\ClockInterface;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
@@ -36,6 +38,9 @@ final class Login
     public const MAX_RESPONSE_BYTES = 1 << 20;
     /** Caps the response body kept in a LoginException. */
     public const MAX_ERROR_MESSAGE = 512;
+    /** Like Go's net/http: at most 10 requests per login. */
+    public const MAX_REQUESTS = 10;
+    private const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 
     public readonly LoginOptions $options;
     public readonly ClockInterface $clock;
@@ -64,9 +69,9 @@ final class Login
      * The config of the default Guzzle client. It streams the response, so that no more than
      * MAX_RESPONSE_BYTES + 1 bytes are downloaded instead of buffering the whole body first.
      *
-     * Redirects are not followed: the login is sent with PSR-18 sendRequest(), for which Guzzle
-     * disables allow_redirects, so a 3xx response is a LoginException. In particular the signed
-     * (replayable) login request is never resent to an http:// URL after an https:// one.
+     * Guzzle does not follow redirects itself: the login is sent with PSR-18 sendRequest(), for
+     * which Guzzle disables allow_redirects. {@see send()} follows them, and never resends the
+     * signed (replayable) login request to an http:// URL after an https:// one.
      *
      * @return array{timeout: int, stream: true}
      */
@@ -116,16 +121,7 @@ final class Login
         } catch (\JsonException $e) {
             throw new InvalidArgumentException('aws-auth-jwt: encode login request: ' . $e->getMessage(), 0, $e);
         }
-        $request = $this->requestFactory->createRequest('PUT', $endpoint)
-            ->withHeader('Content-Type', 'application/json')
-            ->withHeader('Accept', 'application/json')
-            ->withBody($this->streamFactory->createStream($body));
-
-        try {
-            $response = $this->httpClient->sendRequest($request);
-        } catch (ClientExceptionInterface $e) {
-            throw new RuntimeException('aws-auth-jwt: login: ' . $e->getMessage(), 0, $e);
-        }
+        $response = $this->send($endpoint, $body);
 
         [$respBody, $readError] = self::readBody($response);
         $status = $response->getStatusCode();
@@ -151,6 +147,62 @@ final class Login
             throw new RuntimeException('aws-auth-jwt: login response contains no token');
         }
         return Token::fromJwt($token);
+    }
+
+    /**
+     * PUTs the login request, following redirects itself (PSR-18 clients such as Guzzle's
+     * sendRequest() don't): 307/308 resend the request, 301/302/303 continue with a GET without
+     * body, like Go's net/http, at most MAX_REQUESTS requests. A redirect from https to anything
+     * else is refused: for 307/308 the signed, replayable login request would be sent in plain
+     * text. A redirect without Location or to another scheme is returned as is.
+     */
+    private function send(string $endpoint, string $body): ResponseInterface
+    {
+        $uri = new Uri($endpoint);
+        $method = 'PUT';
+        $reqBody = $body;
+        for ($requests = 1; ; $requests++) {
+            $request = $this->requestFactory->createRequest($method, $uri)
+                ->withHeader('Accept', 'application/json');
+            if ($reqBody !== null) {
+                $request = $request
+                    ->withHeader('Content-Type', 'application/json')
+                    ->withBody($this->streamFactory->createStream($reqBody));
+            }
+            try {
+                $response = $this->httpClient->sendRequest($request);
+            } catch (ClientExceptionInterface $e) {
+                throw new RuntimeException('aws-auth-jwt: login: ' . $e->getMessage(), 0, $e);
+            }
+
+            $status = $response->getStatusCode();
+            $location = $response->getHeaderLine('Location');
+            if (!in_array($status, self::REDIRECT_STATUSES, true) || $location === '') {
+                return $response;
+            }
+            try {
+                $next = UriResolver::resolve($uri, new Uri($location));
+            } catch (\InvalidArgumentException) {
+                return $response;
+            }
+            $scheme = strtolower($next->getScheme());
+            if ($uri->getScheme() === 'https' && $scheme !== 'https') {
+                $response->getBody()->close();
+                throw new RuntimeException('aws-auth-jwt: login: refusing to follow redirect from https to ' . $scheme);
+            }
+            if ($scheme !== 'http' && $scheme !== 'https') {
+                return $response;
+            }
+            $response->getBody()->close();
+            if ($requests >= self::MAX_REQUESTS) {
+                throw new RuntimeException(sprintf('aws-auth-jwt: login: stopped after %d redirects', self::MAX_REQUESTS));
+            }
+            if ($status !== 307 && $status !== 308) {
+                $method = 'GET';
+                $reqBody = null;
+            }
+            $uri = $next;
+        }
     }
 
     /**

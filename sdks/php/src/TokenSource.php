@@ -10,6 +10,9 @@ use GuzzleHttp\Promise\PromiseInterface;
 use Psr\Http\Message\RequestInterface;
 use Psr\SimpleCache\CacheInterface;
 use Woehrl01\AwsAuthJwt\Exception\AwsAuthJwtException;
+use Woehrl01\AwsAuthJwt\Exception\CredentialsException;
+use Woehrl01\AwsAuthJwt\Exception\InvalidArgumentException;
+use Woehrl01\AwsAuthJwt\Exception\LoginException;
 use Woehrl01\AwsAuthJwt\Exception\RuntimeException;
 use Woehrl01\AwsAuthJwt\Internal\Login;
 
@@ -21,9 +24,11 @@ use Woehrl01\AwsAuthJwt\Internal\Login;
  * error is thrown, and for one second rethrown without contacting the server again.
  *
  * The token is cached in memory. Because PHP processes (e.g. PHP-FPM requests) are
- * short-lived, a PSR-16 cache can be given to share the token between them. The cache
- * is best effort: its failures are ignored. Use a different cache key per AWS identity
- * if processes with different identities share the cache.
+ * short-lived, a PSR-16 cache can be given to share the token between them. The processes
+ * then also share the retry windows after a failed login, and while one process refreshes
+ * a still valid token, the others keep using it instead of logging in too. The cache is
+ * best effort: its failures are ignored. Use a different cache key per AWS identity if
+ * processes with different identities share the cache.
  */
 final class TokenSource
 {
@@ -35,6 +40,12 @@ final class TokenSource
     private const RETRY_WHILE_VALID = 5.0;
     /** How long a failed login is rethrown as-is when there is no valid token. */
     private const RETRY_WITHOUT_TOKEN = 1.0;
+    /**
+     * How long other processes sharing the cache trust a refresh in progress, in seconds:
+     * the default HTTP timeout, so the marker of a process that died while refreshing
+     * expires soon.
+     */
+    private const REFRESH_MARKER = LoginOptions::DEFAULT_HTTP_TIMEOUT;
 
     private readonly Login $login;
     private readonly string $cacheKey;
@@ -47,6 +58,8 @@ final class TokenSource
     /** No login before this time (unix seconds). */
     private float $nextAttempt = 0.0;
     private ?AwsAuthJwtException $lastError = null;
+    /** Until when another process sharing the cache refreshes the token (unix seconds). */
+    private float $sharedRefreshUntil = 0.0;
 
     /**
      * No login happens until the first token is requested.
@@ -91,6 +104,14 @@ final class TokenSource
                 throw $this->lastError;
             }
         }
+        if ($this->token !== null && $valid && $now < $this->sharedRefreshUntil) {
+            // another process is getting the new token
+            return $this->token;
+        }
+        if ($valid) {
+            $until = $now + self::REFRESH_MARKER;
+            $this->storeState(['refreshUntil' => $until], $until, $now);
+        }
 
         try {
             $token = $this->login->login($this->addr);
@@ -119,11 +140,14 @@ final class TokenSource
         }
 
         $this->lastError = $error;
-        if ($this->token !== null && $now < $this->expiresAt) {
+        $cached = $this->token;
+        if ($cached !== null && $now < $this->expiresAt) {
             $this->nextAttempt = $now + self::RETRY_WHILE_VALID;
-            return $this->token;
+            $this->storeFailure($error, $now);
+            return $cached;
         }
         $this->nextAttempt = $now + self::RETRY_WITHOUT_TOKEN;
+        $this->storeFailure($error, $now);
         throw $error;
     }
 
@@ -213,31 +237,53 @@ final class TokenSource
         return min($margin, $lifetime / 2);
     }
 
-    /** Adopts a token another process stored in the shared cache, if it lasts longer. */
+    /*
+     * The shared cache holds two entries: the token under the cache key, and the state of
+     * a refresh under the cache key + ".state": either a refresh in progress
+     * ("refreshUntil") or the retry window after a failed one ("nextAttempt" and the error).
+     *
+     * PSR-16 has no atomic add or compare-and-set, so this is best effort: processes that
+     * check the state at the same time may still log in together, and the last writer wins.
+     * It only bounds how many processes contact the server, it never serves an expired token.
+     */
+
+    /**
+     * Adopts a token another process stored in the shared cache, if it lasts longer, and
+     * the shared refresh state.
+     */
     private function loadShared(float $now): void
     {
         if ($this->cache === null) {
             return;
         }
-        try {
-            $entry = $this->cache->get($this->cacheKey);
-        } catch (\Throwable) {
-            return;
-        }
+        $this->sharedRefreshUntil = 0.0;
+        $entry = $this->cacheGet($this->cacheKey);
         if (
-            !is_array($entry)
-            || !is_string($entry['token'] ?? null) || $entry['token'] === ''
-            || !is_float($entry['expiresAt'] ?? null)
-            || !is_float($entry['refreshAt'] ?? null)
+            is_array($entry)
+            && is_string($entry['token'] ?? null) && $entry['token'] !== ''
+            && is_float($entry['expiresAt'] ?? null)
+            && is_float($entry['refreshAt'] ?? null)
+            && $now < $entry['expiresAt'] && $entry['expiresAt'] > $this->expiresAt
         ) {
+            $this->token = Token::fromJwt($entry['token']);
+            $this->expiresAt = $entry['expiresAt'];
+            $this->refreshAt = $entry['refreshAt'];
+        }
+
+        $state = $this->cacheGet($this->cacheKey . '.state');
+        if (!is_array($state)) {
             return;
         }
-        if ($now >= $entry['expiresAt'] || $entry['expiresAt'] <= $this->expiresAt) {
-            return;
+        if (is_float($state['refreshUntil'] ?? null) && $now < $state['refreshUntil']) {
+            $this->sharedRefreshUntil = $state['refreshUntil'];
         }
-        $this->token = Token::fromJwt($entry['token']);
-        $this->expiresAt = $entry['expiresAt'];
-        $this->refreshAt = $entry['refreshAt'];
+        if (is_float($state['nextAttempt'] ?? null) && $state['nextAttempt'] > $this->nextAttempt) {
+            $error = self::decodeError($state['error'] ?? null);
+            if ($error !== null) {
+                $this->nextAttempt = $state['nextAttempt'];
+                $this->lastError = $error;
+            }
+        }
     }
 
     private function storeShared(float $now): void
@@ -251,9 +297,86 @@ final class TokenSource
                 'expiresAt' => $this->expiresAt,
                 'refreshAt' => $this->refreshAt,
             ], max(1, (int) ceil($this->expiresAt - $now)));
+            $this->cache->delete($this->cacheKey . '.state');
         } catch (\Throwable) {
             // best effort: the token is still cached in memory
         }
+    }
+
+    /** Shares the retry window after a failed login. */
+    private function storeFailure(AwsAuthJwtException $error, float $now): void
+    {
+        $this->storeState(
+            ['nextAttempt' => $this->nextAttempt, 'error' => self::encodeError($error)],
+            $this->nextAttempt,
+            $now,
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $state "refreshUntil" or "nextAttempt" (unix seconds) and more
+     * @param float                $until when the state is no longer needed (unix seconds)
+     */
+    private function storeState(array $state, float $until, float $now): void
+    {
+        if ($this->cache === null) {
+            return;
+        }
+        try {
+            $this->cache->set($this->cacheKey . '.state', $state, max(1, (int) ceil($until - $now)));
+        } catch (\Throwable) {
+            // best effort
+        }
+    }
+
+    private function cacheGet(string $key): mixed
+    {
+        try {
+            return $this->cache?->get($key);
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * A serializable form of $error, so other processes rethrow the same exception type
+     * and message (without trace and cause).
+     *
+     * @return array{type: string, message: string, status?: int, responseMessage?: string}
+     */
+    private static function encodeError(AwsAuthJwtException $error): array
+    {
+        return match (true) {
+            $error instanceof LoginException => [
+                'type' => 'login',
+                'message' => $error->getMessage(),
+                'status' => $error->statusCode,
+                'responseMessage' => $error->responseMessage,
+            ],
+            $error instanceof CredentialsException => ['type' => 'credentials', 'message' => $error->getMessage()],
+            $error instanceof \InvalidArgumentException => ['type' => 'invalid', 'message' => $error->getMessage()],
+            default => ['type' => 'runtime', 'message' => $error->getMessage()],
+        };
+    }
+
+    private static function decodeError(mixed $data): ?AwsAuthJwtException
+    {
+        if (!is_array($data) || !is_string($data['message'] ?? null)) {
+            return null;
+        }
+        $message = $data['message'];
+        $credentialsPrefix = 'aws-auth-jwt: no usable AWS credentials';
+        return match ($data['type'] ?? null) {
+            'login' => is_int($data['status'] ?? null) && is_string($data['responseMessage'] ?? null)
+                ? new LoginException($data['status'], $data['responseMessage'])
+                : null,
+            'credentials' => new CredentialsException(
+                ltrim(substr($message, strlen($credentialsPrefix)), ': '),
+            ),
+            'invalid' => new InvalidArgumentException($message),
+            'runtime' => new RuntimeException($message),
+            default => null,
+        };
     }
 
     private static function defaultCacheKey(string $addr, LoginOptions $options): string

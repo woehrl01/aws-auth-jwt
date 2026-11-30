@@ -3,6 +3,8 @@ package sdk
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
 	"math"
 	"strings"
 	"time"
@@ -23,6 +25,39 @@ func (t *Token) Valid() bool {
 	return t != nil && t.Value != "" && (t.Expiry.IsZero() || time.Now().Before(t.Expiry))
 }
 
+// maxExpiry is 9999-12-31T23:59:59Z, the largest exp the SDKs of all languages accept.
+const maxExpiry = 253402300799
+
+// redacted replaces the token value in formatted output.
+const redacted = "REDACTED"
+
+// String returns a description of the token for logs, without its value.
+func (t Token) String() string {
+	return fmt.Sprintf("Token{Value: %s, Expiry: %s}", redacted, t.formatExpiry())
+}
+
+// GoString is like String, for %#v.
+func (t Token) GoString() string {
+	return fmt.Sprintf("sdk.Token{Value: %q, Expiry: %s}", redacted, t.formatExpiry())
+}
+
+// Format keeps the value out of every fmt verb (%v, %+v, %s, %d, ...); use Value to
+// get it.
+func (t Token) Format(f fmt.State, verb rune) {
+	if verb == 'v' && f.Flag('#') {
+		_, _ = io.WriteString(f, t.GoString())
+		return
+	}
+	_, _ = io.WriteString(f, t.String())
+}
+
+func (t Token) formatExpiry() string {
+	if t.Expiry.IsZero() {
+		return "none"
+	}
+	return t.Expiry.UTC().Format(time.RFC3339Nano)
+}
+
 // parseExpiry returns the exp claim of a JWT, or zero if it has none or the token is
 // malformed. The signature is not verified.
 func parseExpiry(jwt string) time.Time {
@@ -35,13 +70,14 @@ func parseExpiry(jwt string) time.Time {
 		return time.Time{}
 	}
 	var claims struct {
-		Exp json.Number `json:"exp"`
+		// a JSON number; anything else (a string, too) fails to decode: no expiry
+		Exp *float64 `json:"exp"`
 	}
-	if err := json.Unmarshal(payload, &claims); err != nil || claims.Exp == "" {
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.Exp == nil {
 		return time.Time{}
 	}
-	exp, err := claims.Exp.Float64()
-	if err != nil || exp <= 0 || math.IsInf(exp, 0) || exp > math.MaxInt64/2 {
+	exp := *claims.Exp
+	if exp <= 0 || math.IsInf(exp, 0) || math.IsNaN(exp) || exp > maxExpiry {
 		return time.Time{}
 	}
 	sec, frac := math.Modf(exp)

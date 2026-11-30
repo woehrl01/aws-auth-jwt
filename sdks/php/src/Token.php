@@ -30,6 +30,16 @@ final class Token
     }
 
     /**
+     * Keeps the value out of var_dump() and print_r() output; read it with {@see $value}.
+     *
+     * @return array{value: string, expiry: ?string}
+     */
+    public function __debugInfo(): array
+    {
+        return ['value' => 'REDACTED', 'expiry' => $this->expiry?->format(\DateTimeInterface::RFC3339_EXTENDED)];
+    }
+
+    /**
      * Whether the token is not empty and not expired. A token without expiry is valid.
      */
     public function isValid(?\DateTimeImmutable $now = null): bool

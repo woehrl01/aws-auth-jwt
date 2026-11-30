@@ -85,7 +85,7 @@ func WithKubernetesTokenFile(path string) Option {
 	return func(s *settings) { s.kubernetesTokenFile = path }
 }
 
-// DefaultKubernetesTokenFile is where the Helm chart's examples and the README mount
+// DefaultKubernetesTokenFile is where the Helm chart's examples and docs/kubernetes.md mount
 // the projected service account token for aws-auth-jwt.
 const DefaultKubernetesTokenFile = "/var/run/secrets/aws-auth-jwt/token"
 

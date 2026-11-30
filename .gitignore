@@ -4,6 +4,7 @@ test_policies
 
 # PHP SDK (composer.json lives at the repository root)
 /vendor/
+/sdks/php/vendor/
 /composer.lock
 /sdks/php/.phpunit.cache/
 

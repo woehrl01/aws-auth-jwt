@@ -5,7 +5,8 @@ namespace AwsAuthJwt;
 
 /// <summary>
 /// Returns a cached token and gets a new one shortly before it expires. It is safe for concurrent
-/// use; concurrent callers share a single login. Create one per server and audience and keep it for
+/// use; concurrent callers share a single login. While the cached token is still valid, only the
+/// caller that started a refresh waits for it; the others get the cached token. Create one per server and audience and keep it for
 /// the lifetime of the application.
 /// </summary>
 /// <remarks>
@@ -88,6 +89,11 @@ public sealed class TokenSource
                 }
 
                 inflight = _inflight;
+                if (inflight is not null && valid)
+                {
+                    // only the caller that started the refresh waits for it
+                    return _token!;
+                }
                 call = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 if (inflight is null)
                 {

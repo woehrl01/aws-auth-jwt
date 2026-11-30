@@ -15,6 +15,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
 use Woehrl01\AwsAuthJwt\AuthenticatedClient;
+use Woehrl01\AwsAuthJwt\Exception\CredentialsException;
 use Woehrl01\AwsAuthJwt\Exception\LoginException;
 use Woehrl01\AwsAuthJwt\Exception\RuntimeException;
 use Woehrl01\AwsAuthJwt\LoginOptions;
@@ -253,6 +254,132 @@ final class TokenSourceTest extends TestCase
         self::wantLogins($http, 2);
     }
 
+    public function testSharedBackoffWithoutToken(): void
+    {
+        $cache = new ArrayCache();
+        $http = new FakeHttpClient(FakeHttpClient::fail(503, 'down'));
+
+        try {
+            $this->source($http, cache: $cache)->token();
+            self::fail('expected the login error');
+        } catch (LoginException $e) {
+            self::assertSame(503, $e->statusCode);
+        }
+        self::wantLogins($http, 1);
+
+        // another process honours the failure window instead of hitting the server again
+        try {
+            $this->source($http, cache: $cache)->token();
+            self::fail('expected the shared login error');
+        } catch (LoginException $e) {
+            self::assertSame(503, $e->statusCode);
+            self::assertSame('down', $e->responseMessage);
+            self::assertTrue($e->isTemporary());
+        }
+        self::wantLogins($http, 1, 'the failure window is shared');
+
+        $this->clock->advance(1);
+        $http->setHandler(FakeHttpClient::issue($this->clock, 600));
+        $this->source($http, cache: $cache)->token();
+        self::wantLogins($http, 2);
+    }
+
+    public function testSharedBackoffKeepsErrorType(): void
+    {
+        $cache = new ArrayCache();
+        $http = new FakeHttpClient(FakeHttpClient::issue($this->clock, 600));
+        $failing = fn (): TokenSource => new TokenSource(self::ADDR, new LoginOptions(
+            credentials: static fn () => throw new \RuntimeException('no creds'),
+            httpClient: $http,
+            clock: $this->clock,
+        ), $cache);
+
+        foreach ([1, 2] as $process) {
+            try {
+                $failing()->token();
+                self::fail('expected the credentials error');
+            } catch (CredentialsException $e) {
+                self::assertSame('aws-auth-jwt: no usable AWS credentials: no creds', $e->getMessage(), "process $process");
+            }
+        }
+        self::wantLogins($http, 0);
+    }
+
+    public function testSharedBackoffWhileValid(): void
+    {
+        $cache = new ArrayCache();
+        $http = new FakeHttpClient(FakeHttpClient::issue($this->clock, 600));
+        $first = $this->source($http, cache: $cache)->token();
+
+        $http->setHandler(FakeHttpClient::fail(503, 'down'));
+        $this->clock->advance(9 * 60 + 30);
+        self::assertSame($first->value, $this->source($http, cache: $cache)->token()->value);
+        self::wantLogins($http, 2);
+
+        // other processes serve the cached token without retrying for 5s
+        self::assertSame($first->value, $this->source($http, cache: $cache)->token()->value);
+        self::wantLogins($http, 2, 'the retry window is shared');
+
+        $this->clock->advance(5);
+        self::assertSame($first->value, $this->source($http, cache: $cache)->token()->value);
+        self::wantLogins($http, 3);
+    }
+
+    public function testSharedRefreshMarker(): void
+    {
+        $cache = new ArrayCache();
+        $http = new FakeHttpClient(FakeHttpClient::issue($this->clock, 600));
+        $first = $this->source($http, cache: $cache)->token();
+        $other = $this->source($http, cache: $cache);
+        self::assertSame($first->value, $other->token()->value);
+
+        $issue = FakeHttpClient::issue($this->clock, 600);
+        /** @var list<string> $seen */
+        $seen = [];
+        $http->setHandler(function (RequestInterface $r, int $n) use ($issue, $other, &$seen) {
+            // while this process refreshes, another one serves the still valid token
+            $seen[] = $other->token()->value;
+            return $issue($r, $n);
+        });
+        $this->clock->advance(9 * 60 + 30);
+        $second = $this->source($http, cache: $cache)->token();
+
+        self::assertSame([$first->value], $seen);
+        self::assertNotSame($first->value, $second->value);
+        self::wantLogins($http, 2, 'only one process refreshed');
+        self::assertCount(1, $cache->values, 'the refresh marker is removed after the refresh');
+        self::assertSame($second->value, $other->token()->value);
+        self::wantLogins($http, 2);
+    }
+
+    public function testSharedRefreshMarkerExpires(): void
+    {
+        $cache = new ArrayCache();
+        $http = new FakeHttpClient(FakeHttpClient::issue($this->clock, 600));
+        $first = $this->source($http, cache: $cache)->token();
+
+        $issue = FakeHttpClient::issue($this->clock, 600);
+        $http->setHandler(function () use ($cache) {
+            $markers = array_filter($cache->ttls, static fn ($k) => str_ends_with($k, '.state'), ARRAY_FILTER_USE_KEY);
+            self::assertSame([30], array_values($markers), 'the refresh marker is short-lived');
+            throw new \LogicException('the process died while refreshing');
+        });
+        $this->clock->advance(9 * 60);
+        try {
+            $this->source($http, cache: $cache)->token();
+        } catch (\LogicException) {
+        }
+        self::wantLogins($http, 2);
+
+        $http->setHandler($issue);
+        self::assertSame($first->value, $this->source($http, cache: $cache)->token()->value);
+        self::wantLogins($http, 2, 'another process trusts the marker');
+
+        $this->clock->advance(31); // the marker expired: the refresh is retried
+        self::assertNotSame($first->value, $this->source($http, cache: $cache)->token()->value);
+        self::wantLogins($http, 3);
+    }
+
     public function testSharedCacheIgnoresBadEntriesAndFailures(): void
     {
         $cache = new ArrayCache();
@@ -411,6 +538,33 @@ final class TokenSourceTest extends TestCase
             'https://other.example.com/b',
         );
         self::assertSame('other.example.com', $sent[1]->getUri()->getHost());
+        self::assertFalse($sent[1]->hasHeader('Authorization'));
+    }
+
+    /**
+     * Guzzle < 7.4.5 kept the Authorization header when only the port changed or on an
+     * https -> http downgrade (CVE-2022-31043, CVE-2022-31091).
+     *
+     * @return iterable<string, array{int, string}>
+     */
+    public static function sameHostRedirectProvider(): iterable
+    {
+        foreach ([302, 307] as $status) {
+            yield "$status other port" => [$status, 'https://api.example.com:8443/b'];
+            yield "$status https to http" => [$status, 'http://api.example.com/b'];
+        }
+    }
+
+    #[DataProvider('sameHostRedirectProvider')]
+    public function testPushToRedirectToOtherPortOrSchemeDropsToken(int $status, string $location): void
+    {
+        $sent = $this->redirect(
+            static fn (HandlerStack $stack, TokenSource $ts) => $ts->pushTo($stack),
+            $status,
+            'https://api.example.com/a',
+            $location,
+        );
+        self::assertSame($location, (string) $sent[1]->getUri());
         self::assertFalse($sent[1]->hasHeader('Authorization'));
     }
 
