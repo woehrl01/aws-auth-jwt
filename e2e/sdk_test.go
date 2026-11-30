@@ -12,19 +12,14 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
-	awsv1creds "github.com/aws/aws-sdk-go/aws/credentials"
 
 	"github.com/woehrl01/aws-auth-jwt/sdk"
 )
 
-// sdkCreds converts the suite's credentials for the Go SDK.
-func sdkCreds(t *testing.T, creds *awsv1creds.Credentials) aws.CredentialsProvider {
+// sdkCreds returns a provider of the suite's credentials for the Go SDK.
+func sdkCreds(t *testing.T, creds aws.Credentials) aws.CredentialsProvider {
 	t.Helper()
-	v, err := creds.Get()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return credentials.NewStaticCredentialsProvider(v.AccessKeyID, v.SecretAccessKey, v.SessionToken)
+	return credentials.NewStaticCredentialsProvider(creds.AccessKeyID, creds.SecretAccessKey, creds.SessionToken)
 }
 
 // TestSDK gets tokens through the Go SDK from a real server.
