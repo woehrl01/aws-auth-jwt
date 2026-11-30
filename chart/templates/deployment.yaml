@@ -29,9 +29,10 @@ spec:
       {{- end }}
       serviceAccountName: {{ include "aws-auth-jwt.serviceAccountName" . }}
       {{- $grace := .Values.terminationGracePeriodSeconds | int }}
-      {{- $delay := include "aws-auth-jwt.durationSeconds" (.Values.shutdownDelay | default "5s" | toString) | float64 }}
+      {{- $delayValue := include "aws-auth-jwt.shutdownDelay" . }}
+      {{- $delay := include "aws-auth-jwt.durationSeconds" $delayValue | float64 }}
       {{- if le (float64 $grace) (addf $delay 10) }}
-      {{- fail (printf "terminationGracePeriodSeconds (%d) must be greater than shutdownDelay (%s) + 10s, otherwise pods are killed before in-flight requests finish" $grace (.Values.shutdownDelay | default "5s")) }}
+      {{- fail (printf "terminationGracePeriodSeconds (%d) must be greater than the shutdown delay (%s) + 10s, otherwise pods are killed before in-flight requests finish and the lease is released" $grace $delayValue) }}
       {{- end }}
       terminationGracePeriodSeconds: {{ $grace }}
       {{- if not .Values.keyRotation.enabled }}
