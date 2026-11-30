@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -300,7 +303,7 @@ func handleSuccessfulLogin(r *http.Request, id *identity, w http.ResponseWriter,
 
 	token.Header["kid"] = keyMaterial.keyID
 
-	signedToken, err := token.SignedString(keyMaterial.key)
+	signedToken, err := signToken(token, keyMaterial)
 	if err != nil {
 		log.Errorf("Cannot sign token: %s", err)
 		http.Error(w, "token could not be signed", http.StatusInternalServerError)
@@ -323,4 +326,22 @@ func handleSuccessfulLogin(r *http.Request, id *identity, w http.ResponseWriter,
 	if err := json.NewEncoder(w).Encode(secret); err != nil {
 		log.Warnf("Could not write login response: %s", err)
 	}
+}
+
+// signToken signs the token with the in-memory key, or with the external signer
+// (AWS KMS) if the private key is not available.
+func signToken(token *jwt.Token, key *keyMaterialPrivate) (string, error) {
+	if key.signer == nil {
+		return token.SignedString(key.key)
+	}
+	signingInput, err := token.SigningString()
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256([]byte(signingInput))
+	signature, err := key.signer.Sign(nil, digest[:], crypto.SHA256)
+	if err != nil {
+		return "", err
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(signature), nil
 }

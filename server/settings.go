@@ -22,8 +22,12 @@ type Settings struct {
 	iamServerID string
 	// shutdownDelay is how long the server keeps serving after SIGTERM while reporting
 	// not ready, so that load balancers stop routing to it before it closes.
-	shutdownDelay  time.Duration
-	keyRotation    keyRotationSettings
+	shutdownDelay time.Duration
+	keyRotation   keyRotationSettings
+	// kmsKeyID (KMS_KEY_ID) switches signing to an AWS KMS key (ID, ARN or alias).
+	kmsKeyID string
+	// kmsRegion (KMS_REGION) is the region of the key, default is the SDK default region.
+	kmsRegion      string
 	kubernetesAuth kubernetesAuthSettings
 }
 
@@ -130,6 +134,9 @@ func initSettings() {
 	}
 	parseDurationEnv("KUBERNETES_AUTH_MAX_TOKEN_TTL", &settings.kubernetesAuth.maxTokenTTL)
 
+	settings.kmsKeyID = os.Getenv("KMS_KEY_ID")
+	settings.kmsRegion = os.Getenv("KMS_REGION")
+
 	parseDurationEnv("SHUTDOWN_DELAY", &settings.shutdownDelay)
 	if settings.shutdownDelay < 0 {
 		log.Fatal("SHUTDOWN_DELAY must be >= 0")
@@ -138,6 +145,9 @@ func initSettings() {
 	settings.keyRotation.importPrivateKeyFile = settings.privateKeyFile
 	settings.keyRotation.importPublicKeyFile = settings.publicKeyFile
 	initKeyRotationSettings(&settings.keyRotation)
+	if settings.kmsKeyID != "" && settings.keyRotation.enabled {
+		log.Fatal("KMS_KEY_ID and key rotation are mutually exclusive, the key lives in KMS")
+	}
 }
 
 // parseTokenExpiration parses TOKEN_EXPIRATION_DURATION (a Go duration) or, if that is

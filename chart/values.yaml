@@ -105,6 +105,11 @@ jwt:
   privateKeyFile: ""
   # token lifetime as a Go duration
   tokenExpirationDuration: 1h
+  # If set, tokens are signed by this AWS KMS key (ID, ARN or alias) instead of a key in
+  # the cluster. Give the service account kms:Sign and kms:GetPublicKey (IRSA).
+  # Set keyRotation.enabled=false when using KMS (the key lives in KMS, nothing to rotate here).
+  kmsKeyId: ""
+  kmsRegion: ""
   # DEPRECATED: token lifetime in hours. If set, it is used instead of tokenExpirationDuration.
   # tokenExpirationHours: 1
 

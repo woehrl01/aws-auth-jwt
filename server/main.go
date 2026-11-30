@@ -59,6 +59,20 @@ var (
 // that is closed once the provider stopped (i.e. released its lease) after ctx is done.
 func setupKeyProvider(ctx context.Context) (keyProvider, healthcheck.CheckerFunc, <-chan struct{}) {
 	stopped := make(chan struct{})
+	if settings.kmsKeyID != "" {
+		initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		api, err := newKMSClient(initCtx, settings.kmsRegion)
+		if err != nil {
+			log.Fatalf("Could not create the KMS client: %s", err)
+		}
+		provider, err := newKMSKeyProvider(initCtx, api, settings.kmsKeyID)
+		if err != nil {
+			log.Fatalf("Could not use the KMS key: %s", err)
+		}
+		close(stopped)
+		return provider, func(context.Context) error { return nil }, stopped
+	}
 	if !settings.keyRotation.enabled {
 		keyMaterial, err := getKeyMaterial()
 		if err != nil {

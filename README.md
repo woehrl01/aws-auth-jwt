@@ -178,6 +178,8 @@ All configuration is done via environment variables.
 | `KUBERNETES_AUTH_AUDIENCE`  | `aws-auth-jwt` | The only audience accepted in presented service account tokens. API server audiences and URLs are refused at startup. |
 | `KUBERNETES_AUTH_MAX_TOKEN_TTL` | `1h`       | Longest accepted lifetime (`exp - iat`) of a presented service account token. |
 | `KUBERNETES_AUTH_CA_FILE`   | -              | PEM file with CAs trusted for OIDC discovery in addition to the system roots. |
+| `KMS_KEY_ID`                | -              | ID, ARN or alias of an asymmetric RSA AWS KMS key (`SIGN_VERIFY`, `RSASSA_PKCS1_V1_5_SHA_256`). If set, tokens are signed by KMS and the private key never leaves it; the public key is published via JWKS. Needs `kms:Sign` and `kms:GetPublicKey`. The key is read once at start, so a replaced key needs a restart. Mutually exclusive with key rotation. |
+| `KMS_REGION`                | SDK default    | Region of the KMS key. |
 | `LOG_LEVEL`                 | `info`         | One of `debug`, `info`, `warn`, `error`. `debug` also enables `print()` output from Rego policies and verbose Kubernetes client logs. |
 
 ### Key rotation variables

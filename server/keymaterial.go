@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -85,6 +86,8 @@ type keyMaterialPrivate struct {
 	pem   []byte
 	key   *rsa.PrivateKey
 	keyID string
+	// signer is set instead of key if the private key is not in memory (AWS KMS).
+	signer crypto.Signer
 }
 
 func getKeyMaterialFromKeys(pemDataPrivate []byte, pemDataPublic []byte) (*keyMaterial, error) {

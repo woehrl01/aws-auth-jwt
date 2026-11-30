@@ -79,6 +79,14 @@ spec:
             - name: TOKEN_EXPIRATION_DURATION
               value: {{ .Values.jwt.tokenExpirationDuration | quote }}
           {{- end }}
+          {{- with .Values.jwt.kmsKeyId }}
+            - name: KMS_KEY_ID
+              value: {{ . | quote }}
+          {{- end }}
+          {{- with .Values.jwt.kmsRegion }}
+            - name: KMS_REGION
+              value: {{ . | quote }}
+          {{- end }}
           {{- with .Values.jwt.iamServerId }}
             - name: IAM_SERVER_ID
               value: {{ . | quote }}
