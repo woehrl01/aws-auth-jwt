@@ -13,3 +13,15 @@ data:
     {{- $value | nindent 4 }}
   {{- end }}
   {{- end }}
+{{- if .Values.kubernetesAuth.clusters }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aws-auth-jwt.fullname" . }}-kubernetes-auth
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "aws-auth-jwt.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    {{- dict "audience" .Values.kubernetesAuth.audience "maxTokenTTL" .Values.kubernetesAuth.maxTokenTTL "clusters" .Values.kubernetesAuth.clusters | toYaml | nindent 4 }}
+{{- end }}

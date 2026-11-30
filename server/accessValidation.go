@@ -16,7 +16,7 @@ type AccessValidatior struct {
 }
 
 type validator interface {
-	HasAccess(requestData map[string]interface{}, audience string, upstreamResponse *UpstreamResponseSuccess) ValidatorResult
+	HasAccess(requestData map[string]interface{}, audience string, id *identity) ValidatorResult
 }
 
 type ValidatorResult struct {
@@ -103,10 +103,10 @@ func NewAccessValidatorFromDefault() *AccessValidatior {
 	`))
 }
 
-func (v *AccessValidatior) HasAccess(requestData map[string]interface{}, audience string, upstreamResponse *UpstreamResponseSuccess) ValidatorResult {
+func (v *AccessValidatior) HasAccess(requestData map[string]interface{}, audience string, id *identity) ValidatorResult {
 	defer measureTime(policyEvaluationDuration)()
 
-	input := buildValidationInput(requestData, audience, upstreamResponse)
+	input := buildValidationInput(requestData, audience, id)
 
 	results, err := v.rego.Eval(v.context, rego.EvalInput(input))
 
@@ -140,27 +140,23 @@ func firstClaims(binding interface{}) (map[string]interface{}, bool) {
 }
 
 // buildValidationInput builds the policy input. audience is the effective audience,
-// i.e. the value the token's aud claim will have.
-func buildValidationInput(requestData map[string]interface{}, audience string, upstreamResponse *UpstreamResponseSuccess) map[string]interface{} {
+// i.e. the value the token's aud claim will have. Credential fields of the request
+// are not passed to the policy.
+func buildValidationInput(requestData map[string]interface{}, audience string, id *identity) map[string]interface{} {
 	inputRequested := map[string]interface{}{}
 	for key, value := range requestData {
-		switch key {
-		case "iam_http_request_method", "iam_request_url", "iam_request_body", "iam_request_headers":
-			continue
-		default:
+		if !isCredentialField(key) {
 			inputRequested[key] = value
 		}
 	}
 
 	input := map[string]interface{}{
-		"audience":  audience,
-		"requested": inputRequested,
-		"sts": map[string]interface{}{
-			"arn":        upstreamResponse.RoleArn,
-			"account_id": upstreamResponse.AccountId,
-			"user_id":    upstreamResponse.UserId,
-		},
+		"auth_method": id.method,
+		"audience":    audience,
+		"requested":   inputRequested,
 	}
-
+	for key, value := range id.policyInput {
+		input[key] = value
+	}
 	return input
 }

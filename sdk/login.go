@@ -9,12 +9,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"unicode/utf8"
 )
 
 const (
-	loginPath = "/v1/auth/aws/login"
+	loginPath           = "/v1/auth/aws/login"
+	kubernetesLoginPath = "/v1/auth/kubernetes/login"
 	// maxResponseBytes caps how much of a response is read.
 	maxResponseBytes = 1 << 20
 	// maxErrorMessage caps the response body kept in a LoginError.
@@ -22,14 +24,19 @@ const (
 )
 
 // Login logs in to the aws-auth-jwt server at addr (for example "https://auth.example.com")
-// with the caller's AWS identity and returns the issued token. It does not retry; see
+// with the caller's AWS identity, or with its Kubernetes service account if
+// [WithKubernetesTokenFile] is given, and returns the issued token. It does not retry; see
 // [LoginError.Temporary] and [TokenSource].
 func Login(ctx context.Context, addr string, opts ...Option) (*Token, error) {
 	return newSettings(opts).login(ctx, addr)
 }
 
 func (s *settings) login(ctx context.Context, addr string) (*Token, error) {
-	endpoint, err := loginURL(addr)
+	path := loginPath
+	if s.kubernetesTokenFile != "" {
+		path = kubernetesLoginPath
+	}
+	endpoint, err := loginURL(addr, path)
 	if err != nil {
 		return nil, err
 	}
@@ -37,11 +44,7 @@ func (s *settings) login(ctx context.Context, addr string) (*Token, error) {
 		return nil, err
 	}
 
-	creds, err := s.credentials(ctx)
-	if err != nil {
-		return nil, err
-	}
-	data, err := signedLoginData(ctx, creds, s.now(), s.iamServerID)
+	data, err := s.loginData(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -97,9 +100,31 @@ func (s *settings) login(ctx context.Context, addr string) (*Token, error) {
 	return &Token{Value: token, Expiry: parseExpiry(token)}, nil
 }
 
+// loginData returns the credential part of the login request.
+func (s *settings) loginData(ctx context.Context) (map[string]any, error) {
+	if s.kubernetesTokenFile != "" {
+		// read on every login: the kubelet replaces the token before it expires
+		raw, err := os.ReadFile(s.kubernetesTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("%w: read Kubernetes service account token: %w", ErrCredentials, err)
+		}
+		token := strings.TrimSpace(string(raw))
+		if token == "" {
+			return nil, fmt.Errorf("%w: Kubernetes service account token file %s is empty", ErrCredentials, s.kubernetesTokenFile)
+		}
+		return map[string]any{"jwt": token}, nil
+	}
+
+	creds, err := s.credentials(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return signedLoginData(ctx, creds, s.now(), s.iamServerID)
+}
+
 // loginURL appends the login path to addr, keeping a path prefix such as a reverse
 // proxy's.
-func loginURL(addr string) (string, error) {
+func loginURL(addr, path string) (string, error) {
 	u, err := url.Parse(addr)
 	if err != nil {
 		return "", fmt.Errorf("aws-auth-jwt: invalid server address: %w", err)
@@ -107,7 +132,7 @@ func loginURL(addr string) (string, error) {
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", fmt.Errorf("aws-auth-jwt: invalid server address %q: want http(s)://host", addr)
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + loginPath
+	u.Path = strings.TrimRight(u.Path, "/") + path
 	u.RawPath = ""
 	u.RawQuery = ""
 	u.Fragment = ""
@@ -119,7 +144,7 @@ func validateClaims(claims map[string]string) error {
 		switch {
 		case k == "":
 			return errors.New("aws-auth-jwt: empty claim name")
-		case k == "audience" || k == "role" || strings.HasPrefix(k, "iam_"):
+		case k == "audience" || k == "role" || k == "jwt" || strings.HasPrefix(k, "iam_"):
 			return fmt.Errorf("aws-auth-jwt: claim name %q is reserved", k)
 		}
 	}

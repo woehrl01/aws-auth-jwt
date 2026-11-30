@@ -35,8 +35,8 @@ spec:
       {{- fail (printf "terminationGracePeriodSeconds (%d) must be greater than the shutdown delay (%s) + 10s, otherwise pods are killed before in-flight requests finish and the lease is released" $grace $delayValue) }}
       {{- end }}
       terminationGracePeriodSeconds: {{ $grace }}
-      {{- if not .Values.keyRotation.enabled }}
-      # the Kubernetes API is only used for key rotation
+      {{- if and (not .Values.keyRotation.enabled) (not (include "aws-auth-jwt.kubernetesAuthInCluster" .)) }}
+      # the Kubernetes API is only used for key rotation and the inCluster Kubernetes login
       automountServiceAccountToken: false
       {{- end }}
       securityContext:
@@ -91,6 +91,10 @@ spec:
             - name: OPA_POLICY_FOLDER
               value: /policy/
           {{- end }}
+          {{- if .Values.kubernetesAuth.clusters }}
+            - name: KUBERNETES_AUTH_CONFIG_FILE
+              value: /etc/aws-auth-jwt/kubernetes-auth/config.yaml
+          {{- end }}
           {{- with .Values.logLevel }}
             - name: LOG_LEVEL
               value: {{ . | quote }}
@@ -134,6 +138,11 @@ spec:
           volumeMounts:
             - name: policy
               mountPath: /policy
+            {{- if .Values.kubernetesAuth.clusters }}
+            - name: kubernetes-auth
+              mountPath: /etc/aws-auth-jwt/kubernetes-auth
+              readOnly: true
+            {{- end }}
             {{- if and .Values.certificateSecretName (not .Values.keyRotation.enabled) }}
             - name: certificate
               mountPath: /certs
@@ -157,6 +166,11 @@ spec:
         - name: policy
           configMap:
             name: {{ include "aws-auth-jwt.fullname" . }}-policy
+        {{- if .Values.kubernetesAuth.clusters }}
+        - name: kubernetes-auth
+          configMap:
+            name: {{ include "aws-auth-jwt.fullname" . }}-kubernetes-auth
+        {{- end }}
         {{- if and .Values.certificateSecretName (not .Values.keyRotation.enabled) }}
         - name: certificate
           secret:

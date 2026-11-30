@@ -141,3 +141,12 @@ Only used to validate terminationGracePeriodSeconds against shutdownDelay.
 {{- end }}
 {{- $total }}
 {{- end }}
+
+{{/*
+"true" if a trusted cluster of the Kubernetes login reads its keys from the local API server.
+*/}}
+{{- define "aws-auth-jwt.kubernetesAuthInCluster" -}}
+{{- range .Values.kubernetesAuth.clusters }}
+{{- if .inCluster }}true{{ end }}
+{{- end }}
+{{- end }}

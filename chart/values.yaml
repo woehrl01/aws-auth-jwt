@@ -132,6 +132,32 @@ keyRotation:
   importPrivateKey: ""
   importPublicKey: ""
 
+# Kubernetes login (/v1/auth/kubernetes/login): workloads of the trusted clusters exchange a
+# projected service account token for a token of this server. Enabled if clusters is not
+# empty. Tokens are verified offline against the JWKS of the cluster that issued them, so
+# remote clusters need no credentials and no network path to this server's cluster.
+# Every cluster needs a unique service account issuer. See the README.
+kubernetesAuth:
+  # the audience workloads request their projected token for. Tokens must be issued for
+  # exactly this audience, so a token that is also valid for an API server is rejected.
+  audience: aws-auth-jwt
+  # longest accepted lifetime (exp - iat) of a presented token, i.e. the maximum
+  # expirationSeconds of the projected token
+  maxTokenTTL: 1h
+  clusters: []
+  # - # name of the cluster in the policy input and in the issued token (lowercase DNS label)
+  #   name: prod-eu
+  #   # service account issuer of the cluster; EKS: aws eks describe-cluster --query cluster.identity.oidc.issuer
+  #   issuer: https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE
+  #   # keys are discovered via <issuer>/.well-known/openid-configuration, unless one of these is set:
+  #   # jwksURL: https://example.com/openid/v1/jwks
+  #   # jwks: '{"keys": [...]}'     # static key set: kubectl get --raw /openid/v1/jwks
+  #   # caFile: /etc/ca/ca.crt     # CA for discovery / jwksURL, mount it with additionalVolumes
+  # - # the cluster this chart is installed in: keys are read from its API server
+  #   name: local
+  #   issuer: https://kubernetes.default.svc.cluster.local   # kubectl get --raw /.well-known/openid-configuration
+  #   inCluster: true
+
 rbac:
   # create a Role/RoleBinding allowing to manage the signing key secrets and the leader election lease.
   # The Role grants get/list/watch/create/update/delete on ALL secrets in the release namespace,
@@ -152,7 +178,18 @@ opa:
     # and add a claim for one role.
     #
     # allow if {
+    #     input.auth_method == "aws"
     #     input.sts.account_id == "123456789012"
+    #     input.audience == "my-api"
+    # }
+    #
+    # Example: the same for a service account of a trusted cluster (see kubernetesAuth).
+    #
+    # allow if {
+    #     input.auth_method == "kubernetes"
+    #     input.kubernetes.cluster == "prod-eu"
+    #     input.kubernetes.namespace == "payments"
+    #     input.kubernetes.service_account == "payments-api"
     #     input.audience == "my-api"
     # }
     #

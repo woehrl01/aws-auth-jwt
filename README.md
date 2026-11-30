@@ -30,6 +30,8 @@
 <span>|</span>
 <a href="#deploying-on-kubernetes">Deploying on Kubernetes</a>
 <span>|</span>
+<a href="#kubernetes-workloads-cross-cluster">Kubernetes workloads</a>
+<span>|</span>
 <a href="#security">Security</a>
 <span>|</span>
 <a href="#client-usage">Client usage</a>
@@ -66,6 +68,7 @@ Without it, calling your own internal API or a third-party system from an AWS wo
 |     |                                                                                                                                      |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | 🪪  | **Zero secrets.** Workloads authenticate with the IAM credentials they already have, so there is nothing to distribute or rotate.     |
+| 🌐  | **Kubernetes workloads too, across clusters.** Pods of any cluster (EKS, GKE, AKS, on-prem, kind) exchange an audience-bound service account token for the same kind of JWT. Verified offline, so no credentials for remote clusters. See [Kubernetes workloads](#kubernetes-workloads-cross-cluster). |
 | ✅  | **Proven verification.** Identity is checked by AWS STS itself, using the same battle-tested mechanism as Vault and `aws-iam-authenticator`. |
 | 🔏  | **Standard JWTs + JWKS.** Tokens are RS256-signed, and a `/.well-known/jwks.json` endpoint lets any consumer verify them offline.     |
 | 📜  | **Policy as code.** [Open Policy Agent](https://www.openpolicyagent.org/) policies decide *who* may get a token and *which claims* it carries. Deny by default. |
@@ -171,6 +174,7 @@ All configuration is done via environment variables.
 | `OPA_POLICY_FILE`           | -              | Legacy alias for `OPA_POLICY_FOLDER`.                                                                        |
 | `IAM_SERVER_ID`             | -              | If set, the signed login request must contain this value in the `X-Vault-AWS-IAM-Server-ID` header (like Vault's `iam_server_id_header_value`). Prevents a request signed for another service from being replayed here. |
 | `SHUTDOWN_DELAY`            | `5s`           | On `SIGTERM`, `/readyz` fails immediately and the server keeps serving for this long (Go duration) before it shuts down, so load balancers stop sending traffic first. |
+| `KUBERNETES_AUTH_CONFIG_FILE` | -            | Path to the [Kubernetes login](#kubernetes-workloads-cross-cluster) config (trusted clusters). If unset, `/v1/auth/kubernetes/login` doesn't exist. |
 | `LOG_LEVEL`                 | `info`         | One of `debug`, `info`, `warn`, `error`. `debug` also enables `print()` output from Rego policies and verbose Kubernetes client logs. |
 
 ### Key rotation variables
@@ -195,6 +199,7 @@ These only apply when `KEY_ROTATION_ENABLED=true` (the Helm chart's default). Se
 | Endpoint                     | Purpose                                                              |
 | ---------------------------- | -------------------------------------------------------------------- |
 | `PUT /v1/auth/aws/login`     | Exchange a signed STS `GetCallerIdentity` request for a JWT.         |
+| `PUT`/`POST /v1/auth/kubernetes/login` | Exchange a Kubernetes service account token for a JWT. Only if `KUBERNETES_AUTH_CONFIG_FILE` is set. |
 | `GET /.well-known/jwks.json` | Public keys (JWKS) for verifying issued tokens.                      |
 | `GET /metrics`               | Prometheus metrics.                                                  |
 | `GET /healthz`               | Liveness probe.                                                      |
@@ -202,7 +207,7 @@ These only apply when `KEY_ROTATION_ENABLED=true` (the Helm chart's default). Se
 
 ## Policies with OPA
 
-Authentication tells you **who** is calling. A policy decides **whether** they get a token and **what** goes in it. The policy runs *after* STS has verified the caller, so `input.sts` holds verified data. `input.requested` is client-supplied and should be treated as untrusted.
+Authentication tells you **who** is calling. A policy decides **whether** they get a token and **what** goes in it. The policy runs *after* the caller has been verified (by STS, or against the cluster's keys for [Kubernetes logins](#kubernetes-workloads-cross-cluster)), so `input.sts` and `input.kubernetes` hold verified data. `input.requested` is client-supplied and should be treated as untrusted.
 
 The package name must be `awsauthjwt.authz`. Policies are compiled as Rego v1 (OPA 1.x). Logins are **denied by default**: without a policy folder, the built-in policy denies everything, and a policy must define `allow` to issue tokens.
 
@@ -210,6 +215,7 @@ The package name must be `awsauthjwt.authz`. Policies are compiled as Rego v1 (O
 
 ```json
 {
+  "auth_method": "aws",
   "audience": "awesome-role",
   "requested": {
     "role": "awesome-role",
@@ -223,9 +229,11 @@ The package name must be `awsauthjwt.authz`. Policies are compiled as Rego v1 (O
 }
 ```
 
+- `auth_method`: `aws` or `kubernetes`. One policy decides about both login methods, so **check it in every `allow` rule** once the Kubernetes login is enabled.
 - `audience`: the audience the token is issued for, i.e. the value its `aud` claim will have: the requested `audience`, otherwise the requested `role`, otherwise `generic`. **Write audience checks against `input.audience`**, not `input.requested.role`; a request that sets `audience` and `role` to different values is rejected before the policy runs.
 - `requested`: everything the client sent (`role`, `audience`, custom claims), unverified.
-- `sts`: the identity verified by STS.
+- `sts`: the identity verified by STS (AWS logins only).
+- `kubernetes`: the verified service account (Kubernetes logins only), see [below](#policy-input-and-token).
 
 ### Output
 
@@ -344,6 +352,162 @@ Before and after the upgrade:
 
 To keep the old behaviour (mounted secret, no rotation), set `keyRotation.enabled=false`.
 
+## Kubernetes workloads (cross-cluster)
+
+Pods of any Kubernetes cluster, not only EKS and not only the one the server runs in, can get a token with their **service account**. The pod sends a projected service account token. The server verifies it **offline** against the public keys (JWKS) of the cluster that issued it, then runs the same policy and signs the same kind of JWT. Consumers keep trusting one issuer and one JWKS for AWS and Kubernetes workloads alike.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Pod in cluster "prod-eu"
+    participant A as AWS Auth JWT (any cluster)
+    participant R as Your service
+
+    P->>P: kubelet mounts a projected token<br/>with aud=aws-auth-jwt, rotated automatically
+    P->>A: POST /v1/auth/kubernetes/login {"jwt": "...", "role": "payments-api"}
+    A->>A: iss → trusted cluster "prod-eu"<br/>verify signature (cached JWKS), aud, exp, lifetime
+    A->>A: OPA policy (input.kubernetes.cluster == "prod-eu", ...)
+    A-->>P: RS256-signed JWT
+    P->>R: Authorization: Bearer <JWT>
+```
+
+### The token is not the pod's API credential
+
+The pod does **not** send the token it uses to talk to the Kubernetes API. It requests a separate projected token whose **only** audience is `aws-auth-jwt`. API servers reject tokens that aren't issued for their own audience, so this token has no permissions on any cluster. The server only accepts tokens whose `aud` is **exactly** the configured audience, so a token that would also work against an API server is rejected, as are long-lived tokens (`maxTokenTTL`).
+
+```yaml
+# in the workload's pod spec
+spec:
+  serviceAccountName: payments-api
+  containers:
+    - name: app
+      volumeMounts:
+        - name: aws-auth-jwt-token
+          mountPath: /var/run/secrets/aws-auth-jwt
+          readOnly: true
+  volumes:
+    - name: aws-auth-jwt-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: aws-auth-jwt  # must match kubernetesAuth.audience
+              expirationSeconds: 600  # minimum 600, must not exceed maxTokenTTL
+              path: token
+```
+
+Then log in with the [SDK](#go-sdk) (`awsjwt.WithKubernetesTokenFile(awsjwt.DefaultKubernetesTokenFile)`), the [CLI](#cli) (`--kubernetes-token-file /var/run/secrets/aws-auth-jwt/token`), or any HTTP client:
+
+```bash
+curl -s -X POST https://auth.example.com/v1/auth/kubernetes/login \
+  -d "{\"jwt\": \"$(cat /var/run/secrets/aws-auth-jwt/token)\", \"role\": \"payments-api\"}"
+```
+
+The request has the shape of Vault's Kubernetes auth login (`jwt` and `role`). `audience`, `role` and custom claims work as for the AWS login.
+
+### Trusting clusters
+
+```yaml
+# Helm values
+kubernetesAuth:
+  audience: aws-auth-jwt
+  maxTokenTTL: 1h
+  clusters:
+    # EKS (public or private API endpoint: the OIDC discovery is always public)
+    - name: prod-eu
+      issuer: https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE
+    # a cluster whose discovery endpoint isn't reachable: static key set
+    - name: onprem
+      issuer: https://k8s.onprem.example.com
+      jwks: '{"keys":[{"use":"sig","kty":"RSA","kid":"...","alg":"RS256","n":"...","e":"AQAB"}]}'
+    # the cluster the server runs in: keys are read from its API server
+    - name: local
+      issuer: https://kubernetes.default.svc.cluster.local
+      inCluster: true
+```
+
+- **`name`** is your name for the cluster, a lowercase DNS label. It is what policies see (`input.kubernetes.cluster`) and what ends up in the token. It is never taken from the presented token: the server maps the token's `iss` to the configured cluster. If you recreate an EKS cluster (new OIDC ID), only `issuer` changes.
+- **`issuer`** is the cluster's service account issuer. EKS: `aws eks describe-cluster --name <cluster> --query cluster.identity.oidc.issuer`, GKE: `https://container.googleapis.com/v1/projects/<project>/locations/<location>/clusters/<cluster>`, AKS: the cluster's OIDC issuer URL (`--enable-oidc-issuer`), any cluster: `kubectl get --raw /.well-known/openid-configuration`.
+- **Keys** are discovered via `<issuer>/.well-known/openid-configuration` by default (HTTPS only). Alternatively, set exactly one of `jwksURL`, `jwks` (static key set from `kubectl get --raw /openid/v1/jwks`, update it when the cluster rotates its key) or `inCluster: true`. `caFile` adds a CA for discovery and `jwksURL`; mount it via `additionalVolumes`.
+- Fetched keys are cached for an hour. A token with an unknown key id refreshes them, at most every 10 seconds. If a refresh fails, the previous keys keep being used. If a cluster's keys were never fetched, its logins get `503`.
+
+**Every cluster needs a unique issuer.** kubeadm, kind and many self-managed clusters default to `https://kubernetes.default.svc.cluster.local`. Tokens of two such clusters can't be told apart, so the server refuses to start with duplicate issuers. Give self-managed clusters a unique `--service-account-issuer` (the API server keeps accepting tokens of the previous issuer if you list both). Managed clusters (EKS, GKE, AKS) already have unique issuers.
+
+For a self-managed cluster with a reachable discovery endpoint, anonymous access to it needs `kubectl create clusterrolebinding oidc-reviewer --clusterrole=system:service-account-issuer-discovery --group=system:unauthenticated`. Otherwise use `jwks`. `inCluster` uses the server's own service account, which can read the keys by default (`system:service-account-issuer-discovery` is bound to all service accounts).
+
+### Policy input and token
+
+```json
+{
+  "auth_method": "kubernetes",
+  "audience": "payments-api",
+  "requested": { "role": "payments-api" },
+  "kubernetes": {
+    "cluster": "prod-eu",
+    "issuer": "https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE",
+    "namespace": "payments",
+    "service_account": "payments-api",
+    "service_account_uid": "4f3f0c3e-...",
+    "pod_name": "payments-api-7d9c5b",
+    "pod_uid": "8a1e...",
+    "node_name": "ip-10-0-1-23.eu-central-1.compute.internal"
+  }
+}
+```
+
+`pod_name`, `pod_uid` and `node_name` are only set for pod-bound tokens, which is what projected volumes are. Tokens from `kubectl create token` are not pod-bound unless `--bound-object-kind Pod` is used. The service account token itself (`jwt`) is never passed to the policy, and it's redacted from logs.
+
+Allow one service account of one cluster:
+
+```rego
+package awsauthjwt.authz
+
+default allow := false
+
+allow if {
+    input.auth_method == "kubernetes"
+    input.kubernetes.cluster == "prod-eu"
+    input.kubernetes.namespace == "payments"
+    input.kubernetes.service_account == "payments-api"
+    input.audience == "payments-api"
+}
+
+# require a pod-bound token
+# allow if { ...; input.kubernetes.pod_name }
+
+claims["team"] := "payments" if {
+    input.auth_method == "kubernetes"
+    input.kubernetes.namespace == "payments"
+}
+```
+
+Always check `cluster`: namespaces and service accounts in different clusters can have the same names. The issued token:
+
+```json
+{
+  "sub": "k8s:prod-eu:payments:payments-api",
+  "iss": "aws-auth-jwt",
+  "aud": "payments-api",
+  "azp": "payments-api",
+  "kubernetes": {
+    "cluster": "prod-eu",
+    "namespace": "payments",
+    "service_account": "payments-api",
+    "service_account_uid": "4f3f0c3e-...",
+    "pod_name": "payments-api-7d9c5b",
+    "pod_uid": "8a1e..."
+  },
+  "team": "payments",
+  "iat": 1735689600, "nbf": 1735689600, "exp": 1735690200
+}
+```
+
+The token expires with the service account token it was exchanged for, or after `TOKEN_EXPIRATION_DURATION`, whichever comes first.
+
+### Limitations
+
+- **No revocation.** Verification is offline, so deleting a pod or service account doesn't invalidate its tokens before they expire. Keep `expirationSeconds` (and `maxTokenTTL`) short.
+- **Bearer token.** Anyone who obtains a pod's projected token can exchange it until it expires, but can't use it for anything else. Serve the login endpoint over TLS only.
+
 ## Security
 
 What the service does for you, and what you need to configure:
@@ -351,7 +515,8 @@ What the service does for you, and what you need to configure:
 - **Deny by default.** Without a policy, no tokens are issued. Restrict `allow` to your AWS accounts and audiences, and check the audience via `input.audience`, which is always the token's `aud`.
 - **Replay protection.** A signed login request is valid for about 15 minutes, and anyone who receives it could replay it, including another service that accepts the same login API. Set `IAM_SERVER_ID` (chart: `jwt.iamServerId`) so that only requests signed for this server are accepted. Presigned GET logins with an `X-Amz-Expires` parameter are rejected, because it would let the signer extend that window to up to 7 days.
 - **Request limits.** Login bodies are limited to 1 MiB, the HTTP server enforces read, write and idle timeouts, and the STS round trip is bounded to 10 seconds.
-- **No credentials in logs.** The signed STS request is redacted from debug logs, and the client never forwards a `VAULT_TOKEN` from its environment.
+- **Kubernetes tokens are audience-bound.** The [Kubernetes login](#kubernetes-workloads-cross-cluster) only accepts service account tokens whose sole audience is the configured one, with a lifetime of at most `maxTokenTTL`, from clusters with a unique issuer. A token that is valid for an API server is rejected. Check `input.auth_method` and `input.kubernetes.cluster` in your policy.
+- **No credentials in logs.** The signed STS request and the service account token are redacted from debug logs, and the client never forwards a `VAULT_TOKEN` from its environment.
 - **Hardened container.** The image runs as non-root (`65532`), and the chart defaults to a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile.
 - **Dedicated namespace.** With key rotation, the service account can read and write every secret in its namespace. Kubernetes RBAC can't narrow that down by label (see [Key rotation](#key-rotation)).
 - **Standard verification.** Consumers should check the signature against the JWKS, plus `iss`, `aud` and `exp`. The JWKS is standard RFC 7517: `x5c` is only present for keys imported from a certificate, so libraries such as go-jose and go-oidc can parse it.
@@ -394,7 +559,16 @@ resp, err := client.Get("https://payments.example.com/v1/orders")
 client = oauth2.NewClient(ctx, src.OAuth2())
 ```
 
-A rejected login returns an `*awsjwt.LoginError` with the HTTP status. `Temporary()` reports whether a retry may help (429 and 5xx). Errors from resolving the AWS credentials wrap `awsjwt.ErrCredentials`. The SDK only obtains tokens; to verify them, use the JWKS with a JOSE library such as go-jose or go-oidc.
+**Kubernetes pods** log in with their [projected service account token](#kubernetes-workloads-cross-cluster) instead of AWS credentials. The file is read on every login, as the kubelet rotates it:
+
+```go
+src := awsjwt.NewTokenSource("https://auth.example.com",
+    awsjwt.WithAudience("payments-api"),
+    awsjwt.WithKubernetesTokenFile(awsjwt.DefaultKubernetesTokenFile), // /var/run/secrets/aws-auth-jwt/token
+)
+```
+
+A rejected login returns an `*awsjwt.LoginError` with the HTTP status. `Temporary()` reports whether a retry may help (429 and 5xx). Errors from resolving the AWS credentials or reading the service account token wrap `awsjwt.ErrCredentials`. The SDK only obtains tokens; to verify them, use the JWKS with a JOSE library such as go-jose or go-oidc.
 
 ### CLI
 
@@ -406,7 +580,7 @@ chmod +x aws_auth_jwt_client
 ./aws_auth_jwt_client --addr https://auth.example.com --role my-api --claims someclaim=ABC
 ```
 
-If the server sets `IAM_SERVER_ID`, pass the same value with `--iam-server-id` (or `AWS_AUTH_JWT_IAM_SERVER_ID`). Network errors and temporary server errors (429, 5xx) are retried twice.
+If the server sets `IAM_SERVER_ID`, pass the same value with `--iam-server-id` (or `AWS_AUTH_JWT_IAM_SERVER_ID`). In a Kubernetes pod, `--kubernetes-token-file /var/run/secrets/aws-auth-jwt/token` (or `AWS_AUTH_JWT_KUBERNETES_TOKEN_FILE`) logs in with the projected service account token instead. Network errors and temporary server errors (429, 5xx) are retried twice.
 
 The CLI is built on the [Go SDK](#go-sdk). Of the Vault client variables earlier versions read, only the TLS ones below are still honored; others such as `VAULT_SKIP_VERIFY` or `VAULT_CLIENT_TIMEOUT` are ignored.
 
@@ -490,9 +664,13 @@ services.AddSingleton(new TokenSource("https://auth.example.com", new TokenSourc
 services.AddHttpClient("my-api").AddAwsAuthJwt(sp => sp.GetRequiredService<TokenSource>());
 ```
 
+These libraries don't support the [Kubernetes login](#kubernetes-workloads-cross-cluster) yet. In a pod, use the Go SDK, the CLI or a plain HTTP request (see [`sdks/SPEC.md`](sdks/SPEC.md#kubernetes-login)).
+
 ### Other languages
 
 Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request (without sending it) and `PUT` the method, URL, body and headers to `/v1/auth/aws/login`. If the server sets `IAM_SERVER_ID`, add the `X-Vault-AWS-IAM-Server-ID` header **before** signing. See [`sdk/sign.go`](sdk/sign.go) (signing) and [`sdk/login.go`](sdk/login.go) (the login request) for a reference implementation, and [`sdks/SPEC.md`](sdks/SPEC.md) for the behaviour all SDKs share, including a signature test vector. Send the audience as both `audience` and `role`, so that policies and servers using either field work.
+
+The Kubernetes login needs no signing: `POST` (or `PUT`) `{"jwt": "<projected service account token>", "audience": "...", "role": "..."}` to `/v1/auth/kubernetes/login`, reading the token file on every login.
 
 ## Observability
 
@@ -508,6 +686,7 @@ Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request 
 | `aws_auth_jwt_signing_keys_created_total`         | counter   | Signing keys created by this instance |
 | `aws_auth_jwt_signing_keys_deleted_total`         | counter   | Retired signing keys deleted by this instance |
 | `aws_auth_jwt_key_rotation_leader`                | gauge     | `1` if this instance manages the signing keys |
+| `aws_auth_jwt_kubernetes_jwks_refresh_total`      | counter   | JWKS refreshes of trusted Kubernetes clusters, labelled `cluster` and `result` (`success` / `error`) |
 | `aws_auth_jwt_signing_keys_cache_age_seconds`     | gauge     | Seconds since the key cache was last confirmed against the API server. Alert well before `prePublish / 4`. |
 
 ## Local development
@@ -537,6 +716,7 @@ The end-to-end suite in [`e2e/`](e2e/) installs the chart into a [kind](https://
 
 - logins with IAM roles and users, OPA policies and claims (including `input.audience` and reserved claims the policy cannot override), and rejected, tampered or forged requests, with every token verified against the JWKS parsed by go-jose
 - the IAM server ID header binding (`jwt.iamServerId`)
+- the cross-cluster Kubernetes login: a second kind cluster with its own service account issuer (trusted via a static JWKS) and the server's own cluster (`inCluster`), pod-bound tokens, clusters with identical namespace and service account names, and rejected API server audiences and long-lived tokens
 - the key lifecycle with two replicas: bootstrap, pre-publishing, activation, the retention window, leader failover and cleanup
 - the migration from the last release image (pulled by digest), both with a cert-manager issued key (`helm upgrade` with unchanged values) and with key files mounted via `additionalVolumes`
 
@@ -547,7 +727,7 @@ It needs `docker`, `kind`, `kubectl`, `helm` and the git tags (`git fetch --tags
 | `E2E_KEEP_CLUSTER`  | `true` keeps the kind cluster after the run.                                                 |
 | `E2E_REUSE_CLUSTER` | `true` reuses an existing cluster. The test namespaces are deleted first, and the cluster is kept. |
 | `E2E_SKIP_BUILD`    | `true` skips rebuilding the server image, which must then exist locally.                     |
-| `E2E_CLUSTER_NAME`  | Name of the kind cluster (default `aws-auth-jwt-e2e`).                                       |
+| `E2E_CLUSTER_NAME`  | Name of the kind cluster (default `aws-auth-jwt-e2e`). The Kubernetes login test creates a second cluster `<name>-remote`. |
 | `E2E_LEGACY_REF`    | Release the migration test upgrades from (default `v0.10.3`).                                |
 
 On Ctrl-C, or shortly before the `go test` timeout, the suite prints diagnostics and deletes the cluster it created. In CI, the kind logs are uploaded as an artifact when the job fails.

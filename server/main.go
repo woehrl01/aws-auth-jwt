@@ -107,6 +107,11 @@ func startServer(ctx context.Context) {
 		validator: NewAccessValidator(),
 	}
 
+	var kubernetesLogin http.Handler
+	if settings.kubernetesAuthConfigFile != "" {
+		kubernetesLogin = newKubernetesLoginHandler(settings.kubernetesAuthConfigFile, keys, loginHandler.validator)
+	}
+
 	wellKnownHandler := &wellKnownHandler{
 		keys: keys,
 	}
@@ -115,6 +120,9 @@ func startServer(ctx context.Context) {
 
 	mux := http.NewServeMux()
 	mux.Handle("/v1/auth/aws/login", loginHandler)
+	if kubernetesLogin != nil {
+		mux.Handle("/v1/auth/kubernetes/login", kubernetesLogin)
+	}
 	mux.Handle("/.well-known/jwks.json", wellKnownHandler)
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.Handle("/healthz", healthcheck.Handler(healthcheck.WithTimeout(5*time.Second)))
@@ -141,6 +149,23 @@ func startServer(ctx context.Context) {
 	case <-time.After(providerStopTimeout):
 		log.Warn("Signing key management did not stop in time")
 	}
+}
+
+// newKubernetesLoginHandler sets up the Kubernetes login from the config file.
+func newKubernetesLoginHandler(configFile string, keys keyProvider, v validator) http.Handler {
+	cfg, err := loadKubernetesAuthConfig(configFile)
+	if err != nil {
+		log.Fatalf("Invalid Kubernetes auth config: %s", err)
+	}
+	verifier, err := newKubernetesVerifier(cfg)
+	if err != nil {
+		log.Fatalf("Invalid Kubernetes auth config %s: %s", configFile, err)
+	}
+	for _, c := range cfg.Clusters {
+		log.WithFields(log.Fields{"cluster": c.Name, "issuer": c.Issuer}).Info("Kubernetes login: trusting cluster")
+	}
+	log.Warn("Kubernetes login is enabled: make sure the policy checks input.auth_method, the same policy decides about AWS and Kubernetes logins")
+	return &kubernetesLoginHandler{keys: keys, verifier: verifier, validator: v}
 }
 
 func newHTTPServer(handler http.Handler) *http.Server {

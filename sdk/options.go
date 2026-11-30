@@ -21,14 +21,16 @@ const DefaultAudience = "generic"
 const defaultHTTPTimeout = 30 * time.Second
 
 type settings struct {
-	audience      string
-	claims        map[string]string
-	iamServerID   string
-	awsCfg        *aws.Config
-	creds         aws.CredentialsProvider
-	httpClient    *http.Client
-	refreshBefore time.Duration
-	now           func() time.Time
+	audience    string
+	claims      map[string]string
+	iamServerID string
+	// kubernetesTokenFile switches to the Kubernetes login.
+	kubernetesTokenFile string
+	awsCfg              *aws.Config
+	creds               aws.CredentialsProvider
+	httpClient          *http.Client
+	refreshBefore       time.Duration
+	now                 func() time.Time
 
 	// provider is resolved once from creds, awsCfg or the default config.
 	providerMu sync.Mutex
@@ -56,7 +58,7 @@ func WithAudience(aud string) Option {
 
 // WithClaims adds requested claims to the login request. The server's policy sees them
 // as input.requested.<name> and decides which ones end up in the token. Names starting
-// with "iam_" and the names "audience" and "role" are reserved.
+// with "iam_" and the names "audience", "role" and "jwt" are reserved.
 func WithClaims(claims map[string]string) Option {
 	return func(s *settings) {
 		s.claims = make(map[string]string, len(claims))
@@ -71,6 +73,21 @@ func WithClaims(claims map[string]string) Option {
 func WithIAMServerID(id string) Option {
 	return func(s *settings) { s.iamServerID = id }
 }
+
+// WithKubernetesTokenFile logs in with the Kubernetes service account token in path
+// instead of the AWS identity. The token must be a projected service account token
+// issued for the audience the server is configured with (not the default token
+// mounted for the API server). It is read on every login, since the kubelet rotates
+// it. AWS options are ignored.
+//
+// DefaultKubernetesTokenFile is the conventional path for such a token.
+func WithKubernetesTokenFile(path string) Option {
+	return func(s *settings) { s.kubernetesTokenFile = path }
+}
+
+// DefaultKubernetesTokenFile is where the Helm chart's examples and the README mount
+// the projected service account token for aws-auth-jwt.
+const DefaultKubernetesTokenFile = "/var/run/secrets/aws-auth-jwt/token"
 
 // WithAWSConfig uses the credentials of cfg instead of loading the default AWS config.
 // The config's region does not matter: the request is always signed for the global STS

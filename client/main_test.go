@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -175,5 +176,36 @@ func TestRetryable(t *testing.T) {
 		if got := retryable(err); got != want {
 			t.Errorf("retryable(%v) = %v, want %v", err, got, want)
 		}
+	}
+}
+
+func TestDoLoginKubernetesTokenFile(t *testing.T) {
+	file := t.TempDir() + "/token"
+	if err := os.WriteFile(file, []byte("sa-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_AUTH_JWT_KUBERNETES_TOKEN_FILE", file)
+
+	var gotPath string
+	var gotBody map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_, _ = w.Write([]byte(`{"auth":{"client_token":"jwt"}}`))
+	}))
+	defer server.Close()
+
+	config, err := loadConfig([]string{"--addr", server.URL, "--role", "my-api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.KubernetesTokenFile != file {
+		t.Fatalf("token file from env not used: %q", config.KubernetesTokenFile)
+	}
+	if _, err := doLogin(context.Background(), config); err != nil {
+		t.Fatalf("doLogin failed: %v", err)
+	}
+	if gotPath != "/v1/auth/kubernetes/login" || gotBody["jwt"] != "sa-token" || gotBody["audience"] != "my-api" {
+		t.Errorf("unexpected request %s: %v", gotPath, gotBody)
 	}
 }

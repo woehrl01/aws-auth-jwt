@@ -24,6 +24,9 @@ type Settings struct {
 	// not ready, so that load balancers stop routing to it before it closes.
 	shutdownDelay time.Duration
 	keyRotation   keyRotationSettings
+	// kubernetesAuthConfigFile, if set, enables the Kubernetes login with the trusted
+	// clusters configured in this file.
+	kubernetesAuthConfigFile string
 }
 
 // keyRotationSettings configures the Kubernetes based signing key rotation.
@@ -118,6 +121,7 @@ func initSettings() {
 	}
 
 	settings.iamServerID = os.Getenv("IAM_SERVER_ID")
+	settings.kubernetesAuthConfigFile = os.Getenv("KUBERNETES_AUTH_CONFIG_FILE")
 
 	parseDurationEnv("SHUTDOWN_DELAY", &settings.shutdownDelay)
 	if settings.shutdownDelay < 0 {

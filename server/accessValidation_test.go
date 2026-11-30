@@ -192,7 +192,7 @@ func TestAccessValidatior_HasAccess(t *testing.T) {
 				AccountId: "123456789012",
 				UserId:    "AIDAJQABLZS4A3QDU576Q",
 			}
-			result := v.HasAccess(requestData, tc.audience, upstreamResponse)
+			result := v.HasAccess(requestData, tc.audience, awsIdentity(upstreamResponse))
 			if result.Allowed != tc.expectedResult {
 				t.Errorf("Unexpected result: %v", result)
 			}
@@ -212,11 +212,11 @@ func TestDefaultPolicyDeniesEverything(t *testing.T) {
 	captureLogs(t)
 
 	v := NewAccessValidatorFromDefault()
-	result := v.HasAccess(map[string]interface{}{"role": "generic"}, "generic", &UpstreamResponseSuccess{
+	result := v.HasAccess(map[string]interface{}{"role": "generic"}, "generic", awsIdentity(&UpstreamResponseSuccess{
 		RoleArn:   "arn:aws:iam::123456789012:role/role-name",
 		AccountId: "123456789012",
 		UserId:    "AIDAJQABLZS4A3QDU576Q",
-	})
+	}))
 	if result.Allowed {
 		t.Errorf("default policy must deny")
 	}
