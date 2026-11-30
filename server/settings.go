@@ -28,7 +28,15 @@ type Settings struct {
 	// allowPermissivePolicy lets the server start with a policy that allows any
 	// identity, see checkPolicyNotPermissive.
 	allowPermissivePolicy bool
+	// metricsPort is the port of the separate listener serving /metrics, so that
+	// metrics aren't reachable where the login and discovery endpoints are exposed.
+	metricsPort int
 }
+
+const (
+	serverPort         = 8081
+	defaultMetricsPort = 9090
+)
 
 // keyRotationSettings configures the Kubernetes based signing key rotation.
 type keyRotationSettings struct {
@@ -133,6 +141,15 @@ func initSettings() {
 		settings.kubernetesAuth.audience = a
 	}
 	parseDurationEnv("KUBERNETES_AUTH_MAX_TOKEN_TTL", &settings.kubernetesAuth.maxTokenTTL)
+
+	settings.metricsPort = defaultMetricsPort
+	if v := os.Getenv("METRICS_PORT"); v != "" {
+		port, err := strconv.Atoi(v)
+		if err != nil || port < 1 || port > 65535 || port == serverPort {
+			log.Fatalf("METRICS_PORT must be a port number other than %d, got %q", serverPort, v)
+		}
+		settings.metricsPort = port
+	}
 
 	parseDurationEnv("SHUTDOWN_DELAY", &settings.shutdownDelay)
 	if settings.shutdownDelay < 0 {

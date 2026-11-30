@@ -44,6 +44,14 @@ service:
   type: ClusterIP
   port: 8081
 
+# Prometheus metrics are served on their own port, not on the service port above, so
+# exposing the server (e.g. for OIDC discovery) doesn't expose them. A separate ClusterIP
+# service "<fullname>-metrics" points at it.
+metrics:
+  port: 9090
+  service:
+    enabled: true
+
 resources:
   {}
   # We usually recommend not to specify default resources and to leave this as a conscious

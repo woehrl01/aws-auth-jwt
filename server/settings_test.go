@@ -39,6 +39,7 @@ func TestInitSettingsServerOptions(t *testing.T) {
 	t.Setenv("IAM_SERVER_ID", "my-server")
 	t.Setenv("SHUTDOWN_DELAY", "7s")
 	t.Setenv("TOKEN_EXPIRATION_HOURS", "3")
+	t.Setenv("METRICS_PORT", "9102")
 	t.Cleanup(func() { initSettings() })
 	initSettings()
 
@@ -51,13 +52,19 @@ func TestInitSettingsServerOptions(t *testing.T) {
 	if settings.tokenExpirationDuration != 3*time.Hour {
 		t.Errorf("unexpected tokenExpirationDuration: %s", settings.tokenExpirationDuration)
 	}
+	if settings.metricsPort != 9102 {
+		t.Errorf("unexpected metricsPort: %d", settings.metricsPort)
+	}
 }
 
 func TestInitSettingsDefaults(t *testing.T) {
-	for _, env := range []string{"IAM_SERVER_ID", "SHUTDOWN_DELAY", "TOKEN_EXPIRATION_HOURS", "TOKEN_EXPIRATION_DURATION"} {
+	for _, env := range []string{"IAM_SERVER_ID", "SHUTDOWN_DELAY", "TOKEN_EXPIRATION_HOURS", "TOKEN_EXPIRATION_DURATION", "METRICS_PORT"} {
 		t.Setenv(env, "")
 	}
 	initSettings()
+	if settings.metricsPort != defaultMetricsPort {
+		t.Errorf("unexpected default metricsPort: %d", settings.metricsPort)
+	}
 	if settings.iamServerID != "" || settings.shutdownDelay != 5*time.Second || settings.tokenExpirationDuration != time.Hour {
 		t.Errorf("unexpected defaults: %q %s %s", settings.iamServerID, settings.shutdownDelay, settings.tokenExpirationDuration)
 	}
