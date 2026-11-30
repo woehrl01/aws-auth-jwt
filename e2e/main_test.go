@@ -12,8 +12,8 @@
 //
 // TestMain creates the cluster, deploys floci, provisions IAM identities and
 // installs a fresh release that most tests talk to. The key rotation,
-// migration and IAM server ID tests install their own releases in separate
-// namespaces.
+// migration, IAM server ID, Kubernetes login and permissive policy tests
+// install their own releases in separate namespaces.
 //
 // Requirements: docker, kind, kubectl, helm and git (with tags) on PATH.
 //
@@ -56,8 +56,13 @@ const (
 	fileImportNamespace = "aws-auth-jwt-file-import"
 	serverIDNamespace   = "aws-auth-jwt-server-id"
 	kubernetesNamespace = "aws-auth-jwt-kubernetes"
+	permissiveNamespace = "aws-auth-jwt-permissive"
 	// releaseName contains the chart name, so it is also the chart's fullname in every namespace.
 	releaseName = "aws-auth-jwt"
+
+	// apiPort serves login, JWKS, discovery and the probes; metricsPort only /metrics.
+	apiPort     = 8081
+	metricsPort = 9090
 
 	serverImageRepo    = "aws-auth-jwt"
 	serverImageTag     = "e2e"
@@ -70,7 +75,9 @@ const (
 	// legacyImageDigest pins the multi-arch index of the default legacy release.
 	legacyImageDigest = "sha256:1e09a527e07298c7c28dcb06457712cd6e46bf5835b1256336ce715959cee844"
 
-	issuer    = "e2e-issuer"
+	// issuer is an https URL, so the releases serve an OIDC discovery document. It
+	// needn't resolve: the document is built from the configured value.
+	issuer    = "https://e2e-issuer.example.com"
 	awsRegion = "us-east-1"
 	tokenTTL  = 15 * time.Minute
 
@@ -88,7 +95,7 @@ const (
 
 // testNamespaces are owned by the suite. They are deleted before the run when
 // a cluster is reused.
-var testNamespaces = []string{appNamespace, flociNamespace, rotationNamespace, migrationNamespace, fileImportNamespace, serverIDNamespace, kubernetesNamespace}
+var testNamespaces = []string{appNamespace, flociNamespace, rotationNamespace, migrationNamespace, fileImportNamespace, serverIDNamespace, kubernetesNamespace, permissiveNamespace}
 
 // policy is the OPA policy deployed with every release. It is valid for the
 // current and the legacy server; input.audience is undefined on the latter.
@@ -152,8 +159,9 @@ var (
 	// stsCA is the PEM encoded CA that issued the certificate of the STS proxy.
 	stsCA []byte
 
-	// app is the port-forwarded fresh install in appNamespace.
-	app target
+	// app is the port-forwarded fresh install in appNamespace, appMetrics its
+	// metrics Service.
+	app, appMetrics target
 )
 
 // Identities provisioned in floci by TestMain.
@@ -247,13 +255,20 @@ func run(m *testing.M) int {
 		return fail(err)
 	}
 	// Not bound to the setup deadline: the forward must outlive it while the tests run.
-	addr, stopApp, err := k.portForward(context.Background(), appNamespace, "svc/"+releaseName, 8081)
+	addr, stopApp, err := k.portForward(context.Background(), appNamespace, "svc/"+releaseName, apiPort)
 	if err != nil {
 		k.diagnostics(appNamespace)
 		return fail(err)
 	}
 	defer stopApp()
 	app = target{url: "http://" + addr}
+	metricsAddr, stopMetrics, err := k.portForward(context.Background(), appNamespace, "svc/"+releaseName+"-metrics", metricsPort)
+	if err != nil {
+		k.diagnostics(appNamespace)
+		return fail(err)
+	}
+	defer stopMetrics()
+	appMetrics = target{url: "http://" + metricsAddr}
 	if err := waitForHTTP(ctx, app.url+"/readyz"); err != nil {
 		k.diagnostics(appNamespace, flociNamespace, "kube-system")
 		return fail(err)

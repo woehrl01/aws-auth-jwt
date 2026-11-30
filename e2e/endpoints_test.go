@@ -3,7 +3,9 @@
 package e2e
 
 import (
+	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,27 +14,30 @@ import (
 func TestEndpoints(t *testing.T) {
 	tests := []struct {
 		name         string
+		target       *target
 		method       string
 		path         string
 		wantStatus   int
 		wantContains []string
 	}{
-		{name: "healthz", method: http.MethodGet, path: "/healthz", wantStatus: http.StatusOK},
-		{name: "readyz", method: http.MethodGet, path: "/readyz", wantStatus: http.StatusOK},
-		{name: "jwks", method: http.MethodGet, path: "/.well-known/jwks.json", wantStatus: http.StatusOK, wantContains: []string{`"alg":"RS256"`, `"kty":"RSA"`}},
-		{name: "jwks rejects POST", method: http.MethodPost, path: "/.well-known/jwks.json", wantStatus: http.StatusNotFound},
-		// The e2e issuer is not an https URL, so there is no discovery document.
-		{name: "discovery without https issuer", method: http.MethodGet, path: "/.well-known/openid-configuration", wantStatus: http.StatusNotFound},
+		{name: "healthz", target: &app, method: http.MethodGet, path: "/healthz", wantStatus: http.StatusOK},
+		{name: "readyz", target: &app, method: http.MethodGet, path: "/readyz", wantStatus: http.StatusOK},
+		{name: "jwks", target: &app, method: http.MethodGet, path: "/.well-known/jwks.json", wantStatus: http.StatusOK, wantContains: []string{`"alg":"RS256"`, `"kty":"RSA"`}},
+		{name: "jwks rejects POST", target: &app, method: http.MethodPost, path: "/.well-known/jwks.json", wantStatus: http.StatusNotFound},
+		{name: "discovery rejects POST", target: &app, method: http.MethodPost, path: "/.well-known/openid-configuration", wantStatus: http.StatusNotFound},
 		{
-			name: "metrics", method: http.MethodGet, path: "/metrics", wantStatus: http.StatusOK,
+			name: "metrics", target: &appMetrics, method: http.MethodGet, path: "/metrics", wantStatus: http.StatusOK,
 			wantContains: []string{"aws_auth_jwt_login_requests_total", "aws_auth_jwt_failed_login_total", "aws_auth_jwt_jwks_total", "aws_auth_jwt_signing_keys 1", "aws_auth_jwt_key_rotation_leader 1"},
 		},
-		{name: "unknown path", method: http.MethodGet, path: "/does-not-exist", wantStatus: http.StatusNotFound},
+		// metrics have their own listener, so exposing the API doesn't expose them
+		{name: "no metrics on the API port", target: &app, method: http.MethodGet, path: "/metrics", wantStatus: http.StatusNotFound},
+		{name: "only metrics on the metrics port", target: &appMetrics, method: http.MethodGet, path: "/.well-known/jwks.json", wantStatus: http.StatusNotFound},
+		{name: "unknown path", target: &app, method: http.MethodGet, path: "/does-not-exist", wantStatus: http.StatusNotFound},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resp := app.do(t, tt.method, tt.path, "", nil)
+			resp := tt.target.do(t, tt.method, tt.path, "", nil)
 			if resp.status != tt.wantStatus {
 				t.Fatalf("status = %d, want %d, body: %s", resp.status, tt.wantStatus, resp.body)
 			}
@@ -42,6 +47,50 @@ func TestEndpoints(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestOIDCDiscovery checks the discovery document of the main release, whose
+// issuer is an https URL. It is built from the configured issuer, so it does not
+// matter that the issuer is not the address the test reaches the server at.
+func TestOIDCDiscovery(t *testing.T) {
+	resp := app.do(t, http.MethodGet, "/.well-known/openid-configuration", "", nil)
+	if resp.status != http.StatusOK {
+		t.Fatalf("status = %d, want %d, body: %s", resp.status, http.StatusOK, resp.body)
+	}
+	var doc struct {
+		Issuer        string   `json:"issuer"`
+		JWKSURI       string   `json:"jwks_uri"`
+		ResponseTypes []string `json:"response_types_supported"`
+		SubjectTypes  []string `json:"subject_types_supported"`
+		SigningAlgs   []string `json:"id_token_signing_alg_values_supported"`
+	}
+	if err := json.Unmarshal(resp.body, &doc); err != nil {
+		t.Fatalf("decode discovery document: %v: %s", err, resp.body)
+	}
+	if doc.Issuer != issuer {
+		t.Errorf("issuer = %q, want %q", doc.Issuer, issuer)
+	}
+	if want := issuer + "/.well-known/jwks.json"; doc.JWKSURI != want {
+		t.Errorf("jwks_uri = %q, want %q", doc.JWKSURI, want)
+	}
+	if !slices.Equal(doc.SigningAlgs, []string{"RS256"}) {
+		t.Errorf("id_token_signing_alg_values_supported = %v, want [RS256]", doc.SigningAlgs)
+	}
+	if !slices.Equal(doc.ResponseTypes, []string{"id_token"}) || !slices.Equal(doc.SubjectTypes, []string{"public"}) {
+		t.Errorf("response_types_supported = %v, subject_types_supported = %v, want [id_token], [public]", doc.ResponseTypes, doc.SubjectTypes)
+	}
+	// the issued tokens carry the same issuer
+	claims, _ := app.jwks(t).mustVerify(t, app.issueToken(t, developerCreds))
+	if claims["iss"] != doc.Issuer {
+		t.Errorf("token iss = %v, want %q", claims["iss"], doc.Issuer)
+	}
+}
+
+// TestHelmTest runs the chart's test hook against the main release.
+func TestHelmTest(t *testing.T) {
+	if err := k.run(suiteCtx, "helm", "test", releaseName, "--namespace", appNamespace, "--timeout", "120s"); err != nil {
+		t.Fatal(err)
 	}
 }
 

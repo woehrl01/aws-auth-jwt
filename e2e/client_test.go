@@ -214,6 +214,11 @@ func (s jwks) has(kid string) bool {
 
 // verify validates the JWT signature against the key set and returns its claims and key id.
 func (s jwks) verify(token string) (jwt.MapClaims, string, error) {
+	return s.verifyIssuer(token, issuer)
+}
+
+// verifyIssuer is verify for a release with another issuer than the suite's.
+func (s jwks) verifyIssuer(token, iss string) (jwt.MapClaims, string, error) {
 	claims := jwt.MapClaims{}
 	var kid string
 	_, err := jwt.ParseWithClaims(token, claims, func(tok *jwt.Token) (any, error) {
@@ -223,7 +228,7 @@ func (s jwks) verify(token string) (jwt.MapClaims, string, error) {
 			return nil, fmt.Errorf("kid %q found %d times in JWKS %v", kid, len(keys), s.kids())
 		}
 		return keys[0].Key, nil
-	}, jwt.WithValidMethods([]string{"RS256"}), jwt.WithIssuer(issuer), jwt.WithExpirationRequired(), jwt.WithIssuedAt())
+	}, jwt.WithValidMethods([]string{"RS256"}), jwt.WithIssuer(iss), jwt.WithExpirationRequired(), jwt.WithIssuedAt())
 	return claims, kid, err
 }
 
