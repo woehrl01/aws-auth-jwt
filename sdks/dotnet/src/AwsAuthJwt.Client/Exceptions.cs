@@ -95,7 +95,8 @@ public sealed class LoginException : AwsAuthJwtException
 }
 
 /// <summary>
-/// The caller's AWS credentials could not be resolved, before the server was contacted. The cause is
+/// The caller's AWS credentials (or the Kubernetes service account token of
+/// <see cref="LoginOptions.KubernetesTokenFile"/>) could not be resolved, before the server was contacted. The cause is
 /// the <see cref="Exception.InnerException"/>. Retrying rarely helps: the AWS credential providers
 /// already retry transient failures themselves.
 /// </summary>
@@ -113,5 +114,14 @@ public sealed class CredentialsException : AwsAuthJwtException
     {
     }
 
+    private CredentialsException(string message, Exception? innerException, bool _)
+        : base(message, innerException)
+    {
+    }
+
     private const string Prefix = "aws-auth-jwt: no usable AWS credentials";
+
+    /// <summary>The Kubernetes service account token could not be read.</summary>
+    internal static CredentialsException Kubernetes(string detail, Exception? innerException) =>
+        new("aws-auth-jwt: no usable credentials: " + detail, innerException, false);
 }

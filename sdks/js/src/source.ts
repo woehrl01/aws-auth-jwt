@@ -1,7 +1,7 @@
 import type { AwsCredentialIdentityProvider } from "@smithy/types";
 import { abortable } from "./abort.js";
 import { credentialProvider, doLogin, type Fetch, type LoginOptions } from "./login.js";
-import type { Token } from "./token.js";
+import { parseIssuedAt, type Token } from "./token.js";
 
 /** How long a token without exp is used. */
 const NO_EXPIRY_LIFETIME_MS = 5 * 60_000;
@@ -25,7 +25,8 @@ export interface TokenSourceOptions extends LoginOptions {
 
 /**
  * Returns a cached token and gets a new one shortly before it expires. Concurrent callers
- * share a single login.
+ * share a single login. While the cached token is still valid, only the caller that started
+ * a refresh waits for it; the others get the cached token.
  *
  * If getting a new token fails while the cached one is still valid, the cached token is
  * returned and the login is retried at most every 5 seconds. Without a valid token, the
@@ -69,6 +70,8 @@ export class TokenSource {
       }
 
       if (this.#inflight) {
+        // only the caller that started the refresh waits for it
+        if (valid) return this.#token!;
         // the outcome is in the cache; if the login was aborted by its caller, this
         // caller starts a new one (#refresh never rejects)
         await abortable(this.#inflight, signal);
@@ -123,7 +126,10 @@ export class TokenSource {
 
     const now = this.#now();
     if (tok) {
-      const expiresAt = tok.expiry ? tok.expiry.getTime() : now + NO_EXPIRY_LIFETIME_MS;
+      // the server sets iat to its own time: if the local clock is behind, the token
+      // expires earlier on it than exp says. A local clock ahead only refreshes early.
+      const skew = (parseIssuedAt(tok.value)?.getTime() ?? now) - now;
+      const expiresAt = tok.expiry ? tok.expiry.getTime() - Math.max(skew, 0) : now + NO_EXPIRY_LIFETIME_MS;
       if (now >= expiresAt) {
         err = new Error("aws-auth-jwt: server issued an already expired token");
       } else {

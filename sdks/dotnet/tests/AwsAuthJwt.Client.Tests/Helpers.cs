@@ -108,13 +108,20 @@ internal static class Fake
         TimeProvider = time,
     };
 
-    /// <summary>An unsigned JWT with the given exp (omitted if null) and a marker claim, so tokens of consecutive logins differ.</summary>
-    public static string Jwt(DateTimeOffset? exp, long n)
+    /// <summary>
+    /// An unsigned JWT with the given exp (omitted if null) and a marker claim, so tokens of consecutive logins differ.
+    /// <paramref name="iat"/> is added as is (a <see cref="DateTimeOffset"/> as Unix seconds) if not null.
+    /// </summary>
+    public static string Jwt(DateTimeOffset? exp, long n, object? iat = null)
     {
         var claims = new Dictionary<string, object> { ["n"] = n };
         if (exp is not null)
         {
             claims["exp"] = exp.Value.ToUnixTimeSeconds();
+        }
+        if (iat is not null)
+        {
+            claims["iat"] = iat is DateTimeOffset t ? t.ToUnixTimeSeconds() : iat;
         }
         return "eyJhbGciOiJub25lIn0." + Base64Url(JsonSerializer.Serialize(claims)) + ".c2ln";
     }

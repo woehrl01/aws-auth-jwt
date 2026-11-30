@@ -72,6 +72,7 @@ public class LoginTests
     [Theory]
     [InlineData("role")]
     [InlineData("audience")]
+    [InlineData("jwt")]
     [InlineData("iam_request_url")]
     [InlineData("iam_x")]
     [InlineData("")]

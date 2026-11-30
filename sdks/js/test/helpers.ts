@@ -15,12 +15,13 @@ function b64url(s: string): string {
 }
 
 /**
- * An unsigned JWT with the given exp in ms (omitted if null) and a marker claim, so
- * tokens of consecutive logins differ.
+ * An unsigned JWT with the given exp in ms (omitted if null), iat in ms (omitted if not
+ * given) and a marker claim, so tokens of consecutive logins differ.
  */
-export function fakeJWT(expMs: number | null, n: number): string {
+export function fakeJWT(expMs: number | null, n: number, iatMs?: number): string {
   const claims: Record<string, unknown> = { n };
   if (expMs !== null) claims.exp = Math.floor(expMs / 1000);
+  if (iatMs !== undefined) claims.iat = Math.floor(iatMs / 1000);
   return "eyJhbGciOiJub25lIn0." + b64url(JSON.stringify(claims)) + ".c2ln";
 }
 
@@ -82,6 +83,14 @@ export function tokenResponse(token: string): Response {
 /** Issues tokens living for lifetimeMs from now(), or without exp if lifetimeMs is 0. */
 export function issue(now: () => number, lifetimeMs: number): Handler {
   return (_req, n) => tokenResponse(fakeJWT(lifetimeMs !== 0 ? now() + lifetimeMs : null, n));
+}
+
+/**
+ * Issues tokens like a server whose clock is skewMs ahead of now(): iat is the server's
+ * time, exp lifetimeMs after it.
+ */
+export function issueSkewed(now: () => number, skewMs: number, lifetimeMs: number): Handler {
+  return (_req, n) => tokenResponse(fakeJWT(now() + skewMs + lifetimeMs, n, now() + skewMs));
 }
 
 export function fail(status: number, body: string): Handler {

@@ -8,9 +8,9 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// kubernetesLoginHandler serves /v1/auth/kubernetes/login. The request has the shape
-// of the Vault Kubernetes auth login: {"jwt": "<service account token>", "role": "..."},
-// with "audience" and the other fields handled like for the AWS login.
+// kubernetesLoginHandler serves /v1/auth/kubernetes/login. The request is
+// {"jwt": "<service account token>", "role": "..."}, with "audience" and the other
+// fields handled like for the AWS login.
 //
 // The policy decides in two phases: precheck sees the token's unverified issuer,
 // namespace and service account and decides whether the server may fetch the

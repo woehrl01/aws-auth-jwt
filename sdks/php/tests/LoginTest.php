@@ -97,7 +97,7 @@ final class LoginTest extends TestCase
     public function testReservedClaims(): void
     {
         $http = new FakeHttpClient(static fn () => FakeHttpClient::tokenResponse('x'));
-        foreach (['role', 'audience', 'iam_request_url', ''] as $name) {
+        foreach (['role', 'audience', 'jwt', 'iam_request_url', ''] as $name) {
             try {
                 Client::login(self::ADDR, self::options($http, claims: [$name => 'x']));
                 self::fail(sprintf('claim "%s": expected an exception', $name));
@@ -323,6 +323,21 @@ final class LoginTest extends TestCase
         }
     }
 
+    public function testParseIssuedAt(): void
+    {
+        self::assertSame(1767320000, Token::parseIssuedAt(FakeHttpClient::fakeJwt(1767323045, 1, 1767320000))?->getTimestamp());
+        self::assertSame('1767320000.500000', Token::parseIssuedAt(FakeHttpClient::fakeJwt(null, 1, 1767320000.5))?->format('U.u'));
+        $invalid = [
+            FakeHttpClient::fakeJwt(1767323045, 1),
+            FakeHttpClient::fakeJwt(1767323045, 1, 0),
+            FakeHttpClient::fakeJwt(1767323045, 1, 1e300),
+            'a.' . rtrim(base64_encode('{"iat":"1767320000"}'), '=') . '.c',
+        ];
+        foreach ($invalid as $jwt) {
+            self::assertNull(Token::parseIssuedAt($jwt), $jwt);
+        }
+    }
+
     public function testTokenIsValid(): void
     {
         $now = new \DateTimeImmutable('2026-01-01T00:00:00Z');
@@ -330,6 +345,24 @@ final class LoginTest extends TestCase
         self::assertFalse((new Token(''))->isValid($now));
         self::assertTrue((new Token('t', $now->modify('+1 second')))->isValid($now));
         self::assertFalse((new Token('t', $now))->isValid($now));
+    }
+
+    public function testTokenDebugOutputIsRedacted(): void
+    {
+        $secret = 'eyJhbGciOiJub25lIn0.c2VjcmV0.c2ln';
+        $token = new Token($secret, new \DateTimeImmutable('2026-01-02T03:04:05Z'));
+
+        ob_start();
+        var_dump($token);
+        var_dump(['nested' => $token]);
+        $dump = (string) ob_get_clean();
+        foreach ([$dump, print_r($token, true), print_r([$token], true)] as $out) {
+            self::assertStringNotContainsString($secret, $out);
+            self::assertStringNotContainsString('c2VjcmV0', $out);
+            self::assertStringContainsString('REDACTED', $out);
+        }
+        self::assertStringContainsString('2026-01-02T03:04:05', print_r($token, true));
+        self::assertSame($secret, $token->value, 'the raw value must stay accessible');
     }
 
     public function testDefaultHttpClientIsUsedWithoutOne(): void
@@ -397,36 +430,147 @@ final class LoginTest extends TestCase
         self::assertTrue($closed, 'the body must be closed');
     }
 
-    /** @return iterable<string, array{int, string}> */
-    public static function redirectProvider(): iterable
+    /** @return iterable<string, array{int}> */
+    public static function resendStatusProvider(): iterable
     {
-        yield '307 https to http' => [307, 'http://auth.example.com/v1/auth/aws/login'];
-        yield '308 https to http' => [308, 'http://auth.example.com/v1/auth/aws/login'];
-        yield '302 https to http' => [302, 'http://auth.example.com/v1/auth/aws/login'];
-        yield '307 same origin' => [307, 'https://auth.example.com/other'];
+        yield '307' => [307];
+        yield '308' => [308];
+    }
+
+    #[DataProvider('resendStatusProvider')]
+    public function testResendsLoginRequestOn307And308(int $status): void
+    {
+        $http = new FakeHttpClient(static fn (RequestInterface $r, int $n): ResponseInterface => match ($n) {
+            1 => new Response($status, ['Location' => '/moved']), // relative
+            2 => new Response($status, ['Location' => 'https://auth2.example.com/v2']), // another origin
+            default => FakeHttpClient::tokenResponse('a.b.c'),
+        });
+
+        self::assertSame('a.b.c', Client::login(self::ADDR, self::options($http))->value);
+
+        self::assertSame(
+            ['https://auth.example.com/v1/auth/aws/login', 'https://auth.example.com/moved', 'https://auth2.example.com/v2'],
+            array_map(static fn (RequestInterface $r): string => (string) $r->getUri(), $http->requests),
+        );
+        $first = $http->requests[0];
+        foreach ($http->requests as $request) {
+            self::assertSame('PUT', $request->getMethod());
+            self::assertSame('application/json', $request->getHeaderLine('Content-Type'));
+            self::assertSame('application/json', $request->getHeaderLine('Accept'));
+            self::assertSame((string) $first->getBody(), (string) $request->getBody());
+        }
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function getStatusProvider(): iterable
+    {
+        yield '301' => [301];
+        yield '302' => [302];
+        yield '303' => [303];
+    }
+
+    #[DataProvider('getStatusProvider')]
+    public function testContinuesWithGetWithoutBodyOn301To303(int $status): void
+    {
+        $http = new FakeHttpClient(static fn (RequestInterface $r, int $n): ResponseInterface => $n === 1
+            ? new Response($status, ['Location' => 'https://auth.example.com/elsewhere'])
+            : FakeHttpClient::tokenResponse('a.b.c'));
+
+        Client::login(self::ADDR, self::options($http));
+
+        self::assertCount(2, $http->requests);
+        $second = $http->requests[1];
+        self::assertSame('GET', $second->getMethod());
+        self::assertSame('/elsewhere', $second->getUri()->getPath());
+        self::assertFalse($second->hasHeader('Content-Type'));
+        self::assertSame('', (string) $second->getBody());
+    }
+
+    /** @return iterable<string, array{int}> */
+    public static function redirectStatusProvider(): iterable
+    {
+        yield from self::getStatusProvider();
+        yield from self::resendStatusProvider();
+    }
+
+    /** The signed, replayable login request is never resent in plain text. */
+    #[DataProvider('redirectStatusProvider')]
+    public function testRefusesRedirectFromHttpsToHttp(int $status): void
+    {
+        $http = new FakeHttpClient(static fn (): ResponseInterface => new Response($status, [
+            'Location' => 'http://auth.example.com/v1/auth/aws/login',
+        ]));
+        try {
+            Client::login(self::ADDR, self::options($http));
+            self::fail('expected an exception');
+        } catch (RuntimeException $e) {
+            self::assertNotInstanceOf(LoginException::class, $e);
+            self::assertSame('aws-auth-jwt: login: refusing to follow redirect from https to http', $e->getMessage());
+        }
+        self::assertCount(1, $http->requests);
+    }
+
+    public function testFollowsHttpToHttpsRedirect(): void
+    {
+        $http = new FakeHttpClient(static fn (RequestInterface $r, int $n): ResponseInterface => $n === 1
+            ? new Response(308, ['Location' => 'https://auth.example.com/v1/auth/aws/login'])
+            : FakeHttpClient::tokenResponse('a.b.c'));
+        self::assertSame('a.b.c', Client::login('http://auth.example.com', self::options($http))->value);
+        self::assertSame('https', $http->requests[1]->getUri()->getScheme());
+    }
+
+    public function testStopsAfter10Redirects(): void
+    {
+        $http = new FakeHttpClient(static fn (): ResponseInterface => new Response(307, ['Location' => '/again']));
+        try {
+            Client::login(self::ADDR, self::options($http));
+            self::fail('expected an exception');
+        } catch (RuntimeException $e) {
+            self::assertSame('aws-auth-jwt: login: stopped after 10 redirects', $e->getMessage());
+        }
+        self::assertSame(10, $http->logins());
+    }
+
+    public function testReturnsRedirectWithoutLocationAsIs(): void
+    {
+        $http = new FakeHttpClient(static fn (): ResponseInterface => new Response(302, [], 'moved'));
+        try {
+            Client::login(self::ADDR, self::options($http));
+            self::fail('expected a LoginException');
+        } catch (LoginException $e) {
+            self::assertSame(302, $e->statusCode);
+            self::assertSame('moved', $e->responseMessage);
+        }
+        self::assertCount(1, $http->requests);
     }
 
     /**
-     * Pins that the default client (Guzzle via PSR-18 sendRequest(), which disables
-     * allow_redirects) never follows a redirect, so the signed login request is never resent
-     * in plain text. The stack includes Guzzle's redirect middleware, as in production.
+     * The default client (Guzzle via PSR-18 sendRequest(), which disables allow_redirects)
+     * does not follow redirects itself, so the SDK's own checks apply. The stack includes
+     * Guzzle's redirect middleware, as in production.
      */
-    #[DataProvider('redirectProvider')]
-    public function testDefaultHttpClientDoesNotFollowRedirects(int $status, string $location): void
+    public function testDefaultHttpClientRedirects(): void
     {
         $mock = new MockHandler([
-            new Response($status, ['Location' => $location]),
+            new Response(307, ['Location' => 'https://auth.example.com/other']),
+            FakeHttpClient::tokenResponse('tok'),
+            new Response(307, ['Location' => 'http://auth.example.com/other']),
             FakeHttpClient::tokenResponse('tok'),
         ]);
         $client = new GuzzleClient(Login::defaultHttpClientConfig() + ['handler' => HandlerStack::create($mock)]);
+        $options = new LoginOptions(credentials: new Credentials('a', 'b'), httpClient: $client);
+
+        self::assertSame('tok', Client::login(self::ADDR, $options)->value);
+        self::assertSame('/other', $mock->getLastRequest()?->getUri()->getPath());
+        self::assertSame('PUT', $mock->getLastRequest()->getMethod());
 
         try {
-            Client::login(self::ADDR, new LoginOptions(credentials: new Credentials('a', 'b'), httpClient: $client));
-            self::fail('expected a LoginException');
-        } catch (LoginException $e) {
-            self::assertSame($status, $e->statusCode);
+            Client::login(self::ADDR, $options);
+            self::fail('expected an exception');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('refusing to follow redirect from https to http', $e->getMessage());
         }
-        self::assertCount(1, $mock, 'the redirect must not be followed');
+        self::assertCount(1, $mock, 'the redirect to http must not be followed');
         self::assertSame('https', $mock->getLastRequest()?->getUri()->getScheme());
     }
 

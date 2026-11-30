@@ -271,13 +271,21 @@ func validateLoginIamRequestBody(body string) error {
 }
 
 func validateAllowedSTSHeaders(headers http.Header) error {
-	for k := range headers {
+	// A signed request has exactly one Authorization header. More than one would let the
+	// SignedHeaders check below read a value that isn't the signature STS verifies.
+	if len(headers.Values("Authorization")) > 1 {
+		return errors.New("multiple Authorization headers")
+	}
+	for k, v := range headers {
 		h := textproto.CanonicalMIMEHeaderKey(k)
 		if h == "X-Amz-Signedheaders" {
 			h = amzSignedHeaders
 		}
 		if strings.HasPrefix(h, amzHeaderPrefix) && !slices.Contains(allowedSTSRequestHeaders, h) {
 			return errors.New("invalid request header: " + k)
+		}
+		if strings.HasPrefix(h, amzHeaderPrefix) && len(v) > 1 {
+			return errors.New("repeated request header: " + k)
 		}
 	}
 	return nil
@@ -291,6 +299,10 @@ func validateAllowedSTSQueryValues(params url.Values) error {
 		}
 		if strings.HasPrefix(h, amzHeaderPrefix) && !slices.Contains(allowedSTSRequestHeaders, k) {
 			return errors.New("invalid request query param: " + k)
+		}
+		// a repeated parameter could make the server read a different value than STS
+		if strings.HasPrefix(h, amzHeaderPrefix) && len(params[k]) > 1 {
+			return errors.New("repeated request query param: " + k)
 		}
 	}
 	return nil
@@ -389,6 +401,21 @@ func (u *stsUpstream) buildRequest(ctx context.Context, method string, parsedUrl
 	return request, nil
 }
 
+// redactURLError removes the query from the URL in a *url.Error: for a presigned GET
+// login it holds the signature and the session token, which must not end up in logs.
+func redactURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+			parsed.RawQuery = ""
+			urlErr.URL = parsed.String()
+		} else {
+			urlErr.URL = ""
+		}
+	}
+	return err
+}
+
 func (u *stsUpstream) submitCallerIdentityRequest(ctx context.Context, method string, parsedUrl *url.URL, body string, headers http.Header) (*getCallerIdentityResult, error) {
 	var response *http.Response
 	wait := u.retryWaitMin
@@ -401,7 +428,7 @@ func (u *stsUpstream) submitCallerIdentityRequest(ctx context.Context, method st
 		retryable := err != nil || response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500
 		if !retryable || attempt >= stsMaxRetries {
 			if err != nil {
-				return nil, fmt.Errorf("error making request: %w", err)
+				return nil, fmt.Errorf("error making request: %w", redactURLError(err))
 			}
 			break
 		}

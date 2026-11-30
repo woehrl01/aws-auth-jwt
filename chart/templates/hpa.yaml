@@ -1,4 +1,10 @@
 {{- if .Values.autoscaling.enabled }}
+{{- if and .Values.autoscaling.targetCPUUtilizationPercentage (not (dig "requests" "cpu" "" .Values.resources)) }}
+{{- fail "autoscaling.targetCPUUtilizationPercentage needs resources.requests.cpu" }}
+{{- end }}
+{{- if and .Values.autoscaling.targetMemoryUtilizationPercentage (not (dig "requests" "memory" "" .Values.resources)) }}
+{{- fail "autoscaling.targetMemoryUtilizationPercentage needs resources.requests.memory" }}
+{{- end }}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:

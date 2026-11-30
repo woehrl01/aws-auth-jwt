@@ -29,19 +29,30 @@ Every SDK in `sdks/` ports the Go SDK in [`../sdk`](../sdk) (read `login.go`, `s
    The default HTTP client never follows a redirect from `https` to `http` (for 307/308 that would resend
    the signed, replayable login request in plain text); it fails with an error instead. Other redirects
    follow the language's usual rules (at most 10). Document that a custom HTTP client should do the same.
+   Where the HTTP client can't follow redirects safely (JS `fetch`, PHP PSR-18 clients, .NET's default
+   client), the SDK follows them itself like net/http: 301/302/303 continue with a `GET` without body,
+   307/308 resend the `PUT` with the same body and headers, at most 10 requests like net/http (.NET:
+   10 redirects, i.e. 11 requests) (`aws-auth-jwt: login: stopped after 10 redirects`), https → non-https refused
+   (`aws-auth-jwt: login: refusing to follow redirect from https to http`), a redirect without `Location`
+   is the response (a *login error*).
 7. Non-2xx → *login error* with `statusCode` and `message` (response body trimmed, truncated to 512 chars + `…`),
    and `temporary`/`isTemporary` = status is 429 or ≥ 500. Message format like Go:
    `aws-auth-jwt: login failed: 401 Unauthorized: <message>`. The status decides: a non-2xx response whose
    body can't be read completely is still a login error (with whatever body was read), not a transport error.
 8. Response capped at 1 MiB. Token = `auth.client_token`; missing/empty → error.
 9. `expiry` = JWT `exp` (payload base64url, padding tolerated, number possibly fractional), read **without**
-   verifying. Malformed / missing / ≤0 / non-finite → no expiry (null).
+   verifying. Malformed / missing / not a JSON number (a numeric string too) / ≤0 / non-finite / after
+   9999-12-31T23:59:59Z (`253402300799`) → no expiry (null).
+10. The token's debug and string forms never contain its value (Go: `String`/`GoString`/`Format`; JS:
+   `toString`, `toJSON`, `util.inspect`; PHP: `__debugInfo`; .NET: `ToString`), only `expiry`; the value is
+   read with the normal accessor.
 
 ## Kubernetes login
 
 Optional option `kubernetesTokenFile` (Go: `WithKubernetesTokenFile`, conventional path
-`DefaultKubernetesTokenFile` = `/var/run/secrets/aws-auth-jwt/token`). Not implemented by the JS, PHP and .NET
-SDKs yet. If set, it replaces steps 3–5:
+`DefaultKubernetesTokenFile` = `/var/run/secrets/aws-auth-jwt/token`; JS `kubernetesTokenFile`, PHP
+`kubernetesTokenFile`, .NET `KubernetesTokenFile`, each with a `DEFAULT_KUBERNETES_TOKEN_FILE` /
+`DefaultKubernetesTokenFile` constant). If set, it replaces steps 3–5:
 
 - The login URL ends in `/v1/auth/kubernetes/login` instead of `/v1/auth/aws/login`.
 - The token file is read on **every** login (the kubelet rotates it) and trimmed. Unreadable or empty → the
@@ -59,10 +70,23 @@ Port `source.go` exactly:
 - A token that is already expired when received → error "server issued an already expired token".
 - Concurrent callers share a single in-flight login (single-flight) where the language has concurrency
   (JS: share one promise; .NET: SemaphoreSlim / shared Task; PHP: n/a, single threaded).
+  While the cached token is still valid (inside the refresh window, not expired), only the caller that
+  started the refresh waits for it; every other caller gets the cached token immediately, so a hung login
+  never blocks them. Callers without a valid token wait for the in-flight login.
 - Refresh fails while the cached token is still valid → return the cached token, don't retry before 5s.
 - Refresh fails without a valid token → throw; for 1s return the same error without contacting the server.
 - A failure caused by the caller's cancellation (AbortSignal / CancellationToken) is not cached.
+- Clock skew: the server sets `iat` to its own time. When a token is received, `skew = iat - now` (seconds,
+  `iat` parsed like `exp` in step 9; no usable `iat` → 0). If `skew > 0` (the local clock is behind the
+  server's), the TokenSource treats the token as expiring at `exp - skew` local time, for both `expiresAt`
+  and the lifetime the margin is computed from. A negative skew (local clock ahead) is ignored: the token is
+  then refreshed early, which is safe. `Token.expiry` stays the token's `exp`.
 - Clock is injectable for tests.
+- PHP with a PSR-16 cache (shared by short-lived processes): besides the token, the processes share the
+  failure windows above (`<key>.state`: `nextAttempt` and the error's type, message and status, rethrown
+  without trace) and a refresh marker (`refreshUntil`, 30s TTL, set while a still valid token is being
+  refreshed and removed afterwards); other processes serve the cached token while the marker is set.
+  PSR-16 has no atomic add, so this is best effort: processes racing may still log in together.
 
 ## HTTP integration
 

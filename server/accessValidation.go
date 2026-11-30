@@ -5,12 +5,21 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"io/fs"
+	"sort"
+	"strings"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 
+	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/rego"
 	"github.com/open-policy-agent/opa/v1/topdown/print"
 )
+
+// policyEvaluationTimeout bounds a policy evaluation. The precheck runs with
+// unauthenticated input, so a slow policy (e.g. regex or http.send on requested
+// fields) must not tie up the server.
+var policyEvaluationTimeout = 5 * time.Second
 
 type AccessValidatior struct {
 	rego     *rego.PreparedEvalQuery
@@ -138,9 +147,14 @@ func (v *AccessValidatior) Precheck(requestData map[string]interface{}, audience
 	defer measureTime(policyEvaluationDuration)()
 
 	input := buildPolicyInput(requestData, audience, req.method, req.input)
-	results, err := v.precheck.Eval(v.context, rego.EvalInput(input))
-	if err != nil || len(results) == 0 {
+	ctx, cancel := context.WithTimeout(v.context, policyEvaluationTimeout)
+	defer cancel()
+	results, err := v.precheck.Eval(ctx, rego.EvalInput(input))
+	if err != nil {
 		log.Warnf("Failed to evaluate precheck: %v", err)
+		return false
+	} else if len(results) == 0 {
+		log.Debug("Precheck query has no result, denying")
 		return false
 	}
 	values, _ := results[0].Bindings["precheck"].([]interface{})
@@ -164,10 +178,15 @@ func (v *AccessValidatior) HasAccess(requestData map[string]interface{}, audienc
 
 	input := buildValidationInput(requestData, audience, id)
 
-	results, err := v.rego.Eval(v.context, rego.EvalInput(input))
+	ctx, cancel := context.WithTimeout(v.context, policyEvaluationTimeout)
+	defer cancel()
+	results, err := v.rego.Eval(ctx, rego.EvalInput(input))
 
-	if err != nil || len(results) == 0 {
+	if err != nil {
 		log.Warnf("Failed to evaluate policy: %v", err)
+		return Deny()
+	} else if len(results) == 0 {
+		log.Debug("Access denied, allow is undefined")
 		return Deny()
 	} else if allowResult, ok := results[0].Bindings["allow"].(bool); !ok {
 		log.Warnf("allowResult is not a bool: %v", allowResult)
@@ -221,33 +240,159 @@ func buildPolicyInput(requestData map[string]interface{}, audience, method strin
 	return input
 }
 
+// maxCanaryLiterals caps the string literals of the policy tried in canaries.
+const maxCanaryLiterals = 1000
+
+// maxCanaryEvaluations caps the policy evaluations of the startup check per login
+// method. Above it, fewer combinations of the canary's fields are tried.
+const maxCanaryEvaluations = 20000
+
 // permissiveFor returns the login methods for which the policy allows canary
 // identities nobody can have configured: an AWS role of an unknown account and a
-// Kubernetes service account of an unknown issuer, each for a random audience. A
-// policy allowing them, e.g. "allow := true" or "allow if input.auth_method ==
-// \"aws\"", issues tokens to every AWS account or cluster.
+// Kubernetes service account of an unknown issuer. Besides random values, the
+// canaries use the string literals of the policy as audience, AWS role name and
+// Kubernetes namespace / service account, in combination. A policy allowing one,
+// e.g. "allow := true", "allow if input.audience == \"payments-api\"" or
+// "allow if endswith(input.sts.arn, \":role/deploy\")", issues tokens to every AWS
+// account or cluster. The precheck isn't evaluated.
 func (v *AccessValidatior) permissiveFor(methods []string) []string {
 	random := make([]byte, 8)
 	_, _ = rand.Read(random)
 	canary := "aws-auth-jwt-canary-" + hex.EncodeToString(random)
-	identities := map[string]*identity{
-		authMethodAWS: awsIdentity(&UpstreamResponseSuccess{
-			RoleArn:   "arn:aws:iam::000000000000:role/" + canary,
-			AccountId: "000000000000",
-			UserId:    "AROA" + canary,
-		}),
-		authMethodKubernetes: (&kubernetesIdentity{
-			issuer:         "https://" + canary + ".invalid",
-			namespace:      canary,
-			serviceAccount: canary,
-		}).toIdentity(),
+	literals := v.stringLiterals(maxCanaryLiterals)
+
+	values := append([]string{canary}, literals...)
+	roleNames := []string{canary}
+	seen := map[string]bool{canary: true}
+	for _, literal := range literals {
+		// ":role/deploy" or "role/deploy" in an ARN check becomes the role name "deploy"
+		name := literal[strings.LastIndex(literal, "/")+1:]
+		for _, n := range []string{literal, name} {
+			if n != "" && !seen[n] {
+				seen[n] = true
+				roleNames = append(roleNames, n)
+			}
+		}
 	}
+
+	allows := map[string]func(fields []string) bool{
+		// fields: audience, role name
+		authMethodAWS: func(fields []string) bool {
+			id := awsIdentity(&UpstreamResponseSuccess{
+				RoleArn:   "arn:aws:iam::000000000000:role/" + fields[1],
+				AccountId: "000000000000",
+				UserId:    "AROA" + canary,
+			})
+			return v.HasAccess(map[string]interface{}{"role": fields[0]}, fields[0], id).Allowed
+		},
+		// fields: audience, namespace, service account
+		authMethodKubernetes: func(fields []string) bool {
+			id := (&kubernetesIdentity{
+				issuer:         "https://" + canary + ".invalid",
+				namespace:      fields[1],
+				serviceAccount: fields[2],
+			}).toIdentity()
+			return v.HasAccess(map[string]interface{}{"role": fields[0]}, fields[0], id).Allowed
+		},
+	}
+	dimensions := map[string][][]string{
+		authMethodAWS:        {values, roleNames},
+		authMethodKubernetes: {values, values, values},
+	}
+
 	var permissive []string
 	for _, method := range methods {
-		requestData := map[string]interface{}{"role": canary}
-		if v.HasAccess(requestData, canary, identities[method]).Allowed {
+		if anyCombination(dimensions[method], maxCanaryEvaluations, allows[method]) {
 			permissive = append(permissive, method)
 		}
 	}
 	return permissive
+}
+
+// anyCombination reports whether f is true for a combination of one value per
+// dimension; the first value of each dimension is its neutral one. All combinations
+// are tried if they fit into budget, otherwise those varying at most two dimensions,
+// otherwise those varying one.
+func anyCombination(dimensions [][]string, budget int, f func([]string) bool) bool {
+	for varied := len(dimensions); varied >= 1; varied-- {
+		subsets := subsetsOfSize(len(dimensions), varied)
+		total := 0
+		for _, subset := range subsets {
+			n := 1
+			for _, d := range subset {
+				n *= len(dimensions[d])
+			}
+			total += n
+		}
+		if total > budget && varied > 1 {
+			continue
+		}
+		for _, subset := range subsets {
+			fields := make([]string, len(dimensions))
+			for d := range dimensions {
+				fields[d] = dimensions[d][0]
+			}
+			if tryCombinations(dimensions, subset, fields, f) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// tryCombinations sets the dimensions in subset to each of their values in turn.
+func tryCombinations(dimensions [][]string, subset []int, fields []string, f func([]string) bool) bool {
+	if len(subset) == 0 {
+		return f(fields)
+	}
+	d := subset[0]
+	for _, value := range dimensions[d] {
+		fields[d] = value
+		if tryCombinations(dimensions, subset[1:], fields, f) {
+			return true
+		}
+	}
+	fields[d] = dimensions[d][0]
+	return false
+}
+
+// subsetsOfSize returns the subsets of {0, ..., n-1} with k elements.
+func subsetsOfSize(n, k int) [][]int {
+	if k == 0 {
+		return [][]int{{}}
+	}
+	var subsets [][]int
+	for first := 0; first <= n-k; first++ {
+		for _, rest := range subsetsOfSize(n-first-1, k-1) {
+			subset := []int{first}
+			for _, r := range rest {
+				subset = append(subset, first+1+r)
+			}
+			subsets = append(subsets, subset)
+		}
+	}
+	return subsets
+}
+
+// stringLiterals returns up to limit distinct string literals of the policy modules.
+func (v *AccessValidatior) stringLiterals(limit int) []string {
+	seen := map[string]bool{}
+	for _, module := range v.rego.Modules() {
+		ast.WalkTerms(module, func(term *ast.Term) bool {
+			if str, ok := term.Value.(ast.String); ok && str != "" {
+				seen[string(str)] = true
+			}
+			return false
+		})
+	}
+	literals := make([]string, 0, len(seen))
+	for literal := range seen {
+		literals = append(literals, literal)
+	}
+	sort.Strings(literals)
+	if len(literals) > limit {
+		literals = literals[:limit]
+	}
+	return literals
 }

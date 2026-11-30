@@ -509,3 +509,68 @@ func TestSTSUpstream_RejectsExpiresHeader(t *testing.T) {
 		t.Errorf("rejected requests must not reach STS")
 	}
 }
+
+// A second, unsigned Authorization header must not satisfy the server id check.
+func TestSTSUpstream_RejectsMultipleAuthorizationHeaders(t *testing.T) {
+	sts, requests := newFakeSTS(t)
+	u := newTestUpstream(sts.URL, "my-server")
+
+	data := loginData(map[string][]string{
+		"Authorization": {
+			"AWS4-HMAC-SHA256 Credential=AKID/20260102/us-east-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=abc",
+			"SignedHeaders=x-vault-aws-iam-server-id",
+		},
+		"X-Amz-Date":                {"20260102T030405Z"},
+		"Content-Type":              {"application/x-www-form-urlencoded; charset=utf-8"},
+		"X-Vault-Aws-Iam-Server-Id": {"my-server"},
+	})
+	if resp := u.executeUpstreamLogin(context.Background(), data); resp.LoginSucceeded {
+		t.Fatal("expected multiple Authorization headers to be rejected")
+	}
+	if len(*requests) != 0 {
+		t.Errorf("rejected requests must not reach STS")
+	}
+}
+
+// A repeated X-Amz-SignedHeaders parameter could make the server id check read a different
+// value than the one STS verifies.
+func TestSTSUpstream_RejectsRepeatedPresignParams(t *testing.T) {
+	sts, requests := newFakeSTS(t)
+	u := newTestUpstream(sts.URL, "my-server")
+
+	data := presignedGetLogin("host%3Bx-vault-aws-iam-server-id",
+		map[string]interface{}{"X-Vault-Aws-Iam-Server-Id": "my-server"})
+	raw, _ := base64.StdEncoding.DecodeString(data["iam_request_url"].(string))
+	data["iam_request_url"] = b64(string(raw) + "&X-Amz-SignedHeaders=host")
+	resp := u.executeUpstreamLogin(context.Background(), data)
+	if resp.LoginSucceeded {
+		t.Fatal("expected a repeated X-Amz-SignedHeaders to be rejected")
+	}
+	if len(*requests) != 0 {
+		t.Errorf("rejected requests must not reach STS")
+	}
+}
+
+// Network errors of a presigned GET login must not log the signature or the session token.
+func TestSTSUpstream_NetworkErrorRedactsQuery(t *testing.T) {
+	sts, _ := newFakeSTS(t)
+	endpoint := sts.URL
+	sts.Close() // connection refused
+
+	u := newTestUpstream(endpoint, "")
+	data := presignedGetLogin("host", map[string]interface{}{"Host": "sts.amazonaws.com"})
+	raw, _ := base64.StdEncoding.DecodeString(data["iam_request_url"].(string))
+	data["iam_request_url"] = b64(string(raw) + "&X-Amz-Security-Token=SECRETTOKEN")
+	resp := u.executeUpstreamLogin(context.Background(), data)
+	if resp.LoginSucceeded {
+		t.Fatal("expected the login to fail")
+	}
+	if !strings.Contains(resp.Error.ErrorMessage, "connection refused") {
+		t.Fatalf("expected the network error in the message, got: %s", resp.Error.ErrorMessage)
+	}
+	for _, secret := range []string{"SECRETTOKEN", "X-Amz-Signature"} {
+		if strings.Contains(resp.Error.ErrorMessage, secret) {
+			t.Errorf("error leaks %q: %s", secret, resp.Error.ErrorMessage)
+		}
+	}
+}

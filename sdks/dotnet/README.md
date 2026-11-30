@@ -1,13 +1,13 @@
 # AwsAuthJwt.Client
 
 .NET client for [aws-auth-jwt](https://github.com/woehrl01/aws-auth-jwt): it exchanges the caller's AWS IAM
-identity for a JWT. The client signs an `sts:GetCallerIdentity` request with its AWS credentials (it never sends it
-to AWS itself) and the server verifies it with STS and issues a token.
+identity, or a Kubernetes service account token (see [Kubernetes pods](#kubernetes-pods)), for a JWT. The client signs
+an `sts:GetCallerIdentity` request with its AWS credentials (it never sends it to AWS itself) and the server verifies
+it with STS and issues a token.
 
-This library only *obtains* tokens. Services that receive them must verify them with the server's JWKS
-(`/.well-known/jwks.json`), for example with `Microsoft.AspNetCore.Authentication.JwtBearer`.
+This library only *obtains* tokens; see [Verifying tokens](#verifying-tokens) for the receiving side.
 
-Targets `net8.0` and `netstandard2.0`.
+Targets `net8.0` and `netstandard2.0`. Requires the AWS SDK for .NET v4 (`AWSSDK.Core` and `AWSSDK.SecurityToken` 4.x); projects still on AWSSDK v3 can't use it.
 
 ## Install
 
@@ -72,6 +72,29 @@ Refresh behaviour:
 - If there is no valid token, the error is thrown, and for 1 second the same error is thrown without contacting
   the server again.
 - A login cancelled through the caller's `CancellationToken` is not cached; other waiting callers start a new one.
+- Clock skew: the server sets the token's `iat` to its own time. If `iat` is in the future (the local clock is
+  behind the server's), the token is treated as expiring that much earlier, so it is replaced before the server
+  considers it expired. A local clock ahead of the server's only makes the refresh early. `Token.Expiry` is always
+  the token's `exp`.
+
+## Kubernetes pods
+
+Pods log in with their [projected service account token](https://github.com/woehrl01/aws-auth-jwt/blob/main/docs/kubernetes.md#the-token-is-not-the-pods-api-credential)
+instead of AWS credentials:
+
+```csharp
+var source = new TokenSource("https://auth.example.com", new TokenSourceOptions
+{
+    Audience = "my-api",
+    KubernetesTokenFile = LoginOptions.DefaultKubernetesTokenFile, // "/var/run/secrets/aws-auth-jwt/token"
+});
+```
+
+The token must be issued for the audience the server is configured with (a projected volume, not the default token
+mounted for the API server). The login goes to `/v1/auth/kubernetes/login`. The file is read on every login, as the
+kubelet rotates it; an unreadable or empty file is a `CredentialsException`. AWS credentials are not resolved and
+nothing is signed, so `Credentials` and `IamServerId` are ignored. Everything else (`TokenSource`,
+`BearerTokenHandler`, `IHttpClientFactory`) works as with the AWS login.
 
 ## Options
 
@@ -80,8 +103,9 @@ Refresh behaviour:
 | Option | Default | |
 |---|---|---|
 | `Audience` | `"generic"` | Requested audience (`aud`), sent as `audience` and `role`. |
-| `Claims` | none | Requested claims; the server's policy sees them as `input.requested.<name>`. Names starting with `iam_` and `audience`/`role` are reserved. |
+| `Claims` | none | Requested claims; the server's policy sees them as `input.requested.<name>`. Names starting with `iam_` and `audience`/`role`/`jwt` are reserved. |
 | `IamServerId` | none | Value of the signed `X-Vault-AWS-IAM-Server-ID` header; must match the server's `IAM_SERVER_ID`. |
+| `KubernetesTokenFile` | none | Log in with the Kubernetes service account token in this file (read on every login) instead of AWS credentials. Conventional path: `LoginOptions.DefaultKubernetesTokenFile`. See [Kubernetes pods](#kubernetes-pods). |
 | `Credentials` | AWS SDK default chain | Any `Amazon.Runtime.AWSCredentials`, e.g. `AssumeRoleAWSCredentials`. Asked on every login, so rotating credentials (IRSA, ECS, instance profiles) keep working. |
 | `HttpClient` | shared client | Client for the login request. Must not be a client that adds this library's token itself. See [Redirects](#redirects). |
 | `Timeout` | 30 s | Per login; `Timeout.InfiniteTimeSpan` disables it. Also applies to a custom `HttpClient`. |
@@ -126,7 +150,8 @@ All messages start with `aws-auth-jwt: `.
 
 - `ArgumentException`: invalid server address (must be `http(s)://host[:port][/prefix]`) or reserved/empty claim
   name, thrown before any I/O (by `TokenSource`'s constructor already).
-- `CredentialsException`: the AWS credentials could not be resolved; the cause is the `InnerException`.
+- `CredentialsException`: the AWS credentials could not be resolved, or the Kubernetes token file is unreadable or
+  empty; the cause (if any) is the `InnerException`.
 - `LoginException`: the server rejected the login. `StatusCode`, `ResponseMessage` (trimmed body, at most 512
   characters) and `IsTransient` (429 or 5xx), message like `aws-auth-jwt: login failed: 401 Unauthorized: ...`.
   The status decides: an error response whose body can't be read completely is still a `LoginException`, with what
@@ -136,3 +161,22 @@ All messages start with `aws-auth-jwt: `.
 - `OperationCanceledException`: the caller's `CancellationToken` was cancelled.
 
 Neither exceptions nor `Token.ToString()` contain credentials or the token value.
+
+## Verifying tokens
+
+`Token.Expiry` is read without verifying the token and only used to decide when to get a new one. Services that
+receive the tokens verify them against the server's JWKS, for example in ASP.NET Core with
+`Microsoft.AspNetCore.Authentication.JwtBearer`, which finds the JWKS via OIDC discovery when the server's `ISSUER`
+is its https URL:
+
+```csharp
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(o =>
+    {
+        o.Authority = "https://auth.example.com"; // the server's ISSUER
+        o.Audience = "my-api";
+    });
+```
+
+What to check and how long to cache the JWKS is described in
+[Consuming tokens](https://github.com/woehrl01/aws-auth-jwt/blob/main/docs/consuming-tokens.md).

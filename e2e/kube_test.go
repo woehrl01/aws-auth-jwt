@@ -180,7 +180,7 @@ func forwardPods(t *testing.T, ns string, want int) map[string]target {
 	})
 	targets := map[string]target{}
 	for _, pod := range pods {
-		targets[pod] = forward(t, ns, "pod/"+pod, 8081)
+		targets[pod] = forward(t, ns, "pod/"+pod, apiPort)
 	}
 	return targets
 }

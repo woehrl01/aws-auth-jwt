@@ -18,7 +18,7 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// examplePolicy is the policy documented in the README for AWS and Kubernetes logins.
+// examplePolicy is the policy documented in docs/policies.md for AWS and Kubernetes logins.
 const examplePolicy = `
 package awsauthjwt.authz
 

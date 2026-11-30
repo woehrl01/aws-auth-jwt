@@ -53,7 +53,9 @@ jobs:
 
       - name: Export kind logs
         if: failure()
-        run: kind export logs "${{ runner.temp }}/kind-logs" --name "$E2E_CLUSTER_NAME"
+        run: |
+          kind export logs "${{ runner.temp }}/kind-logs" --name "$E2E_CLUSTER_NAME"
+          kind export logs "${{ runner.temp }}/kind-logs/remote" --name "$E2E_CLUSTER_NAME-remote" || true
 
       - name: Upload kind logs
         if: failure()

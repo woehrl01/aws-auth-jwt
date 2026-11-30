@@ -160,7 +160,8 @@ func TestKubernetesLogin(t *testing.T) {
 	if err := installRelease(suiteCtx, ns, filepath.Join(repoRoot, "chart"), values); err != nil {
 		t.Fatal(err)
 	}
-	tg := forward(t, ns, "svc/"+releaseName, 8081)
+	tg := forward(t, ns, "svc/"+releaseName, apiPort)
+	metricsTarget := forward(t, ns, "svc/"+releaseName+"-metrics", metricsPort)
 	if err := waitForHTTP(suiteCtx, tg.url+"/readyz"); err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +190,11 @@ spec:
 	}
 	metrics := func(t *testing.T) string {
 		t.Helper()
-		return string(tg.do(t, http.MethodGet, "/metrics", "", nil).body)
+		resp := metricsTarget.do(t, http.MethodGet, "/metrics", "", nil)
+		if resp.status != http.StatusOK {
+			t.Fatalf("/metrics: status %d: %s", resp.status, resp.body)
+		}
+		return string(resp.body)
 	}
 
 	t.Run("pod bound token of the remote cluster", func(t *testing.T) {

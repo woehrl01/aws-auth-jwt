@@ -85,3 +85,40 @@ func TestSignedLoginDataWithIAMServerID(t *testing.T) {
 		t.Errorf("server id header is not signed: %s", headers.Get("Authorization"))
 	}
 }
+
+// TestSignedLoginDataFixture pins the signature fixture in sdks/SPEC.md, which every SDK
+// must reproduce byte for byte.
+func TestSignedLoginDataFixture(t *testing.T) {
+	creds := aws.Credentials{
+		AccessKeyID:     "AKIDEXAMPLE",
+		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+		SessionToken:    "session-token-example",
+	}
+	signingTime := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		serverID string
+		want     string
+	}{
+		{"", "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261130/us-east-1/sts/aws4_request, SignedHeaders=content-length;content-type;host;x-amz-date;x-amz-security-token, Signature=3a5b9da8903b824aa09753aefcc9ff57c5078b49102ded8da20c67a10d630365"},
+		{"auth.example.com", "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261130/us-east-1/sts/aws4_request, SignedHeaders=content-length;content-type;host;x-amz-date;x-amz-security-token;x-vault-aws-iam-server-id, Signature=faf96fdb677bbfcce8e840b6ef68c58944f6a5d4dd769583c2d3d5249ff0a38d"},
+	} {
+		data, err := signedLoginData(context.Background(), creds, signingTime, tc.serverID)
+		if err != nil {
+			t.Fatalf("signedLoginData(%q) failed: %v", tc.serverID, err)
+		}
+		headers := signedHeaders(t, data)
+		if got := headers.Get("Authorization"); got != tc.want {
+			t.Errorf("server id %q: Authorization =\n%s\nwant\n%s", tc.serverID, got, tc.want)
+		}
+		if got := headers.Get("X-Amz-Date"); got != "20261130T120000Z" {
+			t.Errorf("X-Amz-Date = %s", got)
+		}
+		if got := data["iam_request_url"]; got != "aHR0cHM6Ly9zdHMuYW1hem9uYXdzLmNvbS8=" {
+			t.Errorf("iam_request_url = %v", got)
+		}
+		if got := data["iam_request_body"]; got != "QWN0aW9uPUdldENhbGxlcklkZW50aXR5JlZlcnNpb249MjAxMS0wNi0xNQ==" {
+			t.Errorf("iam_request_body = %v", got)
+		}
+	}
+}

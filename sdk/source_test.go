@@ -280,6 +280,80 @@ func TestTokenSourceExpiredToken(t *testing.T) {
 	wantLogins(t, srv, 2)
 }
 
+func TestTokenSourceClockBehindServer(t *testing.T) {
+	c := newClock()
+	// the server is 10 minutes ahead: exp is 20 minutes away on the client's clock, but
+	// the token expires 10 minutes from now
+	srv := newFakeServer(t, issueSkewed(c.now, 10*time.Minute, 10*time.Minute))
+	ts := NewTokenSource(srv.URL, testCreds, withClock(c))
+
+	first := mustToken(t, ts)
+	if want := c.now().Add(20 * time.Minute); !first.Expiry.Equal(want) {
+		t.Errorf("Expiry = %v, want exp %v", first.Expiry, want)
+	}
+	c.advance(8*time.Minute + 59*time.Second)
+	if tok := mustToken(t, ts); tok != first {
+		t.Error("expected the cached token")
+	}
+	wantLogins(t, srv, 1)
+
+	c.advance(2 * time.Second) // 9m01s: less than 1m left on the server's clock
+	if tok := mustToken(t, ts); tok == first {
+		t.Error("expected a new token before the server-side expiry")
+	}
+	wantLogins(t, srv, 2)
+}
+
+func TestTokenSourceSkewCorrectedMargin(t *testing.T) {
+	c := newClock()
+	// 1 minute left on the server's clock: refresh at 80% of it (48s), not of 11 minutes
+	srv := newFakeServer(t, issueSkewed(c.now, 10*time.Minute, time.Minute))
+	ts := NewTokenSource(srv.URL, testCreds, withClock(c))
+
+	mustToken(t, ts)
+	c.advance(47 * time.Second)
+	mustToken(t, ts)
+	wantLogins(t, srv, 1)
+	c.advance(2 * time.Second)
+	mustToken(t, ts)
+	wantLogins(t, srv, 2)
+}
+
+func TestTokenSourceExpiredOnServerClock(t *testing.T) {
+	c := newClock()
+	// exp is 5 minutes away locally, but the server is 10 minutes ahead
+	srv := newFakeServer(t, issueSkewed(c.now, 10*time.Minute, -5*time.Minute))
+	ts := NewTokenSource(srv.URL, testCreds, withClock(c))
+
+	if _, err := ts.Token(context.Background()); !errors.Is(err, errExpiredToken) {
+		t.Errorf("want errExpiredToken, got %v", err)
+	}
+}
+
+func TestTokenSourceNoOrNegativeSkew(t *testing.T) {
+	for _, skew := range []time.Duration{0, -10 * time.Minute} {
+		c := newClock()
+		srv := newFakeServer(t, issueSkewed(c.now, skew, time.Hour))
+		ts := NewTokenSource(srv.URL, testCreds, withClock(c))
+		lifetime := time.Hour + skew // on the client's clock
+
+		first := mustToken(t, ts)
+		if want := c.now().Add(lifetime); !first.Expiry.Equal(want) {
+			t.Errorf("skew %v: Expiry = %v, want %v", skew, first.Expiry, want)
+		}
+		c.advance(lifetime - time.Minute - time.Second)
+		if tok := mustToken(t, ts); tok != first {
+			t.Errorf("skew %v: expected the cached token", skew)
+		}
+		wantLogins(t, srv, 1)
+		c.advance(2 * time.Second)
+		if tok := mustToken(t, ts); tok == first {
+			t.Errorf("skew %v: expected a new token", skew)
+		}
+		wantLogins(t, srv, 2)
+	}
+}
+
 func TestTransport(t *testing.T) {
 	c := newClock()
 	srv := newFakeServer(t, issue(c.now, time.Hour))
@@ -417,4 +491,47 @@ func TestOAuth2ExpiryFollowsRefresh(t *testing.T) {
 	if want := c.now().Add(noExpiryLifetime); !tok.Expiry.Equal(want) {
 		t.Errorf("Expiry = %v, want %v", tok.Expiry, want)
 	}
+}
+
+func TestTokenSourceWaitersServeCachedDuringRefresh(t *testing.T) {
+	c := newClock()
+	srv := newFakeServer(t, issue(c.now, 10*time.Minute))
+	ts := NewTokenSource(srv.URL, testCreds, withClock(c))
+	first := mustToken(t, ts)
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock) // runs before the server is closed
+	srv.setHandler(func(w http.ResponseWriter, r *http.Request, n int64) {
+		<-release
+		issue(c.now, 10*time.Minute)(w, r, n)
+	})
+	c.advance(9*time.Minute + 30*time.Second) // inside the refresh window, still valid
+
+	leader := make(chan *Token)
+	go func() {
+		tok, _ := ts.Token(context.Background())
+		leader <- tok
+	}()
+	for srv.logins.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+
+	// the refresh hangs; other callers get the still valid token without waiting
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	tok, err := ts.Token(ctx)
+	if err != nil {
+		t.Fatalf("waiter: %v", err)
+	}
+	if tok != first {
+		t.Error("waiter: expected the cached token")
+	}
+
+	unblock()
+	if tok := <-leader; tok == nil || tok == first {
+		t.Error("leader: expected the new token")
+	}
+	wantLogins(t, srv, 2)
 }

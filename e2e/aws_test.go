@@ -384,6 +384,11 @@ func releaseValues(img image, replicas int) map[string]any {
 
 // installRelease installs or upgrades the release in ns and waits until it is ready.
 func installRelease(ctx context.Context, ns, chartDir string, values map[string]any) error {
+	return helmUpgrade(ctx, ns, chartDir, values, "--wait", "--timeout", "240s")
+}
+
+// helmUpgrade installs or upgrades the release in ns with additional helm arguments.
+func helmUpgrade(ctx context.Context, ns, chartDir string, values map[string]any, args ...string) error {
 	data, err := json.Marshal(values) // JSON is valid YAML
 	if err != nil {
 		return err
@@ -392,6 +397,6 @@ func installRelease(ctx context.Context, ns, chartDir string, values map[string]
 	if err := os.WriteFile(file, data, 0o600); err != nil {
 		return err
 	}
-	return k.run(ctx, "helm", "upgrade", "--install", releaseName, chartDir,
-		"--namespace", ns, "--values", file, "--wait", "--timeout", "240s")
+	return k.run(ctx, "helm", append([]string{"upgrade", "--install", releaseName, chartDir,
+		"--namespace", ns, "--values", file}, args...)...)
 }

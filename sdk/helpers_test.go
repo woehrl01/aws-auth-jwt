@@ -90,6 +90,16 @@ func issue(now func() time.Time, lifetime time.Duration) func(http.ResponseWrite
 	}
 }
 
+// issueSkewed returns a handler that issues tokens like a server whose clock is skew ahead
+// of now(): iat is the server's time, exp lifetime after it.
+func issueSkewed(now func() time.Time, skew, lifetime time.Duration) func(http.ResponseWriter, *http.Request, int64) {
+	return func(w http.ResponseWriter, _ *http.Request, n int64) {
+		iat := now().Add(skew)
+		payload, _ := json.Marshal(map[string]any{"n": n, "iat": iat.Unix(), "exp": iat.Add(lifetime).Unix()})
+		writeToken(w, "eyJhbGciOiJub25lIn0."+base64.RawURLEncoding.EncodeToString(payload)+".c2ln")
+	}
+}
+
 func fail(status int, body string) func(http.ResponseWriter, *http.Request, int64) {
 	return func(w http.ResponseWriter, _ *http.Request, _ int64) {
 		w.WriteHeader(status)

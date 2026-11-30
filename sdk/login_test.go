@@ -43,7 +43,7 @@ func TestLoginRequest(t *testing.T) {
 		}
 	}
 	if tok.Value != fakeJWT(exp, 1) || !tok.Expiry.Equal(exp) || !tok.Valid() {
-		t.Errorf("unexpected token %+v", tok)
+		t.Errorf("unexpected token %q, expiry %v", tok.Value, tok.Expiry)
 	}
 }
 

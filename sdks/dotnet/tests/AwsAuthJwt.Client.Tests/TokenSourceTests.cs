@@ -27,6 +27,95 @@ public class TokenSourceTests
         Assert.Equal(1, server.Logins);
     }
 
+    /// <summary>A source whose server's clock is <paramref name="serverAhead"/> ahead of the client's and issues tokens living 1 hour.</summary>
+    private static (FakeTimeProvider Clock, FakeServer Server, TokenSource Source) SetupSkewed(TimeSpan serverAhead)
+    {
+        var clock = Fake.Clock();
+        var server = new FakeServer((_, n, _) =>
+        {
+            var serverNow = clock.GetUtcNow() + serverAhead;
+            return Task.FromResult(Fake.TokenResponse(Fake.Jwt(serverNow + Hour, n, serverNow)));
+        });
+        return (clock, server, new TokenSource(Fake.Addr, Fake.Options(server, clock)));
+    }
+
+    [Fact]
+    public async Task ClockBehindServerRefreshesBeforeServerExp()
+    {
+        var (clock, server, source) = SetupSkewed(TimeSpan.FromMinutes(10));
+        var start = clock.GetUtcNow();
+
+        var first = await source.GetTokenAsync();
+        Assert.Equal(start + TimeSpan.FromMinutes(70), first.Expiry); // Expiry stays exp
+
+        // the server's exp is at start+60m local time; margin 1m of the 60m lifetime
+        clock.Advance(TimeSpan.FromMinutes(58) + TimeSpan.FromSeconds(59));
+        Assert.Same(first, await source.GetTokenAsync());
+        Assert.Equal(1, server.Logins);
+
+        clock.Advance(TimeSpan.FromSeconds(2)); // 59m01s, before the server-side exp
+        Assert.NotEqual(first, await source.GetTokenAsync());
+        Assert.Equal(2, server.Logins);
+    }
+
+    [Fact]
+    public async Task ClockBehindServerSkewSetsTheMarginsLifetime()
+    {
+        // 1m tokens from a server 30s ahead: expire 60s from now locally, margin 20% of 60s = 12s
+        // (not 20% of the 90s until exp)
+        var clock = Fake.Clock();
+        var server = new FakeServer((_, n, _) =>
+        {
+            var serverNow = clock.GetUtcNow() + TimeSpan.FromSeconds(30);
+            return Task.FromResult(Fake.TokenResponse(Fake.Jwt(serverNow + TimeSpan.FromMinutes(1), n, serverNow)));
+        });
+        var source = new TokenSource(Fake.Addr, Fake.Options(server, clock));
+
+        await source.GetTokenAsync();
+        clock.Advance(TimeSpan.FromSeconds(47));
+        await source.GetTokenAsync();
+        Assert.Equal(1, server.Logins);
+        clock.Advance(TimeSpan.FromSeconds(2)); // 49s: less than 12s left
+        await source.GetTokenAsync();
+        Assert.Equal(2, server.Logins);
+    }
+
+    [Theory]
+    [InlineData(0)] // equal clocks change nothing
+    [InlineData(-10)] // a local clock ahead is ignored (the token is refreshed early)
+    public async Task ClockNotBehindServerIsIgnored(int serverAheadMinutes)
+    {
+        var serverAhead = TimeSpan.FromMinutes(serverAheadMinutes);
+        var (clock, server, source) = SetupSkewed(serverAhead);
+        var start = clock.GetUtcNow();
+
+        var first = await source.GetTokenAsync();
+        Assert.Equal(start + serverAhead + Hour, first.Expiry);
+
+        // refreshed 1m before exp, read on the local clock
+        clock.Advance(serverAhead + TimeSpan.FromMinutes(58) + TimeSpan.FromSeconds(59));
+        Assert.Same(first, await source.GetTokenAsync());
+        Assert.Equal(1, server.Logins);
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        await source.GetTokenAsync();
+        Assert.Equal(2, server.Logins);
+    }
+
+    [Fact]
+    public async Task UnusableIatIsNoSkew()
+    {
+        var clock = Fake.Clock();
+        var iat = (clock.GetUtcNow() + TimeSpan.FromMinutes(10)).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var server = new FakeServer((_, n, _) => Task.FromResult(Fake.TokenResponse(Fake.Jwt(clock.GetUtcNow() + Hour, n, iat))));
+        var source = new TokenSource(Fake.Addr, Fake.Options(server, clock));
+
+        await source.GetTokenAsync();
+        clock.Advance(TimeSpan.FromMinutes(58) + TimeSpan.FromSeconds(59));
+        await source.GetTokenAsync();
+        Assert.Equal(1, server.Logins);
+    }
+
     [Fact]
     public async Task RefreshesEarly()
     {
@@ -162,6 +251,36 @@ public class TokenSourceTests
 
         Assert.Equal(1, server.Logins);
         Assert.All(tokens, t => Assert.Same(tokens[0], t));
+    }
+
+    [Fact]
+    public async Task WaitersGetCachedTokenWhileRefreshHangs()
+    {
+        var (clock, server, source) = Setup(TimeSpan.FromMinutes(10));
+        var first = await source.GetTokenAsync();
+
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var issue = Fake.Issue(clock, TimeSpan.FromMinutes(10));
+        server.SetResponder(async (r, n, ct) =>
+        {
+            await release.Task;
+            return await issue(r, n, ct);
+        });
+        clock.Advance(TimeSpan.FromMinutes(9) + TimeSpan.FromSeconds(30)); // inside the refresh window, still valid
+
+        var leader = source.GetTokenAsync();
+        await WaitFor(() => server.Logins > 1);
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            Assert.Same(first, await source.GetTokenAsync(cts.Token));
+        }
+        finally
+        {
+            release.SetResult(true);
+        }
+        Assert.NotSame(first, await leader);
+        Assert.Equal(2, server.Logins);
     }
 
     [Fact]

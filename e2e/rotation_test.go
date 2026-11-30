@@ -233,13 +233,20 @@ func findKey(ns, kid string) (keySecret, error) {
 // holds the key rotation lease, and returns its name.
 func waitForLeader(t *testing.T, ns string, pods map[string]target) string {
 	t.Helper()
+	metrics := map[string]target{}
+	for pod := range pods {
+		metrics[pod] = forward(t, ns, "pod/"+pod, metricsPort)
+	}
 	var leader string
 	eventually(t, 2*time.Minute, "exactly one leader", func(ctx context.Context) error {
 		var leaders []string
-		for pod, tg := range pods {
+		for pod, tg := range metrics {
 			resp, err := tg.request(t, http.MethodGet, "/metrics", "", nil)
 			if err != nil {
 				return err
+			}
+			if resp.status != http.StatusOK {
+				return fmt.Errorf("%s: /metrics status %d", pod, resp.status)
 			}
 			if strings.Contains(string(resp.body), "\naws_auth_jwt_key_rotation_leader 1\n") {
 				leaders = append(leaders, pod)

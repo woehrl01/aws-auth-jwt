@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { LoginError, type Token, TokenSource, type TokenSourceOptions } from "../src/index.js";
-import { Clock, deferred, fail, FakeServer, issue, testCreds, until } from "./helpers.js";
+import { Clock, deferred, fail, FakeServer, issue, issueSkewed, testCreds, until } from "./helpers.js";
 
 const MIN = 60_000;
 const SEC = 1_000;
@@ -155,6 +155,30 @@ describe("TokenSource", () => {
     for (const tok of tokens) expect(tok).toBe(tokens[0]!);
   });
 
+  test("other callers get the still valid token while a refresh hangs", async () => {
+    const c = new Clock();
+    const srv = new FakeServer(issue(c.now, 10 * MIN));
+    const ts = source(srv, c);
+    const first = await ts.token();
+
+    const release = deferred();
+    srv.handler = async (req, n) => {
+      await release.promise;
+      return issue(c.now, 10 * MIN)(req, n);
+    };
+    c.advance(9 * MIN + 30 * SEC); // inside the refresh window, still valid
+
+    const leader = ts.token();
+    await until(() => srv.logins > 1);
+    try {
+      expect(await ts.token(AbortSignal.timeout(1000))).toBe(first);
+    } finally {
+      release.resolve();
+    }
+    expect(await leader).not.toBe(first);
+    expect(srv.logins).toBe(2);
+  });
+
   test("a waiter can give up without affecting the login", async () => {
     const c = new Clock();
     const release = deferred();
@@ -252,6 +276,65 @@ describe("TokenSource", () => {
     c.advance(1100);
     await ts.token().catch(() => {});
     expect(srv.logins).toBe(2);
+  });
+
+  test("a client clock behind the server's refreshes before the server-side expiry", async () => {
+    const c = new Clock();
+    // the server is 10 minutes ahead: exp is 20 minutes away on the client's clock,
+    // but the token expires 10 minutes from now
+    const srv = new FakeServer(issueSkewed(c.now, 10 * MIN, 10 * MIN));
+    const ts = source(srv, c);
+
+    const first = await ts.token();
+    expect(first.expiry?.getTime()).toBe(c.t + 20 * MIN); // Token.expiry stays exp
+    c.advance(8 * MIN + 59 * SEC);
+    expect(await ts.token()).toBe(first);
+    expect(srv.logins).toBe(1);
+
+    c.advance(2 * SEC); // 9m01s: less than 1m left on the server's clock
+    expect(await ts.token()).not.toBe(first);
+    expect(srv.logins).toBe(2);
+  });
+
+  test("the margin is computed from the skew-corrected lifetime", async () => {
+    const c = new Clock();
+    // 1 minute left on the server's clock: refresh at 80% of it (48s), not of 11 minutes
+    const srv = new FakeServer(issueSkewed(c.now, 10 * MIN, MIN));
+    const ts = source(srv, c);
+
+    await ts.token();
+    c.advance(47 * SEC);
+    await ts.token();
+    expect(srv.logins).toBe(1);
+    c.advance(2 * SEC);
+    await ts.token();
+    expect(srv.logins).toBe(2);
+  });
+
+  test("a token already expired on the server's clock is rejected", async () => {
+    const c = new Clock();
+    // exp is 5 minutes away locally, but the server is 10 minutes ahead
+    const srv = new FakeServer(issueSkewed(c.now, 10 * MIN, -5 * MIN));
+    const ts = source(srv, c);
+    await expect(ts.token()).rejects.toThrow("aws-auth-jwt: server issued an already expired token");
+  });
+
+  test("equal clocks or a client clock ahead change nothing", async () => {
+    for (const skew of [0, -10 * MIN]) {
+      const c = new Clock();
+      const srv = new FakeServer(issueSkewed(c.now, skew, 60 * MIN));
+      const ts = source(srv, c);
+      const lifetime = 60 * MIN + skew; // on the client's clock
+
+      const first = await ts.token();
+      expect(first.expiry?.getTime()).toBe(c.t + lifetime);
+      c.advance(lifetime - MIN - SEC);
+      expect(await ts.token()).toBe(first);
+      expect(srv.logins).toBe(1);
+      c.advance(2 * SEC);
+      expect(await ts.token()).not.toBe(first);
+      expect(srv.logins).toBe(2);
+    }
   });
 
   test("resolves the credential provider once and calls it on every login", async () => {

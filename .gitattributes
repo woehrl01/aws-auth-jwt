@@ -9,6 +9,7 @@
 /.vscode            export-ignore
 /Dockerfile         export-ignore
 /Dockerfile.Client  export-ignore
+/CONTRIBUTING.md    export-ignore
 /Makefile           export-ignore
 /README.md          export-ignore
 /chart              export-ignore

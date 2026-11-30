@@ -15,6 +15,24 @@ namespace AwsAuthJwt.Internal
         }
     }
 
+    internal static class FileCompat
+    {
+        /// <summary><c>File.ReadAllTextAsync</c> (UTF-8, BOM detected), which netstandard2.0 lacks.</summary>
+        internal static async Task<string> ReadAllTextAsync(string path, CancellationToken ct)
+        {
+#if NET8_0_OR_GREATER
+            return await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
+#else
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
+            using var reader = new StreamReader(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            // a local file read is short; its result is dropped if ct was cancelled meanwhile
+            var text = await reader.ReadToEndAsync().ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            return text;
+#endif
+        }
+    }
+
     internal static class TaskExtensions
     {
         /// <summary>Waits for <paramref name="task"/> to complete, or throws if <paramref name="ct"/> is cancelled first.</summary>

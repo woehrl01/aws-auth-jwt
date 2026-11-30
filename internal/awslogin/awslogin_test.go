@@ -85,3 +85,31 @@ func TestGenerateLoginDataWithIAMServerID(t *testing.T) {
 		t.Errorf("server id header is not signed: %s", auth)
 	}
 }
+
+// TestGenerateLoginDataFixture pins the signature fixture in sdks/SPEC.md, so this copy of
+// the signer (used by the e2e tests) stays identical to the SDK's.
+func TestGenerateLoginDataFixture(t *testing.T) {
+	creds := aws.Credentials{
+		AccessKeyID:     "AKIDEXAMPLE",
+		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+		SessionToken:    "session-token-example",
+	}
+	signingTime := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	for serverID, want := range map[string]string{
+		"":                 "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261130/us-east-1/sts/aws4_request, SignedHeaders=content-length;content-type;host;x-amz-date;x-amz-security-token, Signature=3a5b9da8903b824aa09753aefcc9ff57c5078b49102ded8da20c67a10d630365",
+		"auth.example.com": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261130/us-east-1/sts/aws4_request, SignedHeaders=content-length;content-type;host;x-amz-date;x-amz-security-token;x-vault-aws-iam-server-id, Signature=faf96fdb677bbfcce8e840b6ef68c58944f6a5d4dd769583c2d3d5249ff0a38d",
+	} {
+		data, err := GenerateLoginData(context.Background(), creds, signingTime, serverID)
+		if err != nil {
+			t.Fatalf("GenerateLoginData(%q) failed: %v", serverID, err)
+		}
+		var headers http.Header
+		if err := json.Unmarshal([]byte(decodeField(t, data, "iam_request_headers")), &headers); err != nil {
+			t.Fatal(err)
+		}
+		if got := headers.Get("Authorization"); got != want {
+			t.Errorf("server id %q: Authorization =\n%s\nwant\n%s", serverID, got, want)
+		}
+	}
+}

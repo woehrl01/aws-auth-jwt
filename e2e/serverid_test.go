@@ -27,7 +27,7 @@ func TestIAMServerID(t *testing.T) {
 	if err := installRelease(suiteCtx, ns, filepath.Join(repoRoot, "chart"), values); err != nil {
 		t.Fatal(err)
 	}
-	tg := forward(t, ns, "svc/"+releaseName, 8081)
+	tg := forward(t, ns, "svc/"+releaseName, apiPort)
 	if err := waitForHTTP(suiteCtx, tg.url+"/readyz"); err != nil {
 		t.Fatal(err)
 	}

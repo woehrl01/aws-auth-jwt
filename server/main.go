@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -131,7 +132,6 @@ func startServer(ctx context.Context) {
 	}
 	mux.Handle("/.well-known/jwks.json", wellKnownHandler)
 	mux.Handle("/.well-known/openid-configuration", newDiscoveryHandler(settings.issuer))
-	mux.Handle("/metrics", promhttp.Handler())
 	mux.Handle("/healthz", healthcheck.Handler(healthcheck.WithTimeout(5*time.Second)))
 	mux.Handle("/readyz", healthcheck.Handler(
 		healthcheck.WithTimeout(5*time.Second),
@@ -139,16 +139,31 @@ func startServer(ctx context.Context) {
 		healthcheck.WithChecker("signing-key", keysReady),
 	))
 
-	server := newHTTPServer(mux)
+	server := newHTTPServer(fmt.Sprintf(":%d", serverPort), mux)
 	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {
 		log.Fatalf("Server failed: %s", err)
 	}
 
-	log.Info("Starting server on port 8081")
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("/metrics", promhttp.Handler())
+	metricsServer := newHTTPServer(fmt.Sprintf(":%d", settings.metricsPort), metricsMux)
+	metricsListener, err := net.Listen("tcp", metricsServer.Addr)
+	if err != nil {
+		log.Fatalf("Metrics server failed: %s", err)
+	}
+	go func() {
+		if err := metricsServer.Serve(metricsListener); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("Metrics server failed: %s", err)
+		}
+	}()
+
+	log.Infof("Starting server on port %d, metrics on port %d", serverPort, settings.metricsPort)
 	if err := serve(ctx, server, listener, settings.shutdownDelay, &draining); err != nil {
 		log.Fatalf("Server failed: %s", err)
 	}
+	// metrics stay available until the server stopped, then there's nothing left to report
+	_ = metricsServer.Close()
 
 	stopProvider()
 	select {
@@ -170,10 +185,10 @@ func checkPolicyNotPermissive(v *AccessValidatior) {
 		return
 	}
 	if settings.allowPermissivePolicy {
-		log.Warnf("The policy allows %v logins of any identity for any audience (ALLOW_PERMISSIVE_POLICY=true)", permissive)
+		log.Warnf("The policy allows %v logins of any AWS account / cluster (ALLOW_PERMISSIVE_POLICY=true)", permissive)
 		return
 	}
-	log.Fatalf("The policy allows %v logins of any identity for any audience, e.g. it contains \"allow := true\". Restrict it to your AWS accounts / clusters, or set ALLOW_PERMISSIVE_POLICY=true for testing", permissive)
+	log.Fatalf("The policy allows %v logins of any AWS account / cluster, e.g. it contains \"allow := true\" or only checks the audience. Restrict it to your AWS accounts / clusters, or set ALLOW_PERMISSIVE_POLICY=true for testing", permissive)
 }
 
 // newKubernetesLoginHandler sets up the Kubernetes login.
@@ -187,9 +202,9 @@ func newKubernetesLoginHandler(cfg kubernetesAuthSettings, keys keyProvider, v v
 	return &kubernetesLoginHandler{keys: keys, verifier: verifier, validator: v}
 }
 
-func newHTTPServer(handler http.Handler) *http.Server {
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
-		Addr:              ":8081",
+		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,

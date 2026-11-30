@@ -3,7 +3,8 @@ using AwsAuthJwt.Internal;
 namespace AwsAuthJwt;
 
 /// <summary>
-/// Logs in to an aws-auth-jwt server with the caller's AWS identity. For long-running services
+/// Logs in to an aws-auth-jwt server with the caller's AWS identity, or with its Kubernetes service
+/// account if <see cref="LoginOptions.KubernetesTokenFile"/> is set. For long-running services
 /// use a <see cref="TokenSource"/>, which caches and refreshes tokens.
 /// </summary>
 public static class AwsAuthJwtClient
@@ -18,7 +19,7 @@ public static class AwsAuthJwtClient
     /// <param name="cancellationToken">Cancels the login.</param>
     /// <returns>The issued token.</returns>
     /// <exception cref="ArgumentException">The address is invalid or a claim name is reserved (before any I/O).</exception>
-    /// <exception cref="CredentialsException">The AWS credentials could not be resolved.</exception>
+    /// <exception cref="CredentialsException">The AWS credentials could not be resolved, or the Kubernetes token file could not be read.</exception>
     /// <exception cref="LoginException">The server rejected the login.</exception>
     /// <exception cref="AwsAuthJwtException">The server could not be reached, timed out or sent an invalid response.</exception>
     public static Task<Token> LoginAsync(string addr, LoginOptions? options = null, CancellationToken cancellationToken = default)

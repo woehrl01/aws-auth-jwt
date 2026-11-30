@@ -65,13 +65,16 @@ final class FakeHttpClient implements ClientInterface
 
     /**
      * Unsigned JWT with the given exp (omitted if null) and a marker claim, so tokens of
-     * consecutive logins differ.
+     * consecutive logins differ, and the given iat (omitted if null).
      */
-    public static function fakeJwt(int|float|null $exp, int $n): string
+    public static function fakeJwt(int|float|null $exp, int $n, int|float|null $iat = null): string
     {
         $claims = ['n' => $n];
         if ($exp !== null) {
             $claims['exp'] = $exp;
+        }
+        if ($iat !== null) {
+            $claims['iat'] = $iat;
         }
         $payload = rtrim(strtr(base64_encode(json_encode($claims, JSON_THROW_ON_ERROR)), '+/', '-_'), '=');
         return 'eyJhbGciOiJub25lIn0.' . $payload . '.c2ln';
@@ -95,6 +98,20 @@ final class FakeHttpClient implements ClientInterface
         return static function (RequestInterface $r, int $n) use ($clock, $lifetime): ResponseInterface {
             $exp = $lifetime !== 0.0 ? (int) ((float) $clock->now()->format('U.u') + $lifetime) : null;
             return self::tokenResponse(self::fakeJwt($exp, $n));
+        };
+    }
+
+    /**
+     * Issues tokens like a server whose clock is $serverAhead seconds ahead of $clock (negative:
+     * behind): iat is the server's now, exp $lifetime seconds later.
+     *
+     * @return \Closure(RequestInterface, int): ResponseInterface
+     */
+    public static function issueSkewed(FakeClock $clock, float $lifetime, float $serverAhead): \Closure
+    {
+        return static function (RequestInterface $r, int $n) use ($clock, $lifetime, $serverAhead): ResponseInterface {
+            $iat = (int) ((float) $clock->now()->format('U.u') + $serverAhead);
+            return self::tokenResponse(self::fakeJwt($iat + (int) $lifetime, $n, $iat));
         };
     }
 

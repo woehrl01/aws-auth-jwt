@@ -20,7 +20,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestNewHTTPServerTimeouts(t *testing.T) {
-	s := newHTTPServer(http.NotFoundHandler())
+	s := newHTTPServer(":0", http.NotFoundHandler())
 	if s.ReadHeaderTimeout != 5*time.Second || s.ReadTimeout != 15*time.Second || s.WriteTimeout != 30*time.Second || s.IdleTimeout != 60*time.Second {
 		t.Errorf("unexpected timeouts: %+v", s)
 	}
@@ -39,7 +39,7 @@ func TestServeGracefulShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := "http://" + listener.Addr().String()
-	server := newHTTPServer(mux)
+	server := newHTTPServer(":0", mux)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	const delay = 500 * time.Millisecond
