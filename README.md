@@ -139,10 +139,11 @@ allow := true
 EOF
 
 docker run --rm -p 8081:8081 -v "$PWD/policy:/policy:ro" -e OPA_POLICY_FOLDER=/policy/ \
+  -e ALLOW_PERMISSIVE_POLICY=true \
   ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:<version>
 ```
 
-Before using it for real, restrict the policy (see [Policies with OPA](#policies-with-opa)). With no keys configured, a fresh RSA key pair is generated at startup, which is ideal for trying things out. In production on Kubernetes, keys are persisted and rotated automatically (see [Key rotation](#key-rotation)).
+Without `ALLOW_PERMISSIVE_POLICY=true`, the server refuses to start with this policy. Before using it for real, restrict the policy (see [Policies with OPA](#policies-with-opa)). With no keys configured, a fresh RSA key pair is generated at startup, which is ideal for trying things out. In production on Kubernetes, keys are persisted and rotated automatically (see [Key rotation](#key-rotation)).
 
 **2. Get a token** from any machine with AWS credentials (env vars, profile, instance role, IRSA, …):
 
@@ -172,6 +173,7 @@ All configuration is done via environment variables.
 | `TOKEN_EXPIRATION_HOURS`    | -              | Legacy: token lifetime in hours. Ignored when `TOKEN_EXPIRATION_DURATION` is set. Validated the same way.    |
 | `OPA_POLICY_FOLDER`         | -              | Path to a folder of `.rego` policies. If unset, the built-in policy denies every login.                      |
 | `OPA_POLICY_FILE`           | -              | Legacy alias for `OPA_POLICY_FOLDER`.                                                                        |
+| `ALLOW_PERMISSIVE_POLICY`   | `false`        | `true` lets the server start with a policy that allows any identity, e.g. `allow := true`. For testing only, see [Security](#security). |
 | `IAM_SERVER_ID`             | -              | If set, the signed login request must contain this value in the `X-Vault-AWS-IAM-Server-ID` header (like Vault's `iam_server_id_header_value`). Prevents a request signed for another service from being replayed here. |
 | `SHUTDOWN_DELAY`            | `5s`           | On `SIGTERM`, `/readyz` fails immediately and the server keeps serving for this long (Go duration) before it shuts down, so load balancers stop sending traffic first. |
 | `KUBERNETES_AUTH_ENABLED`   | `false`        | `true` enables the [Kubernetes login](#kubernetes-workloads-cross-cluster) at `/v1/auth/kubernetes/login`. The trusted clusters are defined by the policy. |
@@ -287,6 +289,10 @@ claims["someclaim"] := input.requested.someclaim
 **AWS account in the precheck.** AWS encodes the account in access key ids (`AKIA…`, `ASIA…`) created since 2019, and the server decodes it without contacting AWS. For older keys and key ids without an account, `input.aws.account_id_known` is `false` and `account_id` is `""`. Allow `not input.aws.account_id_known` if such keys must keep working, or leave it out to deny them. After STS has verified the request, the server checks that a decoded account is the account STS returned, and denies the login otherwise. Still check `input.sts.account_id` in `allow`: the precheck only filters, and a forged request can claim any account's key id. STS emulators with random key ids may produce key ids that decode to another account; those logins are denied.
 
 ```rego
+# deny AWS logins no rule below matches before STS is called (without it, AWS
+# logins proceed if precheck is undefined)
+default precheck := false
+
 # don't call STS for other accounts, or audiences nobody may get
 precheck if {
     input.auth_method == "aws"
@@ -444,6 +450,7 @@ Then log in with the [SDK](#go-sdk) (`awsjwt.WithKubernetesTokenFile(awsjwt.Defa
 
 ```bash
 curl -s -X POST https://auth.example.com/v1/auth/kubernetes/login \
+  -H 'Content-Type: application/json' \
   -d "{\"jwt\": \"$(cat /var/run/secrets/aws-auth-jwt/token)\", \"role\": \"payments-api\"}"
 ```
 
@@ -559,6 +566,7 @@ The token expires with the service account token it was exchanged for, or after 
 
 What the service does for you, and what you need to configure:
 
+- **No accidental allow-all.** At startup, the server evaluates `allow` for random identities nobody can have configured: an AWS role of an unknown account and, if the Kubernetes login is enabled, a service account of an unknown issuer, each for a random audience. If the policy allows them (e.g. `allow := true`, or `allow if input.auth_method == "aws"`), the server refuses to start unless `ALLOW_PERMISSIVE_POLICY=true` (chart: `opa.allowPermissivePolicy`).
 - **Deny by default.** Without a policy, no tokens are issued. Restrict `allow` to your AWS accounts and audiences, and check the audience via `input.audience`, which is always the token's `aud`.
 - **Replay protection.** A signed login request is valid for about 15 minutes, and anyone who receives it could replay it, including another service that accepts the same login API. Set `IAM_SERVER_ID` (chart: `jwt.iamServerId`) so that only requests signed for this server are accepted. Presigned GET logins with an `X-Amz-Expires` parameter are rejected, because it would let the signer extend that window to up to 7 days.
 - **Request limits.** Login bodies are limited to 1 MiB, the HTTP server enforces read, write and idle timeouts, and the STS round trip is bounded to 10 seconds.

@@ -4,12 +4,20 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/etherlabsio/healthcheck/v2"
 )
+
+// TestMain runs the tests with the default settings, as the server does, so that
+// tests don't depend on each other's settings changes.
+func TestMain(m *testing.M) {
+	initSettings()
+	os.Exit(m.Run())
+}
 
 func TestNewHTTPServerTimeouts(t *testing.T) {
 	s := newHTTPServer(http.NotFoundHandler())

@@ -340,6 +340,8 @@ func awsLoginBody(keyID, role string) string {
 
 func TestAWSLoginPrecheck(t *testing.T) {
 	captureLogs(t)
+	settings.tokenExpirationDuration = time.Hour
+	t.Cleanup(func() { initSettings() })
 	validator := NewAccessValidatorInternal(rego.Module("policy.rego", examplePolicy))
 	upstream := &mockUpstream{response: UpstreamResponse{LoginSucceeded: true, Success: &UpstreamResponseSuccess{AccountId: "123456789012", RoleArn: "arn"}}}
 	h := &loginHandler{keys: &staticKeyProvider{keys: newTestKeys(t)}, upstream: upstream, validator: validator}

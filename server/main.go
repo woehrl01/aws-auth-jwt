@@ -105,10 +105,12 @@ func startServer(ctx context.Context) {
 	defer stopProvider()
 	keys, keysReady, providerStopped := setupKeyProvider(providerCtx)
 
+	validator := NewAccessValidator()
+	checkPolicyNotPermissive(validator)
 	loginHandler := &loginHandler{
 		keys:      keys,
 		upstream:  NewSTSUpstream(settings.iamServerID),
-		validator: NewAccessValidator(),
+		validator: validator,
 	}
 
 	var kubernetesLogin http.Handler
@@ -153,6 +155,24 @@ func startServer(ctx context.Context) {
 	case <-time.After(providerStopTimeout):
 		log.Warn("Signing key management did not stop in time")
 	}
+}
+
+// checkPolicyNotPermissive refuses to start with a policy that issues tokens to
+// any AWS account or any cluster, unless that is explicitly allowed.
+func checkPolicyNotPermissive(v *AccessValidatior) {
+	methods := []string{authMethodAWS}
+	if settings.kubernetesAuth.enabled {
+		methods = append(methods, authMethodKubernetes)
+	}
+	permissive := v.permissiveFor(methods)
+	if len(permissive) == 0 {
+		return
+	}
+	if settings.allowPermissivePolicy {
+		log.Warnf("The policy allows %v logins of any identity for any audience (ALLOW_PERMISSIVE_POLICY=true)", permissive)
+		return
+	}
+	log.Fatalf("The policy allows %v logins of any identity for any audience, e.g. it contains \"allow := true\". Restrict it to your AWS accounts / clusters, or set ALLOW_PERMISSIVE_POLICY=true for testing", permissive)
 }
 
 // newKubernetesLoginHandler sets up the Kubernetes login.

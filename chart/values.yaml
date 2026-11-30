@@ -217,6 +217,9 @@ opa:
     # }
 
   additionalFiles: {}
+  # the server refuses to start with a policy that allows any AWS identity or any
+  # service account for any audience (e.g. "allow := true"). true allows it, for testing only.
+  allowPermissivePolicy: false
 
 logLevel: info
 

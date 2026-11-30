@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"io/fs"
 
 	log "github.com/sirupsen/logrus"
@@ -217,4 +219,35 @@ func buildPolicyInput(requestData map[string]interface{}, audience, method strin
 		input[key] = value
 	}
 	return input
+}
+
+// permissiveFor returns the login methods for which the policy allows canary
+// identities nobody can have configured: an AWS role of an unknown account and a
+// Kubernetes service account of an unknown issuer, each for a random audience. A
+// policy allowing them, e.g. "allow := true" or "allow if input.auth_method ==
+// \"aws\"", issues tokens to every AWS account or cluster.
+func (v *AccessValidatior) permissiveFor(methods []string) []string {
+	random := make([]byte, 8)
+	_, _ = rand.Read(random)
+	canary := "aws-auth-jwt-canary-" + hex.EncodeToString(random)
+	identities := map[string]*identity{
+		authMethodAWS: awsIdentity(&UpstreamResponseSuccess{
+			RoleArn:   "arn:aws:iam::000000000000:role/" + canary,
+			AccountId: "000000000000",
+			UserId:    "AROA" + canary,
+		}),
+		authMethodKubernetes: (&kubernetesIdentity{
+			issuer:         "https://" + canary + ".invalid",
+			namespace:      canary,
+			serviceAccount: canary,
+		}).toIdentity(),
+	}
+	var permissive []string
+	for _, method := range methods {
+		requestData := map[string]interface{}{"role": canary}
+		if v.HasAccess(requestData, canary, identities[method]).Allowed {
+			permissive = append(permissive, method)
+		}
+	}
+	return permissive
 }

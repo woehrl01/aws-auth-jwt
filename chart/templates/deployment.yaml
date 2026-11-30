@@ -91,6 +91,10 @@ spec:
             - name: OPA_POLICY_FOLDER
               value: /policy/
           {{- end }}
+          {{- if .Values.opa.allowPermissivePolicy }}
+            - name: ALLOW_PERMISSIVE_POLICY
+              value: "true"
+          {{- end }}
           {{- if .Values.kubernetesAuth.enabled }}
             - name: KUBERNETES_AUTH_ENABLED
               value: "true"

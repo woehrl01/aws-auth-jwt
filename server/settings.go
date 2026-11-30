@@ -25,6 +25,9 @@ type Settings struct {
 	shutdownDelay  time.Duration
 	keyRotation    keyRotationSettings
 	kubernetesAuth kubernetesAuthSettings
+	// allowPermissivePolicy lets the server start with a policy that allows any
+	// identity, see checkPolicyNotPermissive.
+	allowPermissivePolicy bool
 }
 
 // keyRotationSettings configures the Kubernetes based signing key rotation.
@@ -119,6 +122,7 @@ func initSettings() {
 	}
 
 	settings.iamServerID = os.Getenv("IAM_SERVER_ID")
+	settings.allowPermissivePolicy = os.Getenv("ALLOW_PERMISSIVE_POLICY") == "true"
 	settings.kubernetesAuth = kubernetesAuthSettings{
 		enabled:     os.Getenv("KUBERNETES_AUTH_ENABLED") == "true",
 		audience:    defaultKubernetesAudience,
