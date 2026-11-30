@@ -39,7 +39,12 @@ The other SDKs live in [`sdks/`](sdks/) and follow [`sdks/SPEC.md`](sdks/SPEC.md
 
 ### Server releases
 
-Pushing a `vX.Y.Z` tag runs [`release.yaml`](.github/workflows/release.yaml): it builds and pushes the server and client images (`ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:vX.Y.Z` and `…/aws-auth-jwt-client:vX.Y.Z`) and attaches the Linux client binaries to the GitHub release.
+[Release Drafter](.github/release-drafter.yml) keeps a draft release up to date on every push to `main`, with the next version derived from the Conventional Commit titles. To release:
+
+1. Set `appVersion` in [`chart/Chart.yaml`](chart/Chart.yaml) to the draft's tag (and `version` to the same without the `v`), and merge that. The release fails if `appVersion` doesn't match the tag.
+2. Publish the draft in the GitHub UI. This creates the `vX.Y.Z` tag.
+
+Publishing runs [`release.yaml`](.github/workflows/release.yaml): it builds and pushes the server and client images (`ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:vX.Y.Z` and `…/aws-auth-jwt-client:vX.Y.Z`), pushes the chart `X.Y.Z` to `oci://ghcr.io/woehrl01/aws-auth-jwt/charts`, and attaches the Linux client binaries to the published release. Pushing a tag alone no longer releases anything.
 
 ## Testing
 
