@@ -1,3 +1,8 @@
 allowed_roles.txt
 testvalues.yaml
 test_policies
+
+# PHP SDK (composer.json lives at the repository root)
+/vendor/
+/composer.lock
+/sdks/php/.phpunit.cache/

@@ -1,0 +1,357 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Woehrl01\AwsAuthJwt\Tests;
+
+use Aws\Credentials\CredentialProvider;
+use Aws\Credentials\Credentials;
+use Aws\Exception\CredentialsException as AwsCredentialsException;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
+use Woehrl01\AwsAuthJwt\Client;
+use Woehrl01\AwsAuthJwt\Exception\AwsAuthJwtException;
+use Woehrl01\AwsAuthJwt\Exception\CredentialsException;
+use Woehrl01\AwsAuthJwt\Exception\InvalidArgumentException;
+use Woehrl01\AwsAuthJwt\Exception\LoginException;
+use Woehrl01\AwsAuthJwt\Exception\RuntimeException;
+use Woehrl01\AwsAuthJwt\Internal\Login;
+use Woehrl01\AwsAuthJwt\LoginOptions;
+use Woehrl01\AwsAuthJwt\Tests\Support\FakeHttpClient;
+use Woehrl01\AwsAuthJwt\Token;
+
+final class LoginTest extends TestCase
+{
+    private const SECRET_KEY = 'test-secret-key-do-not-leak';
+    private const SESSION_TOKEN = 'test-session-token-do-not-leak';
+    private const ADDR = 'https://auth.example.com';
+
+    /**
+     * @param array<string, string> $claims
+     * @param callable|Credentials|null $credentials
+     */
+    private static function options(
+        FakeHttpClient $http,
+        string $audience = LoginOptions::DEFAULT_AUDIENCE,
+        array $claims = [],
+        callable|Credentials|null $credentials = null,
+    ): LoginOptions {
+        return new LoginOptions(
+            audience: $audience,
+            claims: $claims,
+            credentials: $credentials ?? new Credentials('AKIDTEST', self::SECRET_KEY, self::SESSION_TOKEN),
+            httpClient: $http,
+        );
+    }
+
+    public function testLoginRequest(): void
+    {
+        $exp = time() + 3600;
+        $http = new FakeHttpClient(
+            static fn (RequestInterface $r, int $n) => FakeHttpClient::tokenResponse(FakeHttpClient::fakeJwt($exp, $n)),
+        );
+
+        $token = Client::login(self::ADDR, self::options($http, audience: 'aud1', claims: ['team' => 'x']));
+
+        $req = $http->requests[0];
+        self::assertSame('PUT', $req->getMethod());
+        self::assertSame('https://auth.example.com/v1/auth/aws/login', (string) $req->getUri());
+        self::assertSame('application/json', $req->getHeaderLine('Content-Type'));
+        self::assertSame('application/json', $req->getHeaderLine('Accept'));
+
+        $body = $http->lastBody();
+        self::assertSame('aud1', $body['audience']);
+        self::assertSame('aud1', $body['role']);
+        self::assertSame('x', $body['team']);
+        self::assertSame('POST', $body['iam_http_request_method']);
+        foreach (['iam_request_url', 'iam_request_body', 'iam_request_headers'] as $key) {
+            self::assertIsString($body[$key]);
+            self::assertNotFalse(base64_decode($body[$key], true), $key . ' is not base64');
+        }
+
+        self::assertSame(FakeHttpClient::fakeJwt($exp, 1), $token->value);
+        self::assertNotNull($token->expiry);
+        self::assertSame($exp, $token->expiry->getTimestamp());
+        self::assertTrue($token->isValid());
+    }
+
+    public function testDefaultAudience(): void
+    {
+        $http = new FakeHttpClient(static fn () => FakeHttpClient::tokenResponse(FakeHttpClient::fakeJwt(time() + 3600, 1)));
+        Client::login(self::ADDR, self::options($http));
+        $body = $http->lastBody();
+        self::assertSame('generic', $body['audience']);
+        self::assertSame('generic', $body['role']);
+    }
+
+    public function testReservedClaims(): void
+    {
+        $http = new FakeHttpClient(static fn () => FakeHttpClient::tokenResponse('x'));
+        foreach (['role', 'audience', 'iam_request_url', ''] as $name) {
+            try {
+                Client::login(self::ADDR, self::options($http, claims: [$name => 'x']));
+                self::fail(sprintf('claim "%s": expected an exception', $name));
+            } catch (InvalidArgumentException $e) {
+                self::assertStringStartsWith('aws-auth-jwt: ', $e->getMessage());
+            }
+        }
+        self::assertSame(0, $http->logins());
+    }
+
+    /**
+     * @return iterable<string, array{int, string, bool, string}>
+     */
+    public static function errorProvider(): iterable
+    {
+        yield '400' => [400, 'bad', false, 'aws-auth-jwt: login failed: 400 Bad Request: bad'];
+        yield '401 empty' => [401, '', false, 'aws-auth-jwt: login failed: 401 Unauthorized'];
+        yield '429' => [429, 'slow down', true, 'aws-auth-jwt: login failed: 429 Too Many Requests: slow down'];
+        yield '503' => [503, "no signing key available\n", true, 'aws-auth-jwt: login failed: 503 Service Unavailable: no signing key available'];
+    }
+
+    #[DataProvider('errorProvider')]
+    public function testErrorMapping(int $status, string $body, bool $temporary, string $message): void
+    {
+        $http = new FakeHttpClient(FakeHttpClient::fail($status, $body));
+        try {
+            Client::login(self::ADDR, self::options($http));
+            self::fail('expected a LoginException');
+        } catch (LoginException $e) {
+            self::assertSame($status, $e->statusCode);
+            self::assertSame(trim($body), $e->responseMessage);
+            self::assertSame($temporary, $e->isTemporary());
+            self::assertSame($message, $e->getMessage());
+            self::assertInstanceOf(AwsAuthJwtException::class, $e);
+        }
+    }
+
+    public function testErrorMessageTruncation(): void
+    {
+        self::assertSame(str_repeat('a', 512) . '…', Login::errorMessage(str_repeat('a', 600)));
+        self::assertSame(str_repeat('a', 512), Login::errorMessage(' ' . str_repeat('a', 512) . "\n"));
+        // a multi-byte character crossing the limit is dropped, not cut in half
+        self::assertSame(str_repeat('a', 511) . '…', Login::errorMessage(str_repeat('a', 511) . 'é' . 'bbb'));
+
+        $http = new FakeHttpClient(FakeHttpClient::fail(500, str_repeat('x', 2 << 20)));
+        try {
+            Client::login(self::ADDR, self::options($http));
+            self::fail('expected a LoginException');
+        } catch (LoginException $e) {
+            self::assertSame(str_repeat('x', 512) . '…', $e->responseMessage);
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function badResponseProvider(): iterable
+    {
+        yield 'not json' => ['<html>proxy error</html>'];
+        yield 'empty token' => ['{"auth":{"client_token":""}}'];
+        yield 'no auth' => ['{}'];
+        yield 'token not a string' => ['{"auth":{"client_token":42}}'];
+        yield 'too large' => ['{"auth":{"client_token":"' . str_repeat('a', Login::MAX_RESPONSE_BYTES) . '"}}'];
+    }
+
+    #[DataProvider('badResponseProvider')]
+    public function testBadResponse(string $body): void
+    {
+        $http = new FakeHttpClient(FakeHttpClient::fail(200, $body));
+        $this->expectException(RuntimeException::class);
+        Client::login(self::ADDR, self::options($http));
+    }
+
+    public function testResponseAtTheLimit(): void
+    {
+        $prefix = '{"auth":{"client_token":"';
+        $suffix = '"}}';
+        $token = str_repeat('a', Login::MAX_RESPONSE_BYTES - strlen($prefix) - strlen($suffix));
+        $http = new FakeHttpClient(FakeHttpClient::fail(200, $prefix . $token . $suffix));
+        self::assertSame($token, Client::login(self::ADDR, self::options($http))->value);
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function urlProvider(): iterable
+    {
+        yield 'plain' => ['https://auth.example.com', 'https://auth.example.com/v1/auth/aws/login'];
+        yield 'trailing slash' => ['https://auth.example.com/', 'https://auth.example.com/v1/auth/aws/login'];
+        yield 'prefix' => ['http://auth.example.com:8080/prefix', 'http://auth.example.com:8080/prefix/v1/auth/aws/login'];
+        yield 'query and fragment' => ['https://auth.example.com/prefix/?x=1#frag', 'https://auth.example.com/prefix/v1/auth/aws/login'];
+        yield 'upper case scheme' => ['HTTPS://auth.example.com', 'https://auth.example.com/v1/auth/aws/login'];
+        yield 'ipv6' => ['http://[::1]:8200', 'http://[::1]:8200/v1/auth/aws/login'];
+    }
+
+    #[DataProvider('urlProvider')]
+    public function testUrlJoin(string $addr, string $want): void
+    {
+        $http = new FakeHttpClient(static fn () => FakeHttpClient::tokenResponse('t'));
+        Client::login($addr, self::options($http));
+        self::assertSame($want, (string) $http->requests[0]->getUri());
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function invalidUrlProvider(): iterable
+    {
+        yield 'empty' => [''];
+        yield 'no scheme' => ['auth.example.com'];
+        yield 'ftp' => ['ftp://auth.example.com'];
+        yield 'no host' => ['https://'];
+        yield 'path only' => ['/v1/auth'];
+    }
+
+    #[DataProvider('invalidUrlProvider')]
+    public function testInvalidUrl(string $addr): void
+    {
+        $http = new FakeHttpClient(static fn () => FakeHttpClient::tokenResponse('t'));
+        try {
+            Client::login($addr, self::options($http));
+            self::fail('expected an exception');
+        } catch (InvalidArgumentException $e) {
+            self::assertStringStartsWith('aws-auth-jwt: invalid server address', $e->getMessage());
+        }
+        self::assertSame(0, $http->logins());
+    }
+
+    public function testNoSecretsInErrors(): void
+    {
+        $http = new FakeHttpClient(FakeHttpClient::fail(500, 'upstream failed'));
+        try {
+            Client::login(self::ADDR, self::options($http));
+            self::fail('expected an exception');
+        } catch (LoginException $e) {
+            self::assertStringNotContainsString(self::SECRET_KEY, $e->getMessage());
+            self::assertStringNotContainsString(self::SESSION_TOKEN, $e->getMessage());
+        }
+
+        // nor a transport error
+        $http->setHandler(static function (RequestInterface $r): never {
+            throw new ConnectException('cURL error 7: connection refused', $r);
+        });
+        try {
+            Client::login(self::ADDR, self::options($http));
+            self::fail('expected an exception');
+        } catch (RuntimeException $e) {
+            self::assertNotInstanceOf(LoginException::class, $e);
+            self::assertSame('aws-auth-jwt: login: cURL error 7: connection refused', $e->getMessage());
+            self::assertInstanceOf(ConnectException::class, $e->getPrevious());
+            self::assertStringNotContainsString(self::SECRET_KEY, $e->getMessage());
+            self::assertStringNotContainsString(self::SESSION_TOKEN, $e->getMessage());
+        }
+    }
+
+    public function testCredentialsError(): void
+    {
+        $http = new FakeHttpClient(static fn () => FakeHttpClient::tokenResponse('t'));
+        $cause = new AwsCredentialsException('no identity');
+        $providers = [
+            'throws' => static function () use ($cause): never {
+                throw $cause;
+            },
+            'rejected promise' => static fn () => Create::rejectionFor($cause),
+            'returns nothing' => static fn () => null,
+            'empty credentials' => static fn () => new Credentials('', ''),
+        ];
+        foreach ($providers as $name => $provider) {
+            try {
+                Client::login(self::ADDR, self::options($http, credentials: $provider));
+                self::fail($name . ': expected a CredentialsException');
+            } catch (CredentialsException $e) {
+                self::assertStringStartsWith('aws-auth-jwt: no usable AWS credentials', $e->getMessage(), $name);
+                if ($name === 'throws' || $name === 'rejected promise') {
+                    self::assertSame($cause, $e->getPrevious(), $name);
+                    self::assertStringContainsString('no identity', $e->getMessage(), $name);
+                }
+            }
+        }
+        self::assertSame(0, $http->logins());
+    }
+
+    public function testCredentialProviders(): void
+    {
+        $http = new FakeHttpClient(static fn () => FakeHttpClient::tokenResponse('t'));
+        $calls = 0;
+        $provider = static function () use (&$calls) {
+            ++$calls;
+            return Create::promiseFor(new Credentials('AKIDPROMISE', 'secret'));
+        };
+        $login = new Login(self::options($http, credentials: $provider));
+        $login->login(self::ADDR);
+        $login->login(self::ADDR);
+        // the provider is asked on every login, so rotating credentials keep working
+        self::assertSame(2, $calls);
+        self::assertStringContainsString('Credential=AKIDPROMISE/', self::authorization($http->lastBody()));
+
+        Client::login(self::ADDR, self::options($http, credentials: CredentialProvider::fromCredentials(new Credentials('AKIDAWS', 'secret'))));
+        self::assertStringContainsString('Credential=AKIDAWS/', self::authorization($http->lastBody()));
+    }
+
+    public function testParseExpiry(): void
+    {
+        self::assertSame(1767323045, Token::parseExpiry(FakeHttpClient::fakeJwt(1767323045, 1))?->getTimestamp());
+        self::assertSame('1767323045.250000', Token::parseExpiry(FakeHttpClient::fakeJwt(1767323045.25, 1))?->format('U.u'));
+        // padding is tolerated
+        $padded = 'e30.' . base64_encode('{"exp": 1767323045}') . '.c2ln';
+        self::assertStringEndsWith('=', explode('.', $padded)[1]);
+        self::assertSame(1767323045, Token::parseExpiry($padded)?->getTimestamp());
+
+        $invalid = [
+            '', 'a.b', 'a.!!!.c', 'a.e30.c', 'a.b.c.d',
+            FakeHttpClient::fakeJwt(null, 1),
+            FakeHttpClient::fakeJwt(0, 1),
+            FakeHttpClient::fakeJwt(-5, 1),
+            FakeHttpClient::fakeJwt(1e300, 1),
+            'a.' . rtrim(base64_encode('{"exp":"1767323045"}'), '=') . '.c',
+            'a.' . rtrim(base64_encode('[1]'), '=') . '.c',
+            'a.' . base64_encode('{"exp":1}') . 'x+/.c',
+        ];
+        foreach ($invalid as $jwt) {
+            self::assertNull(Token::parseExpiry($jwt), $jwt);
+        }
+    }
+
+    public function testTokenIsValid(): void
+    {
+        $now = new \DateTimeImmutable('2026-01-01T00:00:00Z');
+        self::assertTrue((new Token('t'))->isValid($now));
+        self::assertFalse((new Token(''))->isValid($now));
+        self::assertTrue((new Token('t', $now->modify('+1 second')))->isValid($now));
+        self::assertFalse((new Token('t', $now))->isValid($now));
+    }
+
+    public function testDefaultHttpClientIsUsedWithoutOne(): void
+    {
+        // only checks that the defaults can be built; nothing is sent
+        $this->expectException(InvalidArgumentException::class);
+        Client::login('not-a-url', new LoginOptions(credentials: new Credentials('a', 'b')));
+    }
+
+    /** @param array<string, mixed> $body */
+    private static function authorization(array $body): string
+    {
+        self::assertIsString($body['iam_request_headers']);
+        $headers = json_decode((string) base64_decode($body['iam_request_headers'], true), true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($headers);
+        self::assertIsArray($headers['Authorization']);
+        self::assertIsString($headers['Authorization'][0]);
+        return $headers['Authorization'][0];
+    }
+
+    public function testRequestBodyIsReadFromStart(): void
+    {
+        $http = new FakeHttpClient(static function (): ResponseInterface {
+            $response = FakeHttpClient::tokenResponse('tok');
+            $response->getBody()->getContents(); // leaves the stream at its end
+            return $response;
+        });
+        self::assertSame('tok', Client::login(self::ADDR, self::options($http))->value);
+    }
+}

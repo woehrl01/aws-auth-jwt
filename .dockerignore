@@ -3,3 +3,6 @@ chart
 .github
 .vscode
 test_values.yaml
+sdks
+vendor
+composer.json

@@ -1,0 +1,30 @@
+# The Composer package woehrl01/aws-auth-jwt is built from this repository, because
+# Packagist only reads a composer.json at the repository root. Everything but the PHP
+# SDK's sources, its README, composer.json and LICENSE is left out of the dist archive
+# (git archive / GitHub zipballs). New top-level files and directories must be added here.
+/.dockerignore      export-ignore
+/.gitattributes     export-ignore
+/.github            export-ignore
+/.gitignore         export-ignore
+/.vscode            export-ignore
+/Dockerfile         export-ignore
+/Dockerfile.Client  export-ignore
+/Makefile           export-ignore
+/README.md          export-ignore
+/chart              export-ignore
+/client             export-ignore
+/docker-compose.yaml export-ignore
+/docs               export-ignore
+/e2e                export-ignore
+/go.mod             export-ignore
+/go.sum             export-ignore
+/internal           export-ignore
+/sdk                export-ignore
+/server             export-ignore
+
+# sdks/: only sdks/php/src and sdks/php/README.md ship
+/sdks/*             export-ignore
+/sdks/php           -export-ignore
+/sdks/php/*         export-ignore
+/sdks/php/src       -export-ignore
+/sdks/php/README.md -export-ignore

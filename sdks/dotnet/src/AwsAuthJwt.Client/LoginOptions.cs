@@ -1,0 +1,66 @@
+using Amazon.Runtime;
+
+namespace AwsAuthJwt;
+
+/// <summary>Options of <see cref="AwsAuthJwtClient.LoginAsync"/>.</summary>
+public class LoginOptions
+{
+    /// <summary>The audience the server uses when none is requested.</summary>
+    public const string DefaultAudience = "generic";
+
+    /// <summary>The default <see cref="Timeout"/> of a login.</summary>
+    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// The requested audience (the token's <c>aud</c> claim), <see cref="DefaultAudience"/> by default.
+    /// It is sent as both <c>audience</c> and <c>role</c>, so policies written against either field
+    /// keep working.
+    /// </summary>
+    public string Audience { get; set; } = DefaultAudience;
+
+    /// <summary>
+    /// Requested claims. The server's policy sees them as <c>input.requested.&lt;name&gt;</c> and
+    /// decides which ones end up in the token. Names starting with <c>iam_</c> and the names
+    /// <c>audience</c> and <c>role</c> are reserved.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? Claims { get; set; }
+
+    /// <summary>
+    /// The value of the signed <c>X-Vault-AWS-IAM-Server-ID</c> header. It must match the server's
+    /// <c>IAM_SERVER_ID</c>, if the server sets one.
+    /// </summary>
+    public string? IamServerId { get; set; }
+
+    /// <summary>
+    /// The AWS credentials to log in with, for example <c>AssumeRoleAWSCredentials</c>. By default the
+    /// AWS SDK's default credential chain is used (environment, profiles, web identity/IRSA, ECS,
+    /// EC2 instance metadata). They are asked on every login, so rotating credentials keep working.
+    /// The request is always signed for the global STS endpoint in us-east-1.
+    /// </summary>
+    public AWSCredentials? Credentials { get; set; }
+
+    /// <summary>
+    /// The client used to call the server. By default a shared client is used. Do not pass a client
+    /// whose handlers add the token of this library, the login would call itself.
+    /// </summary>
+    public HttpClient? HttpClient { get; set; }
+
+    /// <summary>
+    /// How long a login may take, 30 seconds by default; <see cref="System.Threading.Timeout.InfiniteTimeSpan"/>
+    /// disables it. It also applies to a custom <see cref="HttpClient"/> (whose own timeout applies too).
+    /// </summary>
+    public TimeSpan Timeout { get; set; } = DefaultTimeout;
+
+    /// <summary>The clock used for signing and token lifetimes, <see cref="TimeProvider.System"/> by default.</summary>
+    public TimeProvider? TimeProvider { get; set; }
+}
+
+/// <summary>Options of a <see cref="TokenSource"/>.</summary>
+public sealed class TokenSourceOptions : LoginOptions
+{
+    /// <summary>
+    /// How long before its expiry a token is replaced. Zero (the default) means the smaller of
+    /// 1 minute and 20% of the token's lifetime. It is capped at half the lifetime.
+    /// </summary>
+    public TimeSpan RefreshBefore { get; set; }
+}

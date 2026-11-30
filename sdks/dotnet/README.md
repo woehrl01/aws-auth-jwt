@@ -1,0 +1,101 @@
+# AwsAuthJwt.Client
+
+.NET client for [aws-auth-jwt](https://github.com/woehrl01/aws-auth-jwt): it exchanges the caller's AWS IAM
+identity for a JWT. The client signs an `sts:GetCallerIdentity` request with its AWS credentials (it never sends it
+to AWS itself) and the server verifies it with STS and issues a token.
+
+This library only *obtains* tokens. Services that receive them must verify them with the server's JWKS
+(`/.well-known/jwks.json`), for example with `Microsoft.AspNetCore.Authentication.JwtBearer`.
+
+Targets `net8.0` and `netstandard2.0`.
+
+## Install
+
+```sh
+dotnet add package AwsAuthJwt.Client
+# optional, for IHttpClientFactory:
+dotnet add package AwsAuthJwt.Client.Extensions.Http
+```
+
+## One token
+
+```csharp
+using AwsAuthJwt;
+
+var token = await AwsAuthJwtClient.LoginAsync("https://auth.example.com", new LoginOptions
+{
+    Audience = "my-api",
+});
+Console.WriteLine(token.Expiry);   // the token's exp, read without verifying it
+// send token.Value as "Authorization: Bearer <token>"
+```
+
+`LoginAsync` does not retry and does not cache.
+
+## Long-running services
+
+A `TokenSource` caches the token and gets a new one shortly before it expires. It is thread-safe; concurrent
+callers share a single login. Create one per server and audience and keep it for the application's lifetime.
+
+```csharp
+var source = new TokenSource("https://auth.example.com", new TokenSourceOptions { Audience = "my-api" });
+
+// every request gets "Authorization: Bearer <token>"
+var http = new HttpClient(new BearerTokenHandler(source, new HttpClientHandler()));
+
+// or ask for the token directly
+Token token = await source.GetTokenAsync(cancellationToken);
+```
+
+With `IHttpClientFactory` (package `AwsAuthJwt.Client.Extensions.Http`):
+
+```csharp
+services.AddSingleton(new TokenSource("https://auth.example.com", new TokenSourceOptions { Audience = "my-api" }));
+services.AddHttpClient("my-api", c => c.BaseAddress = new Uri("https://api.example.com"))
+    .AddAwsAuthJwt(sp => sp.GetRequiredService<TokenSource>());
+```
+
+Without that package: `.AddHttpMessageHandler(() => new BearerTokenHandler(source))`.
+
+Refresh behaviour:
+
+- A token is replaced `RefreshBefore` before its expiry; by default the smaller of 1 minute and 20% of its
+  lifetime, always at most half of it. A token without `exp` is used for 5 minutes.
+- If a refresh fails while the cached token is still valid, the cached token is returned and the login is retried
+  at most every 5 seconds.
+- If there is no valid token, the error is thrown, and for 1 second the same error is thrown without contacting
+  the server again.
+- A login cancelled through the caller's `CancellationToken` is not cached; other waiting callers start a new one.
+
+## Options
+
+`LoginOptions` (and `TokenSourceOptions`, which adds `RefreshBefore`):
+
+| Option | Default | |
+|---|---|---|
+| `Audience` | `"generic"` | Requested audience (`aud`), sent as `audience` and `role`. |
+| `Claims` | none | Requested claims; the server's policy sees them as `input.requested.<name>`. Names starting with `iam_` and `audience`/`role` are reserved. |
+| `IamServerId` | none | Value of the signed `X-Vault-AWS-IAM-Server-ID` header; must match the server's `IAM_SERVER_ID`. |
+| `Credentials` | AWS SDK default chain | Any `Amazon.Runtime.AWSCredentials`, e.g. `AssumeRoleAWSCredentials`. Asked on every login, so rotating credentials (IRSA, ECS, instance profiles) keep working. |
+| `HttpClient` | shared client | Client for the login request. Must not be a client that adds this library's token itself. |
+| `Timeout` | 30 s | Per login; `Timeout.InfiniteTimeSpan` disables it. Also applies to a custom `HttpClient`. |
+| `TimeProvider` | `TimeProvider.System` | Clock for signing and token lifetimes (tests). |
+| `RefreshBefore` | see above | `TokenSource` only. |
+
+The STS request is always signed for the global endpoint `https://sts.amazonaws.com/` in `us-east-1`, whatever
+region is configured.
+
+## Errors
+
+All messages start with `aws-auth-jwt: `.
+
+- `ArgumentException`: invalid server address (must be `http(s)://host[:port][/prefix]`) or reserved/empty claim
+  name, thrown before any I/O (by `TokenSource`'s constructor already).
+- `CredentialsException`: the AWS credentials could not be resolved; the cause is the `InnerException`.
+- `LoginException`: the server rejected the login. `StatusCode`, `ResponseMessage` (trimmed body, at most 512
+  characters) and `IsTransient` (429 or 5xx), message like `aws-auth-jwt: login failed: 401 Unauthorized: ...`.
+- `AwsAuthJwtException` (base of the above): transport error, timeout, invalid or oversized (> 1 MiB) response,
+  response without token, already expired token.
+- `OperationCanceledException`: the caller's `CancellationToken` was cancelled.
+
+Neither exceptions nor `Token.ToString()` contain credentials or the token value.

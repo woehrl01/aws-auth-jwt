@@ -1,0 +1,50 @@
+{
+    "name": "woehrl01/aws-auth-jwt",
+    "description": "PHP client for aws-auth-jwt: exchange the caller's AWS IAM identity for a JWT",
+    "type": "library",
+    "license": "MIT",
+    "keywords": ["aws", "iam", "sts", "jwt", "authentication", "psr-18"],
+    "homepage": "https://github.com/woehrl01/aws-auth-jwt",
+    "readme": "sdks/php/README.md",
+    "support": {
+        "issues": "https://github.com/woehrl01/aws-auth-jwt/issues",
+        "source": "https://github.com/woehrl01/aws-auth-jwt"
+    },
+    "require": {
+        "php": ">=8.1",
+        "ext-json": "*",
+        "aws/aws-sdk-php": "^3.0",
+        "guzzlehttp/guzzle": "^7.0",
+        "guzzlehttp/promises": "^1.5 || ^2.0",
+        "guzzlehttp/psr7": "^2.0",
+        "psr/clock": "^1.0",
+        "psr/http-client": "^1.0",
+        "psr/http-factory": "^1.0",
+        "psr/http-message": "^1.1 || ^2.0"
+    },
+    "require-dev": {
+        "phpstan/phpstan": "^2.1",
+        "phpunit/phpunit": "^10.5 || ^11.0",
+        "psr/simple-cache": "^3.0"
+    },
+    "suggest": {
+        "psr/simple-cache": "Share the token across short-lived PHP processes (e.g. PHP-FPM workers) with any PSR-16 cache"
+    },
+    "autoload": {
+        "psr-4": {
+            "Woehrl01\\AwsAuthJwt\\": "sdks/php/src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Woehrl01\\AwsAuthJwt\\Tests\\": "sdks/php/tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit -c sdks/php/phpunit.xml.dist",
+        "analyse": "phpstan analyse -c sdks/php/phpstan.neon.dist --no-progress --memory-limit=1G"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}
