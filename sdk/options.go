@@ -1,0 +1,141 @@
+package sdk
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+)
+
+// Option configures [Login] and [NewTokenSource].
+type Option func(*settings)
+
+// DefaultAudience is the audience the server uses when none is requested.
+const DefaultAudience = "generic"
+
+const defaultHTTPTimeout = 30 * time.Second
+
+type settings struct {
+	audience      string
+	claims        map[string]string
+	iamServerID   string
+	awsCfg        *aws.Config
+	creds         aws.CredentialsProvider
+	httpClient    *http.Client
+	refreshBefore time.Duration
+	now           func() time.Time
+
+	// provider is resolved once from creds, awsCfg or the default config.
+	providerMu sync.Mutex
+	provider   aws.CredentialsProvider
+}
+
+func newSettings(opts []Option) *settings {
+	s := &settings{
+		audience:   DefaultAudience,
+		httpClient: &http.Client{Timeout: defaultHTTPTimeout},
+		now:        time.Now,
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
+}
+
+// WithAudience sets the requested audience (the token's aud claim). The default is
+// [DefaultAudience]. It is sent as both "audience" and "role", so policies written
+// against either field keep working.
+func WithAudience(aud string) Option {
+	return func(s *settings) { s.audience = aud }
+}
+
+// WithClaims adds requested claims to the login request. The server's policy sees them
+// as input.requested.<name> and decides which ones end up in the token. Names starting
+// with "iam_" and the names "audience" and "role" are reserved.
+func WithClaims(claims map[string]string) Option {
+	return func(s *settings) {
+		s.claims = make(map[string]string, len(claims))
+		for k, v := range claims {
+			s.claims[k] = v
+		}
+	}
+}
+
+// WithIAMServerID adds the signed X-Vault-AWS-IAM-Server-ID header. It must match the
+// server's IAM_SERVER_ID, if the server sets one.
+func WithIAMServerID(id string) Option {
+	return func(s *settings) { s.iamServerID = id }
+}
+
+// WithAWSConfig uses the credentials of cfg instead of loading the default AWS config.
+// The config's region does not matter: the request is always signed for the global STS
+// endpoint in us-east-1.
+func WithAWSConfig(cfg aws.Config) Option {
+	return func(s *settings) { s.awsCfg = &cfg }
+}
+
+// WithCredentials uses p for the AWS credentials, for example an assume role provider.
+// It takes precedence over [WithAWSConfig]. Wrap providers that do not cache in
+// [aws.NewCredentialsCache], because they are asked on every login.
+func WithCredentials(p aws.CredentialsProvider) Option {
+	return func(s *settings) { s.creds = p }
+}
+
+// WithHTTPClient sets the client used to call the server. The default has a 30s timeout.
+func WithHTTPClient(c *http.Client) Option {
+	return func(s *settings) {
+		if c != nil {
+			s.httpClient = c
+		}
+	}
+}
+
+// WithRefreshBefore sets how long before its expiry a [TokenSource] replaces a token.
+// The default is the smaller of 1 minute and 20% of the token's lifetime. It is capped at
+// half the lifetime. [Login] ignores it.
+func WithRefreshBefore(d time.Duration) Option {
+	return func(s *settings) { s.refreshBefore = d }
+}
+
+// credentials returns the caller's AWS credentials. The provider is resolved once and
+// asked on every login, so rotating credentials (IRSA, ECS) keep working.
+func (s *settings) credentials(ctx context.Context) (aws.Credentials, error) {
+	p, err := s.credentialsProvider(ctx)
+	if err != nil {
+		return aws.Credentials{}, err
+	}
+	creds, err := p.Retrieve(ctx)
+	if err != nil {
+		return aws.Credentials{}, fmt.Errorf("aws-auth-jwt: retrieve AWS credentials: %w", err)
+	}
+	return creds, nil
+}
+
+func (s *settings) credentialsProvider(ctx context.Context) (aws.CredentialsProvider, error) {
+	s.providerMu.Lock()
+	defer s.providerMu.Unlock()
+	if s.provider != nil {
+		return s.provider, nil
+	}
+	switch {
+	case s.creds != nil:
+		s.provider = s.creds
+	case s.awsCfg != nil:
+		s.provider = s.awsCfg.Credentials
+	default:
+		cfg, err := config.LoadDefaultConfig(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("aws-auth-jwt: load AWS config: %w", err)
+		}
+		s.provider = cfg.Credentials
+	}
+	if s.provider == nil {
+		return nil, errors.New("aws-auth-jwt: no AWS credentials provider configured")
+	}
+	return s.provider, nil
+}
