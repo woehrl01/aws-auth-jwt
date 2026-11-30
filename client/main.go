@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -15,7 +17,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	vault "github.com/hashicorp/vault/api"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
@@ -44,17 +45,9 @@ import (
 //   - The field "role" is optional. But it must be configured on the server side.
 //   - The field "role" is used as the audience claim in the JWT token.
 //
-// - Send the request to the vault server to Login: /v1/auth/aws/login
+//   - Send the JSON object with a PUT request to the server: /v1/auth/aws/login
+//     The token is returned in the "auth.client_token" field of the response.
 func doLogin(ctx context.Context, config *Config) (string, error) {
-	vaultConfig := vault.DefaultConfig()
-	vaultConfig.Address = config.Addr
-	client, err := vault.NewClient(vaultConfig)
-	if err != nil {
-		return "", err
-	}
-	// NewClient picks up VAULT_TOKEN from the environment; never send it to this server
-	client.ClearToken()
-
 	loginData, err := awsLoginPrep(ctx, config.IAMServerID)
 	if err != nil {
 		return "", err
@@ -70,12 +63,46 @@ func doLogin(ctx context.Context, config *Config) (string, error) {
 		loginData[splited[0]] = splited[1]
 	}
 
-	authInfo, err := client.Logical().WriteWithContext(context.Background(), "auth/aws/login", loginData)
+	return sendLogin(ctx, config.Addr, loginData)
+}
+
+func sendLogin(ctx context.Context, addr string, loginData map[string]interface{}) (string, error) {
+	payload, err := json.Marshal(loginData)
 	if err != nil {
 		return "", err
 	}
 
-	return authInfo.Auth.ClientToken, nil
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, strings.TrimRight(addr, "/")+"/v1/auth/aws/login", bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("login failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var loginResponse struct {
+		Auth struct {
+			ClientToken string `json:"client_token"`
+		} `json:"auth"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&loginResponse); err != nil {
+		return "", fmt.Errorf("failed to decode login response: %w", err)
+	}
+	if loginResponse.Auth.ClientToken == "" {
+		return "", fmt.Errorf("login response did not contain a token")
+	}
+
+	return loginResponse.Auth.ClientToken, nil
 }
 
 type Config struct {
@@ -86,8 +113,8 @@ type Config struct {
 }
 
 func main() {
-	pflag.String("addr", "http://localhost:8081", "Vault server address")
-	pflag.String("role", "generic", "Vault role")
+	pflag.String("addr", "http://localhost:8081", "Server address")
+	pflag.String("role", "generic", "Role, used as the audience of the token")
 	pflag.StringSlice("claims", []string{}, "JWT claims")
 	pflag.String("iam-server-id", "", "Value of the signed X-Vault-AWS-IAM-Server-ID header, must match the server's IAM_SERVER_ID (env AWS_AUTH_JWT_IAM_SERVER_ID)")
 	pflag.Parse()
@@ -111,7 +138,7 @@ func main() {
 	fmt.Println(token)
 }
 
-// stsEndpoint is the global STS endpoint. The server's vault aws auth backend forwards the
+// stsEndpoint is the global STS endpoint. The server forwards the
 // signed request there by default, so the request must be signed for this host.
 const (
 	stsEndpoint  = "https://sts.amazonaws.com/"
@@ -137,7 +164,7 @@ func awsLoginPrep(ctx context.Context, iamServerID string) (map[string]interface
 const iamServerIDHeader = "X-Vault-AWS-IAM-Server-ID"
 
 // generateLoginData builds a signed (but not executed) STS GetCallerIdentity request and
-// returns its parts in the format expected by the vault aws auth login endpoint.
+// returns its parts in the format expected by the login endpoint (same format as the vault aws auth method).
 // If iamServerID is not empty, it is added as signed X-Vault-AWS-IAM-Server-ID header.
 func generateLoginData(ctx context.Context, creds aws.Credentials, signingTime time.Time, iamServerID string) (map[string]interface{}, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, stsEndpoint, strings.NewReader(stsLoginBody))

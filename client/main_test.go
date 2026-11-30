@@ -126,3 +126,36 @@ func TestDoLoginDoesNotSendVaultToken(t *testing.T) {
 		t.Errorf("server id header missing: %v", headers)
 	}
 }
+
+func TestSendLogin(t *testing.T) {
+	var gotMethod, gotPath, gotContentType string
+	var gotBody map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotContentType = r.Method, r.URL.Path, r.Header.Get("Content-Type")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		if gotBody["role"] == "denied" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"auth":{"client_token":"the-token"}}`))
+	}))
+	defer server.Close()
+
+	token, err := sendLogin(context.Background(), server.URL+"/", map[string]interface{}{"role": "app"})
+	if err != nil {
+		t.Fatalf("sendLogin failed: %v", err)
+	}
+	if token != "the-token" {
+		t.Errorf("unexpected token: %s", token)
+	}
+	if gotMethod != http.MethodPut || gotPath != "/v1/auth/aws/login" || gotContentType != "application/json" {
+		t.Errorf("unexpected request: %s %s (%s)", gotMethod, gotPath, gotContentType)
+	}
+	if gotBody["role"] != "app" {
+		t.Errorf("unexpected body: %v", gotBody)
+	}
+
+	if _, err := sendLogin(context.Background(), server.URL, map[string]interface{}{"role": "denied"}); err == nil {
+		t.Errorf("expected error for unauthorized login")
+	}
+}

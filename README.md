@@ -473,12 +473,12 @@ On Ctrl-C, or shortly before the `go test` timeout, the suite prints diagnostics
 
 ## Prior art
 
-- [hashicorp/vault](https://github.com/hashicorp/vault): this project reuses Vault's AWS auth method for STS-based validation.
+- [hashicorp/vault](https://github.com/hashicorp/vault): the login API and the STS request validation follow Vault's AWS auth method, so Vault clients work unchanged.
 - [kubernetes-sigs/aws-iam-authenticator](https://github.com/kubernetes-sigs/aws-iam-authenticator): uses the same mechanism to authenticate IAM identities to Kubernetes.
 
 ## Disclaimer
 
-This service wraps the Vault AWS auth method for token validation. This project is not affiliated with HashiCorp, Inc. or Amazon Web Services (AWS) in any way.
+This project is not affiliated with HashiCorp, Inc. or Amazon Web Services (AWS) in any way.
 
 ---
 

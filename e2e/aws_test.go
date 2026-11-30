@@ -112,9 +112,10 @@ spec:
           readinessProbe:
             httpGet: {path: /_floci/health, port: http}
         # Serves https://sts.amazonaws.com for aws-auth-jwt and adapts two floci/AWS
-        # differences for the STS calls made by Vault's AWS auth backend:
-        # - Vault only accepts "Content-Type: text/xml" (as sent by AWS), floci answers "application/xml".
-        # - Vault requests "https://sts.amazonaws.com//", which AWS accepts but floci rejects with 400.
+        # differences for the STS calls made by aws-auth-jwt:
+        # - aws-auth-jwt only accepts "Content-Type: text/xml" (as sent by AWS), floci answers "application/xml".
+        # - Releases based on Vault's AWS auth backend (still installed by the migration test) request
+        #   "https://sts.amazonaws.com//", which AWS accepts but floci rejects with 400.
         # Everything else, including the signed Host header, is passed through untouched.
         - name: sts-proxy
           image: %[5]s
