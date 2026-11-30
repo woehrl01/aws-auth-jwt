@@ -388,3 +388,83 @@ func TestSTSUpstream_ClientURLCannotChangeDestination(t *testing.T) {
 		})
 	}
 }
+
+// presignedGetLogin builds a login with a presigned GET GetCallerIdentity URL, as sent by
+// clients that sign the query string instead of the headers. Like in Vault, X-Amz-Expires
+// is not part of the default allowlist of X-Amz-* query parameters, so it is not included.
+func presignedGetLogin(signedHeaders string, headers map[string]interface{}) map[string]interface{} {
+	query := "Action=GetCallerIdentity&Version=2011-06-15" +
+		"&X-Amz-Algorithm=AWS4-HMAC-SHA256" +
+		"&X-Amz-Credential=AKID%2F20260102%2Fus-east-1%2Fsts%2Faws4_request" +
+		"&X-Amz-Date=20260102T030405Z" +
+		"&X-Amz-SignedHeaders=" + signedHeaders +
+		"&X-Amz-Signature=abc"
+	return map[string]interface{}{
+		"iam_http_request_method": "GET",
+		"iam_request_url":         b64("https://sts.amazonaws.com/?" + query),
+		"iam_request_headers":     headers,
+	}
+}
+
+func TestSTSUpstream_PresignedGetLogin(t *testing.T) {
+	sts, requests := newFakeSTS(t)
+	u := newTestUpstream(sts.URL, "")
+
+	data := presignedGetLogin("host", map[string]interface{}{"Host": "sts.amazonaws.com"})
+	resp := u.executeUpstreamLogin(context.Background(), data)
+	if !resp.LoginSucceeded {
+		t.Fatalf("login failed: %s", resp.Error.ErrorMessage)
+	}
+	if resp.Success.RoleArn != "arn:aws:iam::123456789012:role/my-role" {
+		t.Errorf("unexpected identity: %+v", resp.Success)
+	}
+
+	if len(*requests) != 1 {
+		t.Fatalf("expected 1 STS request, got %d", len(*requests))
+	}
+	got := (*requests)[0]
+	if got.method != http.MethodGet || got.body != "" || got.host != "sts.amazonaws.com" {
+		t.Errorf("unexpected STS request: %+v", got)
+	}
+	// The signed query must be forwarded unchanged, as the signature covers it.
+	wantURI := "/?Action=GetCallerIdentity&Version=2011-06-15&X-Amz-Algorithm=AWS4-HMAC-SHA256" +
+		"&X-Amz-Credential=AKID%2F20260102%2Fus-east-1%2Fsts%2Faws4_request" +
+		"&X-Amz-Date=20260102T030405Z&X-Amz-SignedHeaders=host&X-Amz-Signature=abc"
+	if got.requestURI != wantURI {
+		t.Errorf("query was not forwarded unchanged:\n got %s\nwant %s", got.requestURI, wantURI)
+	}
+}
+
+func TestSTSUpstream_PresignedGetServerIdHeader(t *testing.T) {
+	serverID := map[string]interface{}{"X-Vault-Aws-Iam-Server-Id": "my-server"}
+	tests := []struct {
+		name          string
+		signedHeaders string
+		headers       map[string]interface{}
+		wantOK        bool
+	}{
+		{"signed and correct", "host%3Bx-vault-aws-iam-server-id", serverID, true},
+		{"missing header", "host%3Bx-vault-aws-iam-server-id", map[string]interface{}{"Host": "sts.amazonaws.com"}, false},
+		{"wrong value", "host%3Bx-vault-aws-iam-server-id", map[string]interface{}{"X-Vault-Aws-Iam-Server-Id": "other-server"}, false},
+		{"not signed", "host", serverID, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sts, requests := newFakeSTS(t)
+			u := newTestUpstream(sts.URL, "my-server")
+
+			resp := u.executeUpstreamLogin(context.Background(), presignedGetLogin(tt.signedHeaders, tt.headers))
+			if resp.LoginSucceeded != tt.wantOK {
+				t.Fatalf("LoginSucceeded = %v, want %v (%+v)", resp.LoginSucceeded, tt.wantOK, resp.Error)
+			}
+			if !tt.wantOK {
+				if !strings.Contains(resp.Error.ErrorMessage, iamServerIdHeader) {
+					t.Errorf("unexpected error: %s", resp.Error.ErrorMessage)
+				}
+				if len(*requests) != 0 {
+					t.Errorf("rejected requests must not reach STS, got %d requests", len(*requests))
+				}
+			}
+		})
+	}
+}

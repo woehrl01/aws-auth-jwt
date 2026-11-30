@@ -370,6 +370,8 @@ chmod +x aws_auth_jwt_client
 
 If the server sets `IAM_SERVER_ID`, pass the same value with `--iam-server-id` (or `AWS_AUTH_JWT_IAM_SERVER_ID`).
 
+To verify the server against a private CA, use `--ca-cert` (a PEM file) or `--ca-path` (a directory of PEM files). For mutual TLS, use `--client-cert` and `--client-key`. Each flag can also be set with an environment variable: `AWS_AUTH_JWT_CA_CERT`, `AWS_AUTH_JWT_CA_PATH`, `AWS_AUTH_JWT_CLIENT_CERT` and `AWS_AUTH_JWT_CLIENT_KEY`. The Vault client variables `VAULT_CACERT`, `VAULT_CAPATH`, `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY` are also honored. The client won't follow redirects from HTTPS to HTTP.
+
 The token is printed to stdout, so it's easy to use in scripts:
 
 ```bash

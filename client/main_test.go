@@ -74,7 +74,7 @@ func TestSendLogin(t *testing.T) {
 	}))
 	defer server.Close()
 
-	token, err := sendLogin(context.Background(), server.URL+"/", map[string]interface{}{"role": "app"})
+	token, err := sendLogin(context.Background(), server.Client(), server.URL+"/", map[string]interface{}{"role": "app"})
 	if err != nil {
 		t.Fatalf("sendLogin failed: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestSendLogin(t *testing.T) {
 		t.Errorf("unexpected body: %v", gotBody)
 	}
 
-	if _, err := sendLogin(context.Background(), server.URL, map[string]interface{}{"role": "denied"}); err == nil {
+	if _, err := sendLogin(context.Background(), server.Client(), server.URL, map[string]interface{}{"role": "denied"}); err == nil {
 		t.Errorf("expected error for unauthorized login")
 	}
 }

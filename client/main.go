@@ -61,10 +61,15 @@ func doLogin(ctx context.Context, config *Config) (string, error) {
 		loginData[splited[0]] = splited[1]
 	}
 
-	return sendLogin(ctx, config.Addr, loginData)
+	client, err := newHTTPClient(config.TLS)
+	if err != nil {
+		return "", err
+	}
+
+	return sendLogin(ctx, client, config.Addr, loginData)
 }
 
-func sendLogin(ctx context.Context, addr string, loginData map[string]interface{}) (string, error) {
+func sendLogin(ctx context.Context, client *http.Client, addr string, loginData map[string]interface{}) (string, error) {
 	payload, err := json.Marshal(loginData)
 	if err != nil {
 		return "", err
@@ -76,7 +81,6 @@ func sendLogin(ctx context.Context, addr string, loginData map[string]interface{
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -104,27 +108,60 @@ func sendLogin(ctx context.Context, addr string, loginData map[string]interface{
 }
 
 type Config struct {
-	Addr        string   `mapstructure:"addr"`
-	Role        string   `mapstructure:"role"`
-	Claims      []string `mapstructure:"claims"`
-	IAMServerID string   `mapstructure:"iam-server-id"`
+	Addr        string    `mapstructure:"addr"`
+	Role        string    `mapstructure:"role"`
+	Claims      []string  `mapstructure:"claims"`
+	IAMServerID string    `mapstructure:"iam-server-id"`
+	TLS         TLSConfig `mapstructure:",squash"`
+}
+
+// loadConfig reads the configuration from the command line arguments and the environment.
+func loadConfig(args []string) (*Config, error) {
+	fs := pflag.NewFlagSet("client", pflag.ContinueOnError)
+	fs.String("addr", "http://localhost:8081", "Server address")
+	fs.String("role", "generic", "Role, used as the audience of the token")
+	fs.StringSlice("claims", []string{}, "JWT claims")
+	fs.String("iam-server-id", "", "Value of the signed X-Vault-AWS-IAM-Server-ID header, must match the server's IAM_SERVER_ID (env AWS_AUTH_JWT_IAM_SERVER_ID)")
+	fs.String("ca-cert", "", "PEM encoded CA certificate to verify the server (env AWS_AUTH_JWT_CA_CERT or VAULT_CACERT)")
+	fs.String("ca-path", "", "Directory of PEM encoded CA certificates to verify the server (env AWS_AUTH_JWT_CA_PATH or VAULT_CAPATH)")
+	fs.String("client-cert", "", "PEM encoded client certificate for mutual TLS (env AWS_AUTH_JWT_CLIENT_CERT or VAULT_CLIENT_CERT)")
+	fs.String("client-key", "", "PEM encoded private key of the client certificate (env AWS_AUTH_JWT_CLIENT_KEY or VAULT_CLIENT_KEY)")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+
+	v := viper.New()
+	if err := v.BindPFlags(fs); err != nil {
+		return nil, err
+	}
+	envs := map[string][]string{
+		"iam-server-id": {"AWS_AUTH_JWT_IAM_SERVER_ID"},
+		// VAULT_* names are still honored, as the client used to be based on the Vault client
+		"ca-cert":     {"AWS_AUTH_JWT_CA_CERT", "VAULT_CACERT"},
+		"ca-path":     {"AWS_AUTH_JWT_CA_PATH", "VAULT_CAPATH"},
+		"client-cert": {"AWS_AUTH_JWT_CLIENT_CERT", "VAULT_CLIENT_CERT"},
+		"client-key":  {"AWS_AUTH_JWT_CLIENT_KEY", "VAULT_CLIENT_KEY"},
+	}
+	for key, names := range envs {
+		if err := v.BindEnv(append([]string{key}, names...)...); err != nil {
+			return nil, err
+		}
+	}
+
+	config := &Config{}
+	if err := v.Unmarshal(config); err != nil {
+		return nil, err
+	}
+	return config, nil
 }
 
 func main() {
-	pflag.String("addr", "http://localhost:8081", "Server address")
-	pflag.String("role", "generic", "Role, used as the audience of the token")
-	pflag.StringSlice("claims", []string{}, "JWT claims")
-	pflag.String("iam-server-id", "", "Value of the signed X-Vault-AWS-IAM-Server-ID header, must match the server's IAM_SERVER_ID (env AWS_AUTH_JWT_IAM_SERVER_ID)")
-	pflag.Parse()
-	viper.BindPFlags(pflag.CommandLine)
-	viper.BindEnv("iam-server-id", "AWS_AUTH_JWT_IAM_SERVER_ID")
-
 	// logs go to stderr so that stdout only contains the token
 	log.SetOutput(os.Stderr)
 	logging.RedirectAll()
 
-	config := &Config{}
-	if err := viper.Unmarshal(&config); err != nil {
+	config, err := loadConfig(os.Args[1:])
+	if err != nil {
 		log.Fatal(err)
 	}
 
