@@ -188,3 +188,24 @@ resp, err := client.Get("https://payments.example.com/v1/orders")
 - How the ~1s failure window and the 5s retry interval are implemented (tested with a fixed clock).
 - Whether `Login` builds a new default config on every call or caches it within the package.
   Correctness doesn't depend on it.
+
+## Calls made during implementation
+
+- **Dependency floors:** `github.com/aws/aws-sdk-go-v2` v1.36.0, `.../config` v1.29.0 (early 2025)
+  and `golang.org/x/oauth2` v0.34.0. The main module keeps its newer versions; minimum version
+  selection picks those for the server and CLI builds.
+- **`ErrCredentials`** (added to the API): errors from resolving AWS credentials wrap this sentinel.
+  The CLI doesn't retry them, because the AWS credential chain already retries itself (found when
+  the client image without credentials spent 15s retrying IMDS). Callers can use it to tell a
+  missing AWS identity from a failing server.
+- **`DefaultAudience`** is exported (`"generic"`), so the CLI flag default refers to it.
+- **`WithRefreshBefore`** is capped at half the token's lifetime, so a margin longer than the
+  lifetime doesn't cause a login on every call.
+- **A token without `exp`** is used for the full 5 minutes, then replaced.
+- **An already expired token** from the server is a failure for the `TokenSource`
+  (`errExpiredToken`), throttled like any other failed login. `Login` returns it as is.
+- **`Token.Valid`** treats a token without `exp` as valid.
+- **CLI:** `--claims a=b=c` now means claim `a` with value `b=c` (it used to be an error). The CLI
+  no longer calls `logging.RedirectAll`, because it has no Vault or klog logs to redirect.
+- **Dockerfiles** copy `sdk/go.mod` and `sdk/go.sum` before `go mod download`, because the
+  `replace` needs them.
