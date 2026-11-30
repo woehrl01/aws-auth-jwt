@@ -330,3 +330,61 @@ func TestParseIamArn(t *testing.T) {
 		}
 	}
 }
+
+// recordingTransport answers every request like STS and records where it was sent to.
+type recordingTransport struct{ hosts []string }
+
+func (rt *recordingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	rt.hosts = append(rt.hosts, r.URL.Scheme+"://"+r.URL.Host)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/xml"}},
+		Body:       io.NopCloser(strings.NewReader(callerIdentityResponse)),
+		Request:    r,
+	}, nil
+}
+
+// Regression test: client controlled iam_request_url values must never change the
+// destination of the STS request (e.g. "https:@attacker.example/" concatenated to the
+// endpoint becomes "https://sts.amazonaws.com@attacker.example/").
+func TestSTSUpstream_ClientURLCannotChangeDestination(t *testing.T) {
+	tests := []struct {
+		url        string
+		wantReject bool
+	}{
+		{"https:@attacker.example/", true},
+		{"https:attacker.example", true},
+		{".attacker.example/", true},
+		{"attacker.example/", true},
+		{"@attacker.example/", true},
+		{"/", true},
+		{"https://user@attacker.example/", true},
+		{"https://sts.amazonaws.com@attacker.example/", true},
+		{"//attacker.example/", false},
+		{"https://attacker.example/", false},
+		{"https://sts.amazonaws.com//attacker.example/", false},
+		{"https://sts.amazonaws.com/@attacker.example/", false},
+		{"https://sts.amazonaws.com/%2F%2Fattacker.example/", false},
+		{"https://sts.amazonaws.com/#@attacker.example/", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.url, func(t *testing.T) {
+			rt := &recordingTransport{}
+			u := newTestUpstream(defaultSTSEndpoint, "")
+			u.httpClient.Transport = rt
+
+			data := loginData(nil)
+			data["iam_request_url"] = b64(tt.url)
+			resp := u.executeUpstreamLogin(context.Background(), data)
+
+			if tt.wantReject && resp.LoginSucceeded {
+				t.Errorf("expected %q to be rejected", tt.url)
+			}
+			for _, host := range rt.hosts {
+				if host != defaultSTSEndpoint {
+					t.Errorf("STS request for %q was sent to %s", tt.url, host)
+				}
+			}
+		})
+	}
+}

@@ -215,6 +215,15 @@ func parseHeaders(raw interface{}) (http.Header, error) {
 }
 
 func validateLoginIamRequestUrl(method string, parsedUrl *url.URL) error {
+	// Only absolute URLs with a host and an absolute path are accepted. Opaque ("https:@evil/")
+	// or relative ("evil/") URLs could otherwise change the destination of the STS request.
+	if parsedUrl.Opaque != "" || parsedUrl.Host == "" || parsedUrl.User != nil {
+		return errors.New("iam_request_url must be an absolute URL with a host")
+	}
+	if parsedUrl.Path != "" && !strings.HasPrefix(parsedUrl.Path, "/") {
+		return errors.New("iam_request_url must have an absolute path")
+	}
+
 	switch method {
 	case http.MethodGet:
 		actions := parsedUrl.Query()["Action"]
@@ -341,11 +350,31 @@ type getCallerIdentityResult struct {
 var errInvalidGetCallerIdentityResponse = errors.New("body of GetCallerIdentity is invalid")
 
 func (u *stsUpstream) buildRequest(ctx context.Context, method string, parsedUrl *url.URL, body string, headers http.Header) (*http.Request, error) {
-	// Only the request URI of the client is used, the host is always the configured STS endpoint.
-	// This prevents the server from being used as a proxy to arbitrary hosts.
-	request, err := http.NewRequestWithContext(ctx, method, u.endpoint+parsedUrl.RequestURI(), strings.NewReader(body))
+	// Only the path and query of the client URL are used, the scheme and host always come from
+	// the configured STS endpoint. The URL is assembled from parts, never by string concatenation,
+	// so client input can't change the destination and the server can't be used as a proxy.
+	endpoint, err := url.Parse(u.endpoint)
 	if err != nil {
 		return nil, err
+	}
+	target := *endpoint
+	target.Path = parsedUrl.Path
+	target.RawPath = parsedUrl.RawPath
+	target.RawQuery = parsedUrl.RawQuery
+	target.Fragment = ""
+	if target.Path == "" {
+		target.Path = "/"
+	}
+	if target.Scheme != endpoint.Scheme || target.Host != endpoint.Host || target.User != nil {
+		return nil, errors.New("refusing to send STS request to an unexpected destination")
+	}
+
+	request, err := http.NewRequestWithContext(ctx, method, target.String(), strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	if request.URL.Host != endpoint.Host {
+		return nil, errors.New("refusing to send STS request to an unexpected destination")
 	}
 	// The signature covers the host the client signed for, so it must be sent unchanged.
 	request.Host = parsedUrl.Host
