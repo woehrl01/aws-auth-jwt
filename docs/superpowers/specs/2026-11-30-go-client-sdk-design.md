@@ -209,3 +209,8 @@ resp, err := client.Get("https://payments.example.com/v1/orders")
   no longer calls `logging.RedirectAll`, because it has no Vault or klog logs to redirect.
 - **Dockerfiles** copy `sdk/go.mod` and `sdk/go.sum` before `go mod download`, because the
   `replace` needs them.
+- **After rebasing onto #41:** the CLI keeps #41's TLS flags and the TLS-related `VAULT_*`
+  variables (`--ca-cert`, `--ca-path`, `--client-cert`, `--client-key`, `--tls-server-name`) and
+  its HTTP client, passed to the SDK via `WithHTTPClient`. The SDK's default client also refuses
+  https→http redirects. The CLI retries connection errors and timeouts, but not refused redirects
+  or TLS verification failures.

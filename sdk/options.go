@@ -2,6 +2,7 @@ package sdk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -37,7 +38,7 @@ type settings struct {
 func newSettings(opts []Option) *settings {
 	s := &settings{
 		audience:   DefaultAudience,
-		httpClient: &http.Client{Timeout: defaultHTTPTimeout},
+		httpClient: &http.Client{Timeout: defaultHTTPTimeout, CheckRedirect: refuseDowngrade},
 		now:        time.Now,
 	}
 	for _, opt := range opts {
@@ -85,7 +86,9 @@ func WithCredentials(p aws.CredentialsProvider) Option {
 	return func(s *settings) { s.creds = p }
 }
 
-// WithHTTPClient sets the client used to call the server. The default has a 30s timeout.
+// WithHTTPClient sets the client used to call the server. The default has a 30s timeout
+// and refuses redirects from https to http, which would resend the signed login request
+// in plain text; a custom client should do the same.
 func WithHTTPClient(c *http.Client) Option {
 	return func(s *settings) {
 		if c != nil {
@@ -144,4 +147,16 @@ func (s *settings) credentialsProvider(ctx context.Context) (aws.CredentialsProv
 // region the login request is signed for; a configured region is kept.
 func loadDefaultConfig(ctx context.Context) (aws.Config, error) {
 	return config.LoadDefaultConfig(ctx, config.WithDefaultRegion(stsRegion))
+}
+
+// refuseDowngrade keeps net/http's redirect limit, but refuses redirects from https to
+// http: for 307/308 the signed (replayable) login request would be sent in plain text.
+func refuseDowngrade(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing to follow redirect from https to %s", req.URL.Scheme)
+	}
+	return nil
 }

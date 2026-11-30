@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -227,5 +228,25 @@ func TestDefaultConfigRegionFallback(t *testing.T) {
 	}
 	if cfg.Region != "eu-central-1" {
 		t.Errorf("region = %q, want the configured eu-central-1", cfg.Region)
+	}
+}
+
+func TestLoginRefusesHTTPSToHTTPRedirect(t *testing.T) {
+	plain := newFakeServer(t, issue(time.Now, time.Hour))
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+r.URL.Path, http.StatusPermanentRedirect)
+	}))
+	defer secure.Close()
+
+	// the default client, trusting the test server's certificate
+	trusting := func(s *settings) {
+		s.httpClient.Transport = secure.Client().Transport
+	}
+	_, err := Login(context.Background(), secure.URL, testCreds, trusting)
+	if err == nil || !strings.Contains(err.Error(), "refusing to follow redirect") {
+		t.Errorf("want the redirect refused, got %v", err)
+	}
+	if n := plain.logins.Load(); n != 0 {
+		t.Errorf("the signed login request was sent in plain text")
 	}
 }

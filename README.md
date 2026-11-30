@@ -408,8 +408,7 @@ chmod +x aws_auth_jwt_client
 
 If the server sets `IAM_SERVER_ID`, pass the same value with `--iam-server-id` (or `AWS_AUTH_JWT_IAM_SERVER_ID`). Network errors and temporary server errors (429, 5xx) are retried twice.
 
-> [!NOTE]
-> The CLI is built on the Go SDK. Earlier versions used the Vault client and therefore also read `VAULT_*` variables such as `VAULT_CACERT`, `VAULT_SKIP_VERIFY` or `VAULT_CLIENT_TIMEOUT`. These are ignored now. For a private CA, set `SSL_CERT_FILE`.
+The CLI is built on the [Go SDK](#go-sdk). Of the Vault client variables earlier versions read, only the TLS ones below are still honored; others such as `VAULT_SKIP_VERIFY` or `VAULT_CLIENT_TIMEOUT` are ignored.
 
 To verify the server against a private CA, use `--ca-cert` (a PEM file) or `--ca-path` (a directory of PEM files). For mutual TLS, use `--client-cert` and `--client-key`. To verify the certificate against a different host name than the one in `--addr` (for example when connecting through an IP address or a tunnel), use `--tls-server-name`. Each flag can also be set with an environment variable: `AWS_AUTH_JWT_CA_CERT`, `AWS_AUTH_JWT_CA_PATH`, `AWS_AUTH_JWT_CLIENT_CERT`, `AWS_AUTH_JWT_CLIENT_KEY` and `AWS_AUTH_JWT_TLS_SERVER_NAME`. The Vault client variables `VAULT_CACERT`, `VAULT_CAPATH`, `VAULT_CLIENT_CERT`, `VAULT_CLIENT_KEY` and `VAULT_TLS_SERVER_NAME` are also honored. The client won't follow redirects from HTTPS to HTTP.
 
