@@ -48,6 +48,7 @@ service:
 # exposing the server (e.g. for OIDC discovery) doesn't expose them. A separate ClusterIP
 # service "<fullname>-metrics" points at it.
 metrics:
+  # must differ from 8081; set it here, not with env.METRICS_PORT
   port: 9090
   service:
     enabled: true

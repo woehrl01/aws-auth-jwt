@@ -1,3 +1,9 @@
+{{- if hasKey (.Values.env | default dict) "METRICS_PORT" }}
+{{- fail "set the metrics port with metrics.port, not env.METRICS_PORT: the container port and the metrics Service follow metrics.port" }}
+{{- end }}
+{{- if eq (int .Values.metrics.port) 8081 }}
+{{- fail "metrics.port must differ from 8081, the port of the API" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
