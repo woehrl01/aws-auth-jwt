@@ -17,7 +17,6 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -29,10 +28,6 @@ const (
 	iamServerIdHeader  = "X-Vault-AWS-IAM-Server-ID"
 	amzHeaderPrefix    = "X-Amz-"
 	amzSignedHeaders   = "X-Amz-SignedHeaders"
-	amzExpires         = "X-Amz-Expires"
-
-	// maxPresignExpirySeconds matches the ~15 minutes STS accepts header-signed requests for.
-	maxPresignExpirySeconds = 900
 
 	stsMaxRetries      = 3
 	stsRetryWaitMin    = 500 * time.Millisecond
@@ -41,6 +36,9 @@ const (
 )
 
 // Only these X-Amz-* headers may be forwarded to STS, see vault builtin/credential/aws/backend.go.
+// X-Amz-Expires is deliberately not allowed: it would let the signer extend the validity of a
+// presigned GET login (and so the replay window of a captured one) to up to 7 days, instead of
+// the ~15 minutes STS accepts other signed requests for.
 var allowedSTSRequestHeaders = []string{
 	"X-Amz-Algorithm",
 	"X-Amz-Content-Sha256",
@@ -286,13 +284,7 @@ func validateAllowedSTSHeaders(headers http.Header) error {
 }
 
 func validateAllowedSTSQueryValues(params url.Values) error {
-	for k, values := range params {
-		if k == amzExpires {
-			if err := validatePresignExpiry(values); err != nil {
-				return err
-			}
-			continue
-		}
+	for k := range params {
 		h := textproto.CanonicalMIMEHeaderKey(k)
 		if h == "X-Amz-Signedheaders" {
 			h = amzSignedHeaders
@@ -300,21 +292,6 @@ func validateAllowedSTSQueryValues(params url.Values) error {
 		if strings.HasPrefix(h, amzHeaderPrefix) && !slices.Contains(allowedSTSRequestHeaders, k) {
 			return errors.New("invalid request query param: " + k)
 		}
-	}
-	return nil
-}
-
-// validatePresignExpiry allows X-Amz-Expires of presigned GET logins (set by most presigners,
-// e.g. boto3, AWS SDK for JavaScript v3 and Go v1), but caps it. A longer validity would let a
-// captured presigned URL be replayed for up to 7 days, while header-signed POST logins are only
-// accepted by STS for ~15 minutes.
-func validatePresignExpiry(values []string) error {
-	if len(values) != 1 {
-		return errors.New("invalid request query param: " + amzExpires)
-	}
-	seconds, err := strconv.Atoi(values[0])
-	if err != nil || seconds < 1 || seconds > maxPresignExpirySeconds {
-		return fmt.Errorf("%s must be between 1 and %d seconds", amzExpires, maxPresignExpirySeconds)
 	}
 	return nil
 }

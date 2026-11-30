@@ -349,7 +349,7 @@ To keep the old behaviour (mounted secret, no rotation), set `keyRotation.enable
 What the service does for you, and what you need to configure:
 
 - **Deny by default.** Without a policy, no tokens are issued. Restrict `allow` to your AWS accounts and audiences, and check the audience via `input.audience`, which is always the token's `aud`.
-- **Replay protection.** A signed login request is valid for about 15 minutes, and anyone who receives it could replay it, including another service that accepts the same login API. Set `IAM_SERVER_ID` (chart: `jwt.iamServerId`) so that only requests signed for this server are accepted.
+- **Replay protection.** A signed login request is valid for about 15 minutes, and anyone who receives it could replay it, including another service that accepts the same login API. Set `IAM_SERVER_ID` (chart: `jwt.iamServerId`) so that only requests signed for this server are accepted. Presigned GET logins with an `X-Amz-Expires` parameter are rejected, because it would let the signer extend that window to up to 7 days.
 - **Request limits.** Login bodies are limited to 1 MiB, the HTTP server enforces read, write and idle timeouts, and the STS round trip is bounded to 10 seconds.
 - **No credentials in logs.** The signed STS request is redacted from debug logs, and the client never forwards a `VAULT_TOKEN` from its environment.
 - **Hardened container.** The image runs as non-root (`65532`), and the chart defaults to a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile.
