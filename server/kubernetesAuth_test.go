@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +22,7 @@ import (
 
 	jose "github.com/go-jose/go-jose/v4"
 	josejwt "github.com/go-jose/go-jose/v4/jwt"
+	"golang.org/x/time/rate"
 )
 
 const testK8sAudience = "aws-auth-jwt"
@@ -52,10 +55,6 @@ func (c *testCluster) jwksJSON(t *testing.T) json.RawMessage {
 		t.Fatal(err)
 	}
 	return b
-}
-
-func (c *testCluster) config(t *testing.T) kubernetesClusterConfig {
-	return kubernetesClusterConfig{Name: c.name, Issuer: c.issuer, JWKS: c.jwksJSON(t)}
 }
 
 // saToken describes a service account token to sign.
@@ -115,57 +114,55 @@ func (s *saToken) sign(t *testing.T) string {
 	return raw
 }
 
+// newTestVerifier returns a verifier that gets the keys of the clusters without
+// discovery. Issuers of other clusters have no keys.
 func newTestVerifier(t *testing.T, clusters ...*testCluster) *kubernetesVerifier {
 	t.Helper()
-	cfg := &kubernetesAuthConfig{Audience: testK8sAudience}
-	for _, c := range clusters {
-		cfg.Clusters = append(cfg.Clusters, c.config(t))
+	return &kubernetesVerifier{
+		audience: testK8sAudience,
+		maxTTL:   defaultMaxTokenTTL,
+		now:      time.Now,
+		keys: newIssuerKeySets(func(_ context.Context, issuer string) (*jose.JSONWebKeySet, error) {
+			for _, c := range clusters {
+				if c.issuer == issuer {
+					set := c.jwks()
+					return &set, nil
+				}
+			}
+			return nil, errors.New("unknown issuer")
+		}),
 	}
-	v, err := newKubernetesVerifier(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return v
 }
 
-func TestKubernetesVerifierConfig(t *testing.T) {
-	a := newTestCluster(t, "a", "https://a.example.com")
-	b := newTestCluster(t, "b", "https://b.example.com")
-	jwksA := a.jwksJSON(t)
-	jwksAString, _ := json.Marshal(string(jwksA))
-	privateJWKS, _ := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: a.key, KeyID: "private"}}})
+// parseAndVerify runs both steps, like the handler does if the precheck allows it.
+func parseAndVerify(v *kubernetesVerifier, raw string) (*kubernetesIdentity, error) {
+	u, err := v.parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	return v.verify(context.Background(), u)
+}
 
+func TestKubernetesAuthSettings(t *testing.T) {
+	valid := kubernetesAuthSettings{enabled: true, audience: testK8sAudience, maxTokenTTL: time.Hour}
 	cases := []struct {
 		name    string
-		cfg     kubernetesAuthConfig
+		modify  func(s *kubernetesAuthSettings)
 		wantErr string
 	}{
-		{"valid", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{a.config(t), b.config(t)}}, ""},
-		{"jwks as string", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{{Name: "a", Issuer: "x", JWKS: jwksAString}}}, ""},
-		{"discovery", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{{Name: "a", Issuer: "https://a.example.com"}}}, ""},
-		{"jwks url", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{{Name: "a", Issuer: "a", JWKSURL: "https://a.example.com/keys"}}}, ""},
-		{"no audience", kubernetesAuthConfig{Clusters: []kubernetesClusterConfig{a.config(t)}}, "audience is required"},
-		{"api server audience", kubernetesAuthConfig{Audience: "https://kubernetes.default.svc.cluster.local", Clusters: []kubernetesClusterConfig{a.config(t)}}, "API server audience"},
-		{"audience is issuer", kubernetesAuthConfig{Audience: a.issuer, Clusters: []kubernetesClusterConfig{a.config(t)}}, "is the cluster's issuer"},
-		{"no clusters", kubernetesAuthConfig{Audience: testK8sAudience}, "at least one cluster"},
-		{"invalid ttl", kubernetesAuthConfig{Audience: testK8sAudience, MaxTokenTTL: "-1m", Clusters: []kubernetesClusterConfig{a.config(t)}}, "maxTokenTTL"},
-		{"invalid name", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{{Name: "prod:eu", Issuer: "x", JWKS: jwksA}}}, "DNS label"},
-		{"duplicate name", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{a.config(t), {Name: "a", Issuer: "other", JWKS: jwksA}}}, "duplicate name"},
-		{"duplicate issuer", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{a.config(t), {Name: "b", Issuer: a.issuer, JWKS: jwksA}}}, "unique service account issuer"},
-		{"no issuer", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{{Name: "a", JWKS: jwksA}}}, "issuer is required"},
-		{"two key sources", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{{Name: "a", Issuer: "x", JWKS: jwksA, JWKSURL: "https://x/keys"}}}, "only one of"},
-		{"discovery needs https", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{{Name: "a", Issuer: "http://a.example.com"}}}, "not an https URL"},
-		{"jwks url needs https", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{{Name: "a", Issuer: "a", JWKSURL: "http://a.example.com/keys"}}}, "not an https URL"},
-		{"invalid jwks", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{{Name: "a", Issuer: "x", JWKS: json.RawMessage(`{"keys": []}`)}}}, "no keys"},
-		{"private key in jwks", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{{Name: "a", Issuer: "x", JWKS: privateJWKS}}}, "not a valid public key"},
-		{"in cluster outside kubernetes", kubernetesAuthConfig{Audience: testK8sAudience, Clusters: []kubernetesClusterConfig{{Name: "a", Issuer: "x", InCluster: true}}}, "requires running inside Kubernetes"},
+		{"valid", func(*kubernetesAuthSettings) {}, ""},
+		{"no audience", func(s *kubernetesAuthSettings) { s.audience = "" }, "must not be empty"},
+		{"api server audience", func(s *kubernetesAuthSettings) { s.audience = "https://kubernetes.default.svc.cluster.local" }, "API server audience"},
+		{"short api server audience", func(s *kubernetesAuthSettings) { s.audience = "kubernetes" }, "API server audience"},
+		{"issuer as audience", func(s *kubernetesAuthSettings) { s.audience = "https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLE" }, "API server audience or issuer"},
+		{"invalid ttl", func(s *kubernetesAuthSettings) { s.maxTokenTTL = 0 }, "must be positive"},
+		{"missing ca file", func(s *kubernetesAuthSettings) { s.caFile = filepath.Join(t.TempDir(), "missing") }, "KUBERNETES_AUTH_CA_FILE"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "in cluster outside kubernetes" && os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
-				t.Skip("running inside Kubernetes")
-			}
-			_, err := newKubernetesVerifier(&tc.cfg)
+			s := valid
+			tc.modify(&s)
+			_, err := newKubernetesVerifier(s)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -179,51 +176,108 @@ func TestKubernetesVerifierConfig(t *testing.T) {
 	}
 }
 
-func TestLoadKubernetesAuthConfig(t *testing.T) {
-	dir := t.TempDir()
-	file := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(file, []byte(`
-audience: aws-auth-jwt
-maxTokenTTL: 15m
-clusters:
-  - name: prod-eu
-    issuer: https://oidc.eks.eu-central-1.amazonaws.com/id/ABC
-  - name: onprem
-    issuer: https://k8s.onprem.example.com
-    jwks: |
-      {"keys": []}
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := loadKubernetesAuthConfig(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Audience != "aws-auth-jwt" || cfg.MaxTokenTTL != "15m" || len(cfg.Clusters) != 2 || cfg.Clusters[1].Name != "onprem" || len(cfg.Clusters[1].JWKS) == 0 {
-		t.Errorf("unexpected config: %+v", cfg)
-	}
-
-	if err := os.WriteFile(file, []byte("audience: a\nclustres: []\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := loadKubernetesAuthConfig(file); err == nil {
-		t.Errorf("unknown fields must be rejected")
+func TestKubernetesAuthSettingsFromEnv(t *testing.T) {
+	t.Setenv("KUBERNETES_AUTH_ENABLED", "true")
+	t.Setenv("KUBERNETES_AUTH_AUDIENCE", "my-auth")
+	t.Setenv("KUBERNETES_AUTH_MAX_TOKEN_TTL", "15m")
+	t.Setenv("KUBERNETES_AUTH_CA_FILE", "/etc/ca.crt")
+	initSettings()
+	t.Cleanup(func() {
+		os.Unsetenv("KUBERNETES_AUTH_ENABLED")
+		initSettings()
+	})
+	want := kubernetesAuthSettings{enabled: true, audience: "my-auth", maxTokenTTL: 15 * time.Minute, caFile: "/etc/ca.crt"}
+	if settings.kubernetesAuth != want {
+		t.Errorf("settings = %+v, want %+v", settings.kubernetesAuth, want)
 	}
 }
 
+func TestCheckIssuer(t *testing.T) {
+	for issuer, valid := range map[string]bool{
+		"https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLE":                true,
+		"https://container.googleapis.com/v1/projects/p/locations/l/clusters/c": true,
+		"https://remote-control-plane:6443":                                     true,
+		"http://a.example.com":                                                  false,
+		"https://user:pass@a.example.com":                                       false,
+		"https://a.example.com?x=1":                                             false,
+		"https://a.example.com?":                                                false,
+		"https://a.example.com#x":                                               false,
+		"https:a.example.com":                                                   false,
+		"kubernetes.default.svc":                                                false,
+		"":                                                                      false,
+		"https://" + strings.Repeat("a", maxIssuerLength):                       false,
+	} {
+		if err := checkIssuer(issuer); (err == nil) != valid {
+			t.Errorf("checkIssuer(%q) = %v, want valid=%v", issuer, err, valid)
+		}
+	}
+}
+
+func TestKubernetesVerifierParse(t *testing.T) {
+	a := newTestCluster(t, "cluster-a", "https://a.example.com")
+	fetched := false
+	v := &kubernetesVerifier{audience: testK8sAudience, maxTTL: time.Hour, now: time.Now,
+		keys: newIssuerKeySets(func(context.Context, string) (*jose.JSONWebKeySet, error) {
+			fetched = true
+			return nil, errors.New("unexpected")
+		})}
+
+	u, err := v.parse(a.token(time.Now()).sign(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]interface{}{"kubernetes": map[string]interface{}{"issuer": a.issuer, "namespace": "payments", "service_account": "payments-sa"}}
+	if got, _ := json.Marshal(u.precheckInput()); string(got) != mustJSON(t, want) {
+		t.Errorf("precheck input = %s", got)
+	}
+	if fetched {
+		t.Errorf("parse fetched keys")
+	}
+
+	for name, raw := range map[string]string{
+		"garbage":       "not-a-jwt",
+		"http issuer":   a.token(time.Now()).with("iss", "http://a.example.com").sign(t),
+		"no issuer":     a.token(time.Now()).with("iss", nil).sign(t),
+		"unsigned":      unsignedToken(a.token(time.Now()).claims),
+		"issuer number": a.token(time.Now()).with("iss", 1).sign(t),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := v.parse(raw); !errors.Is(err, errInvalidToken) {
+				t.Fatalf("error = %v, want errInvalidToken", err)
+			}
+		})
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func unsignedToken(claims map[string]any) string {
+	header := `{"alg":"none","typ":"JWT"}`
+	payload, _ := json.Marshal(claims)
+	return base64.RawURLEncoding.EncodeToString([]byte(header)) + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
+}
+
 func TestKubernetesVerifierVerify(t *testing.T) {
+	captureLogs(t)
 	a := newTestCluster(t, "cluster-a", "https://a.example.com")
 	b := newTestCluster(t, "cluster-b", "https://b.example.com")
 	v := newTestVerifier(t, a, b)
 	now := time.Now()
 
 	t.Run("pod bound token", func(t *testing.T) {
-		id, err := v.verify(context.Background(), a.token(now).sign(t))
+		id, err := parseAndVerify(v, a.token(now).sign(t))
 		if err != nil {
 			t.Fatal(err)
 		}
 		want := kubernetesIdentity{
-			cluster: "cluster-a", issuer: a.issuer, namespace: "payments", serviceAccount: "payments-sa",
+			issuer: a.issuer, namespace: "payments", serviceAccount: "payments-sa",
 			serviceAccountUID: "sa-uid", podName: "payments-7d9", podUID: "pod-uid", nodeName: "node-1",
 			expiry: time.Unix(now.Add(10*time.Minute).Unix(), 0),
 		}
@@ -233,12 +287,12 @@ func TestKubernetesVerifierVerify(t *testing.T) {
 	})
 
 	t.Run("token of the second cluster", func(t *testing.T) {
-		id, err := v.verify(context.Background(), b.token(now).sign(t))
+		id, err := parseAndVerify(v, b.token(now).sign(t))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if id.cluster != "cluster-b" {
-			t.Errorf("cluster = %s, want cluster-b", id.cluster)
+		if id.issuer != b.issuer {
+			t.Errorf("issuer = %s, want %s", id.issuer, b.issuer)
 		}
 	})
 
@@ -248,7 +302,7 @@ func TestKubernetesVerifierVerify(t *testing.T) {
 			"namespace":      "payments",
 			"serviceaccount": map[string]any{"name": "payments-sa", "uid": "sa-uid"},
 		}
-		id, err := v.verify(context.Background(), tok.sign(t))
+		id, err := parseAndVerify(v, tok.sign(t))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -260,8 +314,14 @@ func TestKubernetesVerifierVerify(t *testing.T) {
 	t.Run("token without kid", func(t *testing.T) {
 		tok := a.token(now)
 		tok.kid = ""
-		if _, err := v.verify(context.Background(), tok.sign(t)); err != nil {
+		if _, err := parseAndVerify(v, tok.sign(t)); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	t.Run("issuer without keys", func(t *testing.T) {
+		if _, err := parseAndVerify(v, a.token(now).with("iss", "https://evil.example.com").sign(t)); !errors.Is(err, errKeysUnavailable) {
+			t.Fatalf("error = %v, want errKeysUnavailable", err)
 		}
 	})
 
@@ -270,7 +330,6 @@ func TestKubernetesVerifierVerify(t *testing.T) {
 		name  string
 		token *saToken
 	}{
-		{"untrusted issuer", a.token(now).with("iss", "https://evil.example.com")},
 		// a token claiming to be from cluster b, signed with a key of cluster a
 		{"key of another cluster", func() *saToken { tok := a.token(now).with("iss", b.issuer); tok.kid = b.kid; return tok }()},
 		{"unknown key", func() *saToken { tok := a.token(now); tok.key = other; return tok }()},
@@ -289,38 +348,77 @@ func TestKubernetesVerifierVerify(t *testing.T) {
 	}
 	for _, tc := range rejected {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := v.verify(context.Background(), tc.token.sign(t))
+			_, err := parseAndVerify(v, tc.token.sign(t))
 			if !errors.Is(err, errInvalidToken) {
 				t.Fatalf("error = %v, want errInvalidToken", err)
 			}
 		})
 	}
 
-	t.Run("unsigned token", func(t *testing.T) {
-		header := `{"alg":"none","typ":"JWT"}`
-		payload, _ := json.Marshal(a.token(now).claims)
-		raw := base64.RawURLEncoding.EncodeToString([]byte(header)) + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
-		if _, err := v.verify(context.Background(), raw); !errors.Is(err, errInvalidToken) {
-			t.Fatalf("error = %v, want errInvalidToken", err)
-		}
-	})
-
-	t.Run("garbage", func(t *testing.T) {
-		if _, err := v.verify(context.Background(), "not-a-jwt"); !errors.Is(err, errInvalidToken) {
-			t.Fatalf("error = %v, want errInvalidToken", err)
-		}
-	})
-
 	t.Run("max token ttl", func(t *testing.T) {
-		cfg := &kubernetesAuthConfig{Audience: testK8sAudience, MaxTokenTTL: "5m", Clusters: []kubernetesClusterConfig{a.config(t)}}
-		short, err := newKubernetesVerifier(cfg)
+		short := newTestVerifier(t, a)
+		short.maxTTL = 5 * time.Minute
+		if _, err := parseAndVerify(short, a.token(now).sign(t)); !errors.Is(err, errInvalidToken) {
+			t.Fatalf("10m token accepted with max token TTL 5m: %v", err)
+		}
+	})
+}
+
+func TestIssuerKeySets(t *testing.T) {
+	var fetches atomic.Int64
+	sets := newIssuerKeySets(func(context.Context, string) (*jose.JSONWebKeySet, error) {
+		fetches.Add(1)
+		return nil, errors.New("down")
+	})
+
+	t.Run("cached per issuer", func(t *testing.T) {
+		s1, err := sets.get("https://a.example.com")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := short.verify(context.Background(), a.token(now).sign(t)); !errors.Is(err, errInvalidToken) {
-			t.Fatalf("10m token accepted with maxTokenTTL 5m: %v", err)
+		s2, _ := sets.get("https://a.example.com")
+		if s1 != s2 {
+			t.Errorf("key set not cached")
 		}
 	})
+
+	t.Run("new issuers are rate limited", func(t *testing.T) {
+		limited := newIssuerKeySets(sets.fetch)
+		var err error
+		for i := range newIssuerBurst + 1 {
+			if _, err = limited.get(fmt.Sprintf("https://%d.example.com", i)); err != nil {
+				break
+			}
+		}
+		if !errors.Is(err, errKeysUnavailable) {
+			t.Fatalf("error = %v, want errKeysUnavailable after %d new issuers", err, newIssuerBurst)
+		}
+		// known issuers are not limited
+		if _, err := limited.get("https://0.example.com"); err != nil {
+			t.Errorf("known issuer limited: %v", err)
+		}
+	})
+
+	t.Run("least recently used issuers are evicted", func(t *testing.T) {
+		lru := newIssuerKeySets(sets.fetch)
+		lru.limiter = rate.NewLimiter(rate.Inf, 0)
+		first, _ := lru.get("https://0.example.com")
+		for i := 1; i <= maxIssuers; i++ {
+			if _, err := lru.get(fmt.Sprintf("https://%d.example.com", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if lru.lru.Len() != maxIssuers {
+			t.Errorf("%d issuers cached, want %d", lru.lru.Len(), maxIssuers)
+		}
+		if again, _ := lru.get("https://0.example.com"); again == first {
+			t.Errorf("oldest issuer not evicted")
+		}
+	})
+
+	if fetches.Load() != 0 {
+		t.Errorf("get must not fetch, the first keys() call does")
+	}
 }
 
 // jwksServer serves discovery and JWKS documents over TLS.
@@ -373,39 +471,45 @@ func (s *jwksServer) caFile(t *testing.T) string {
 
 func TestKubernetesVerifierDiscovery(t *testing.T) {
 	captureLogs(t)
+	discoveryAllowLoopback = true
+	t.Cleanup(func() { discoveryAllowLoopback = false })
+
 	srv := newJWKSServer(t)
 	c := newTestCluster(t, "remote", srv.issuer)
 	set := c.jwks()
 	srv.jwks.Store(&set)
 
-	v, err := newKubernetesVerifier(&kubernetesAuthConfig{
-		Audience: testK8sAudience,
-		Clusters: []kubernetesClusterConfig{{Name: "remote", Issuer: srv.issuer, CAFile: srv.caFile(t)}},
-	})
-	if err != nil {
-		t.Fatal(err)
+	newVerifier := func(t *testing.T, caFile string) *kubernetesVerifier {
+		t.Helper()
+		v, err := newKubernetesVerifier(kubernetesAuthSettings{enabled: true, audience: testK8sAudience, maxTokenTTL: time.Hour, caFile: caFile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
 	}
+	v := newVerifier(t, srv.caFile(t))
 	now := time.Now()
-	if _, err := v.verify(context.Background(), c.token(now).sign(t)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := v.verify(context.Background(), c.token(now).sign(t)); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		if _, err := parseAndVerify(v, c.token(now).sign(t)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if n := srv.fetches.Load(); n != 1 {
 		t.Errorf("JWKS fetched %d times, want 1 (cached)", n)
 	}
 
 	t.Run("untrusted TLS certificate", func(t *testing.T) {
-		v, err := newKubernetesVerifier(&kubernetesAuthConfig{
-			Audience: testK8sAudience,
-			Clusters: []kubernetesClusterConfig{{Name: "remote", Issuer: srv.issuer}},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := v.verify(context.Background(), c.token(now).sign(t)); !errors.Is(err, errKeysUnavailable) {
+		if _, err := parseAndVerify(newVerifier(t, ""), c.token(now).sign(t)); !errors.Is(err, errKeysUnavailable) {
 			t.Fatalf("error = %v, want errKeysUnavailable", err)
+		}
+	})
+
+	t.Run("loopback is refused", func(t *testing.T) {
+		discoveryAllowLoopback = false
+		defer func() { discoveryAllowLoopback = true }()
+		_, err := parseAndVerify(newVerifier(t, srv.caFile(t)), c.token(now).sign(t))
+		if !errors.Is(err, errKeysUnavailable) || !strings.Contains(err.Error(), "refusing to connect") {
+			t.Fatalf("error = %v, want a refused connection", err)
 		}
 	})
 
@@ -414,18 +518,43 @@ func TestKubernetesVerifierDiscovery(t *testing.T) {
 		srv2.issuer = "https://someone-else.example.com"
 		srv2.jwks.Store(&set)
 		c2 := newTestCluster(t, "remote2", srv2.URL)
-		v, err := newKubernetesVerifier(&kubernetesAuthConfig{
-			Audience: testK8sAudience,
-			Clusters: []kubernetesClusterConfig{{Name: "remote2", Issuer: srv2.URL, CAFile: srv2.caFile(t)}},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := v.verify(context.Background(), c2.token(now).sign(t)); !errors.Is(err, errKeysUnavailable) {
+		if _, err := parseAndVerify(newVerifier(t, srv2.caFile(t)), c2.token(now).sign(t)); !errors.Is(err, errKeysUnavailable) {
 			t.Fatalf("error = %v, want errKeysUnavailable", err)
 		}
 	})
 }
+
+func TestBlockedIP(t *testing.T) {
+	for ip, blocked := range map[string]bool{
+		"169.254.169.254": true, // cloud metadata
+		"fe80::1":         true,
+		"127.0.0.1":       true,
+		"::1":             true,
+		"0.0.0.0":         true,
+		"224.0.0.1":       true,
+		"10.0.0.1":        false,
+		"172.18.0.2":      false,
+		"52.94.236.248":   false,
+	} {
+		if got := blockedIP(net.ParseIP(ip), false); got != blocked {
+			t.Errorf("blockedIP(%s) = %v, want %v", ip, got, blocked)
+		}
+	}
+	if blockedIP(net.ParseIP("127.0.0.1"), true) {
+		t.Errorf("loopback blocked although allowed")
+	}
+}
+
+// testClock is a clock safe for use by the refresh goroutines.
+type testClock struct{ ns atomic.Int64 }
+
+func newTestClock() *testClock {
+	c := &testClock{}
+	c.ns.Store(time.Now().UnixNano())
+	return c
+}
+func (c *testClock) now() time.Time      { return time.Unix(0, c.ns.Load()) }
+func (c *testClock) add(d time.Duration) { c.ns.Add(int64(d)) }
 
 func TestRemoteKeySetRefresh(t *testing.T) {
 	captureLogs(t)
@@ -443,7 +572,7 @@ func TestRemoteKeySetRefresh(t *testing.T) {
 	var fetchErr atomic.Pointer[error]
 	var fetches atomic.Int64
 	current.Store(setOf(map[string]*ecdsa.PrivateKey{"k1": key1}))
-	clock := time.Now()
+	clock := newTestClock()
 	s := newRemoteKeySet("c", func(context.Context) (*jose.JSONWebKeySet, error) {
 		fetches.Add(1)
 		if e := fetchErr.Load(); e != nil {
@@ -451,7 +580,7 @@ func TestRemoteKeySetRefresh(t *testing.T) {
 		}
 		return current.Load(), nil
 	})
-	s.now = func() time.Time { return clock }
+	s.now = clock.now
 	ctx := context.Background()
 
 	if keys, err := s.keys(ctx, "k1"); err != nil || len(keys) != 1 {
@@ -460,7 +589,7 @@ func TestRemoteKeySetRefresh(t *testing.T) {
 
 	// the cluster rotated its key: an unknown kid triggers a refresh
 	current.Store(setOf(map[string]*ecdsa.PrivateKey{"k1": key1, "k2": key2}))
-	clock = clock.Add(jwksMinRefreshInterval)
+	clock.add(jwksMinRefreshInterval)
 	if keys, err := s.keys(ctx, "k2"); err != nil || len(keys) != 1 {
 		t.Fatalf("keys(k2) after rotation = %v, %v", keys, err)
 	}
@@ -481,15 +610,21 @@ func TestRemoteKeySetRefresh(t *testing.T) {
 	// a failed refresh keeps the previous keys
 	err := errors.New("down")
 	fetchErr.Store(&err)
-	clock = clock.Add(jwksMaxAge)
+	clock.add(jwksMaxAge)
 	if keys, err := s.keys(ctx, "k2"); err != nil || len(keys) != 1 {
 		t.Fatalf("keys(k2) with failing refresh = %v, %v", keys, err)
+	}
+	s.waitRefresh()
+	if fetches.Load() != 3 {
+		t.Errorf("fetches = %d, want 3 (stale keys are refreshed)", fetches.Load())
 	}
 
 	// a key removed by the cluster is no longer accepted after the next refresh
 	fetchErr.Store(nil)
 	current.Store(setOf(map[string]*ecdsa.PrivateKey{"k2": key2}))
-	clock = clock.Add(jwksMaxAge)
+	clock.add(jwksMaxAge)
+	_, _ = s.keys(ctx, "k1") // stale keys are used while the refresh runs
+	s.waitRefresh()
 	if keys, _ := s.keys(ctx, "k1"); len(keys) != 0 {
 		t.Errorf("removed key k1 still accepted")
 	}
@@ -502,28 +637,90 @@ func TestRemoteKeySetRefresh(t *testing.T) {
 	})
 }
 
+// TestRemoteKeySetRefreshDoesNotBlockCachedKeys checks that a slow refresh, e.g.
+// triggered by a token with an unknown kid during an outage of the issuer, doesn't
+// delay logins whose keys are cached, and that waiters share one fetch.
+func TestRemoteKeySetRefreshDoesNotBlockCachedKeys(t *testing.T) {
+	captureLogs(t)
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	set := &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "k1", Algorithm: string(jose.ES256)}}}
+	release := make(chan struct{})
+	var fetches atomic.Int64
+	s := newRemoteKeySet("c", func(context.Context) (*jose.JSONWebKeySet, error) {
+		if fetches.Add(1) > 1 {
+			<-release
+		}
+		return set, nil
+	})
+	clock := newTestClock()
+	s.now = clock.now
+	if _, err := s.keys(context.Background(), "k1"); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(jwksMinRefreshInterval)
+
+	// unknown kids: wait for the (blocked) refresh
+	waiting := make(chan error, 3)
+	for range 3 {
+		go func() {
+			_, err := s.keys(context.Background(), "unknown")
+			waiting <- err
+		}()
+	}
+	// a cancelled caller stops waiting
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.keys(cancelled, "unknown"); !errors.Is(err, errKeysUnavailable) {
+		t.Errorf("cancelled wait: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if keys, err := s.keys(context.Background(), "k1"); err != nil || len(keys) != 1 {
+			t.Errorf("keys(k1) = %v, %v", keys, err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cached key lookup blocked by a running refresh")
+	}
+
+	close(release)
+	for range 3 {
+		if err := <-waiting; err != nil {
+			t.Errorf("waiter: %v", err)
+		}
+	}
+	if n := fetches.Load(); n != 2 {
+		t.Errorf("fetches = %d, want 2 (one shared refresh)", n)
+	}
+}
+
 func TestKubernetesIdentityToIdentity(t *testing.T) {
 	expiry := time.Now().Add(5 * time.Minute)
+	issuer := "https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLE"
 	id := (&kubernetesIdentity{
-		cluster: "prod-eu", issuer: "https://a", namespace: "payments", serviceAccount: "payments-sa",
+		issuer: issuer, namespace: "payments", serviceAccount: "payments-sa",
 		serviceAccountUID: "sa-uid", podName: "pod", podUID: "pod-uid", nodeName: "node", expiry: expiry,
 	}).toIdentity()
-	if id.method != "kubernetes" || id.subject != "k8s:prod-eu:payments:payments-sa" || !id.notAfter.Equal(expiry) {
+	if id.method != "kubernetes" || id.subject != issuer+"#system:serviceaccount:payments:payments-sa" || !id.notAfter.Equal(expiry) {
 		t.Errorf("unexpected identity: %+v", id)
 	}
 	claims := id.claims["kubernetes"].(map[string]interface{})
-	if claims["cluster"] != "prod-eu" || claims["pod_name"] != "pod" || claims["service_account_uid"] != "sa-uid" {
+	if claims["issuer"] != issuer || claims["pod_name"] != "pod" || claims["service_account_uid"] != "sa-uid" {
 		t.Errorf("unexpected claims: %v", claims)
 	}
 	if _, ok := claims["node_name"]; ok {
 		t.Errorf("node name must not end up in the token: %v", claims)
 	}
 	input := id.policyInput["kubernetes"].(map[string]interface{})
-	if input["issuer"] != "https://a" || input["node_name"] != "node" || input["namespace"] != "payments" {
+	if input["issuer"] != issuer || input["node_name"] != "node" || input["namespace"] != "payments" {
 		t.Errorf("unexpected policy input: %v", input)
 	}
 
-	unbound := (&kubernetesIdentity{cluster: "c", namespace: "n", serviceAccount: "s"}).toIdentity()
+	unbound := (&kubernetesIdentity{issuer: issuer, namespace: "n", serviceAccount: "s"}).toIdentity()
 	if _, ok := unbound.claims["kubernetes"].(map[string]interface{})["pod_name"]; ok {
 		t.Errorf("empty pod name must be omitted")
 	}

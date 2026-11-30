@@ -3,20 +3,44 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	jose "github.com/go-jose/go-jose/v4"
 	"github.com/open-policy-agent/opa/v1/rego"
 	log "github.com/sirupsen/logrus"
 )
 
-// examplePolicy is the policy documented in the README for a Kubernetes cluster.
+// examplePolicy is the policy documented in the README for AWS and Kubernetes logins.
 const examplePolicy = `
 package awsauthjwt.authz
+
+# the trusted service account issuers (clusters)
+issuers := {
+	"https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLE": "prod-eu",
+}
+
+audiences := {"payments-api"}
+
+# precheck runs before the server calls STS or fetches the keys of an issuer,
+# with the unverified request
+default precheck := false
+
+precheck if {
+	input.auth_method == "aws"
+	input.audience in audiences
+}
+
+precheck if {
+	input.auth_method == "kubernetes"
+	issuers[input.kubernetes.issuer]
+}
 
 default allow := false
 
@@ -29,11 +53,13 @@ allow if {
 # the payments-api service account of the EKS cluster "prod-eu" may get tokens for "payments-api"
 allow if {
 	input.auth_method == "kubernetes"
-	input.kubernetes.cluster == "prod-eu"
+	issuers[input.kubernetes.issuer] == "prod-eu"
 	input.kubernetes.namespace == "payments"
 	input.kubernetes.service_account == "payments-api"
 	input.audience == "payments-api"
 }
+
+claims["cluster"] := issuers[input.kubernetes.issuer] if input.auth_method == "kubernetes"
 
 claims["team"] := "payments" if {
 	input.auth_method == "kubernetes"
@@ -42,13 +68,20 @@ claims["team"] := "payments" if {
 `
 
 type mockVerifier struct {
-	id  *kubernetesIdentity
-	err error
-	raw string
+	id      *kubernetesIdentity
+	err     error
+	raw     string
+	issuer  string
+	verifed bool
 }
 
-func (m *mockVerifier) verify(_ context.Context, raw string) (*kubernetesIdentity, error) {
+func (m *mockVerifier) parse(raw string) (*unverifiedServiceAccount, error) {
 	m.raw = raw
+	return &unverifiedServiceAccount{issuer: m.issuer, namespace: "n", serviceAccount: "s"}, nil
+}
+
+func (m *mockVerifier) verify(context.Context, *unverifiedServiceAccount) (*kubernetesIdentity, error) {
+	m.verifed = true
 	return m.id, m.err
 }
 
@@ -60,6 +93,20 @@ func doKubernetesLogin(h http.Handler, method, body string) *httptest.ResponseRe
 	return w
 }
 
+// countingVerifier is a test verifier for the clusters that counts key fetches per issuer.
+func countingVerifier(t *testing.T, fetches map[string]*atomic.Int64, clusters ...*testCluster) *kubernetesVerifier {
+	v := newTestVerifier(t, clusters...)
+	inner := v.keys.fetch
+	v.keys = newIssuerKeySets(func(ctx context.Context, issuer string) (*jose.JSONWebKeySet, error) {
+		if fetches[issuer] == nil {
+			fetches[issuer] = &atomic.Int64{}
+		}
+		fetches[issuer].Add(1)
+		return inner(ctx, issuer)
+	})
+	return v
+}
+
 func TestKubernetesLoginHandler(t *testing.T) {
 	captureLogs(t)
 	keys := newTestKeys(t)
@@ -68,9 +115,10 @@ func TestKubernetesLoginHandler(t *testing.T) {
 
 	cluster := newTestCluster(t, "prod-eu", "https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLE")
 	other := newTestCluster(t, "dev", "https://oidc.eks.eu-central-1.amazonaws.com/id/DEV")
+	fetches := map[string]*atomic.Int64{}
 	h := &kubernetesLoginHandler{
 		keys:      &staticKeyProvider{keys: keys},
-		verifier:  newTestVerifier(t, cluster, other),
+		verifier:  countingVerifier(t, fetches, cluster, other),
 		validator: NewAccessValidatorInternal(rego.Module("policy.rego", examplePolicy)),
 	}
 	saToken := func(c *testCluster, namespace, sa string) string {
@@ -95,11 +143,12 @@ func TestKubernetesLoginHandler(t *testing.T) {
 				t.Fatalf("status %d: %s", w.Code, w.Body.String())
 			}
 			_, claims := parseIssuedToken(t, w, keys)
-			if claims["sub"] != "k8s:prod-eu:payments:payments-api" || claims["aud"] != "payments-api" || claims["team"] != "payments" {
+			if claims["sub"] != cluster.issuer+"#system:serviceaccount:payments:payments-api" || claims["aud"] != "payments-api" ||
+				claims["team"] != "payments" || claims["cluster"] != "prod-eu" {
 				t.Errorf("unexpected claims: %v", claims)
 			}
 			k8s, _ := claims["kubernetes"].(map[string]interface{})
-			if k8s["cluster"] != "prod-eu" || k8s["namespace"] != "payments" || k8s["service_account"] != "payments-api" || k8s["pod_name"] != "pod-1" {
+			if k8s["issuer"] != cluster.issuer || k8s["namespace"] != "payments" || k8s["service_account"] != "payments-api" || k8s["pod_name"] != "pod-1" {
 				t.Errorf("unexpected kubernetes claim: %v", claims["kubernetes"])
 			}
 			// the issued token does not outlive the 10 minute service account token
@@ -117,10 +166,20 @@ func TestKubernetesLoginHandler(t *testing.T) {
 		name string
 		body map[string]any
 	}{
-		{"other cluster, same names", map[string]any{"jwt": saToken(other, "payments", "payments-api"), "role": "payments-api"}},
+		{"untrusted cluster, same names", map[string]any{"jwt": saToken(other, "payments", "payments-api"), "role": "payments-api"}},
 		{"other service account", map[string]any{"jwt": saToken(cluster, "payments", "default"), "role": "payments-api"}},
 		{"other audience", map[string]any{"jwt": saToken(cluster, "payments", "payments-api"), "role": "billing-api"}},
+		{"forged token of a trusted issuer", map[string]any{"jwt": func() string {
+			tok := other.token(time.Now()).with("iss", cluster.issuer)
+			return tok.sign(t)
+		}(), "role": "payments-api"}},
 		{"invalid token", map[string]any{"jwt": "not-a-token", "role": "payments-api"}},
+		// accepted by the verifier's clock skew leeway, but must not yield an expired token
+		{"expired within the leeway", map[string]any{"jwt": func() string {
+			tok := cluster.token(time.Now().Add(-10*time.Minute-30*time.Second)).with("sub", "system:serviceaccount:payments:payments-api")
+			tok.claims["kubernetes.io"] = map[string]any{"namespace": "payments", "serviceaccount": map[string]any{"name": "payments-api"}}
+			return tok.sign(t)
+		}(), "role": "payments-api"}},
 	}
 	for _, tc := range denied {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,6 +188,15 @@ func TestKubernetesLoginHandler(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("untrusted issuers are never contacted", func(t *testing.T) {
+		if n := fetches[other.issuer]; n != nil {
+			t.Errorf("keys of the untrusted issuer fetched %d times", n.Load())
+		}
+		if n := fetches[cluster.issuer]; n == nil || n.Load() != 1 {
+			t.Errorf("keys of the trusted issuer not fetched once: %v", n)
+		}
+	})
 
 	badRequests := []struct {
 		name string
@@ -154,6 +222,25 @@ func TestKubernetesLoginHandler(t *testing.T) {
 	})
 }
 
+func TestKubernetesLoginHandlerPolicyWithoutPrecheck(t *testing.T) {
+	captureLogs(t)
+	cluster := newTestCluster(t, "prod-eu", "https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLE")
+	fetches := map[string]*atomic.Int64{}
+	h := &kubernetesLoginHandler{
+		keys:     &staticKeyProvider{keys: newTestKeys(t)},
+		verifier: countingVerifier(t, fetches, cluster),
+		// a policy written for AWS logins only, allowing everything
+		validator: NewAccessValidatorInternal(rego.Module("policy.rego", "package awsauthjwt.authz\n\nallow := true\n")),
+	}
+	b, _ := json.Marshal(map[string]any{"jwt": cluster.token(time.Now()).sign(t)})
+	if w := doKubernetesLogin(h, http.MethodPost, string(b)); w.Code != http.StatusUnauthorized {
+		t.Errorf("status %d, want 401: Kubernetes logins require a precheck rule", w.Code)
+	}
+	if len(fetches) != 0 {
+		t.Errorf("keys fetched without a precheck rule")
+	}
+}
+
 func TestKubernetesLoginHandlerKeysUnavailable(t *testing.T) {
 	captureLogs(t)
 	h := &kubernetesLoginHandler{
@@ -166,8 +253,25 @@ func TestKubernetesLoginHandlerKeysUnavailable(t *testing.T) {
 	}
 }
 
-// capturingValidator records the policy input.
-type capturingValidator struct{ input map[string]interface{} }
+func TestKubernetesLoginHandlerPrecheckDenied(t *testing.T) {
+	captureLogs(t)
+	verifier := &mockVerifier{err: errors.New("must not be called")}
+	h := &kubernetesLoginHandler{keys: &staticKeyProvider{keys: newTestKeys(t)}, verifier: verifier, validator: &mockValidator{}}
+	if w := doKubernetesLogin(h, http.MethodPost, `{"jwt": "x", "precheck": "deny"}`); w.Code != http.StatusUnauthorized {
+		t.Errorf("status %d, want 401", w.Code)
+	}
+	if verifier.verifed {
+		t.Errorf("token verified although the precheck denied it")
+	}
+}
+
+// capturingValidator records the policy inputs.
+type capturingValidator struct{ precheckInput, input map[string]interface{} }
+
+func (c *capturingValidator) Precheck(requestData map[string]interface{}, audience string, req *precheckRequest) bool {
+	c.precheckInput = buildPolicyInput(requestData, audience, req.method, req.input)
+	return true
+}
 
 func (c *capturingValidator) HasAccess(requestData map[string]interface{}, audience string, id *identity) ValidatorResult {
 	c.input = buildValidationInput(requestData, audience, id)
@@ -180,7 +284,7 @@ func TestKubernetesLoginHandlerCredentialHandling(t *testing.T) {
 	t.Cleanup(func() { log.SetLevel(log.InfoLevel) })
 
 	validator := &capturingValidator{}
-	verifier := &mockVerifier{id: &kubernetesIdentity{cluster: "c", namespace: "n", serviceAccount: "s", expiry: time.Now().Add(time.Minute)}}
+	verifier := &mockVerifier{issuer: "https://i", id: &kubernetesIdentity{issuer: "https://i", namespace: "n", serviceAccount: "s", expiry: time.Now().Add(time.Minute)}}
 	h := &kubernetesLoginHandler{keys: &staticKeyProvider{keys: newTestKeys(t)}, verifier: verifier, validator: validator}
 
 	w := doKubernetesLogin(h, http.MethodPost, `{"jwt": "SECRET-TOKEN", "role": "r", "team": "visible"}`)
@@ -193,15 +297,17 @@ func TestKubernetesLoginHandlerCredentialHandling(t *testing.T) {
 	if strings.Contains(buf.String(), "SECRET-TOKEN") {
 		t.Errorf("service account token leaked into logs: %s", buf.String())
 	}
-	requested := validator.input["requested"].(map[string]interface{})
-	if _, ok := requested["jwt"]; ok || requested["team"] != "visible" {
-		t.Errorf("unexpected requested input: %v", requested)
-	}
-	if validator.input["auth_method"] != "kubernetes" || validator.input["sts"] != nil {
-		t.Errorf("unexpected policy input: %v", validator.input)
-	}
-	if validator.input["kubernetes"].(map[string]interface{})["cluster"] != "c" {
-		t.Errorf("unexpected policy input: %v", validator.input)
+	for name, input := range map[string]map[string]interface{}{"precheck": validator.precheckInput, "allow": validator.input} {
+		requested := input["requested"].(map[string]interface{})
+		if _, ok := requested["jwt"]; ok || requested["team"] != "visible" {
+			t.Errorf("%s: unexpected requested input: %v", name, requested)
+		}
+		if input["auth_method"] != "kubernetes" || input["sts"] != nil || input["audience"] != "r" {
+			t.Errorf("%s: unexpected policy input: %v", name, input)
+		}
+		if input["kubernetes"].(map[string]interface{})["issuer"] != "https://i" {
+			t.Errorf("%s: unexpected policy input: %v", name, input)
+		}
 	}
 }
 
@@ -214,4 +320,40 @@ func TestAWSPolicyInputHasAuthMethod(t *testing.T) {
 	if len(requested) != 1 || requested["role"] != "r" {
 		t.Errorf("credential fields passed to the policy: %v", requested)
 	}
+}
+
+func TestAWSLoginPrecheck(t *testing.T) {
+	captureLogs(t)
+	validator := NewAccessValidatorInternal(rego.Module("policy.rego", examplePolicy))
+	upstream := &mockUpstream{response: UpstreamResponse{LoginSucceeded: true, Success: &UpstreamResponseSuccess{AccountId: "123456789012", RoleArn: "arn"}}}
+	h := &loginHandler{keys: &staticKeyProvider{keys: newTestKeys(t)}, upstream: upstream, validator: validator}
+
+	if w := doLoginRequest(h, `{"role": "unknown-api"}`); w.Code != http.StatusUnauthorized {
+		t.Errorf("status %d, want 401", w.Code)
+	}
+	if upstream.calls != 0 {
+		t.Errorf("STS called although the precheck denied the login")
+	}
+	if w := doLoginRequest(h, `{"role": "payments-api"}`); w.Code != http.StatusOK {
+		t.Errorf("status %d, want 200", w.Code)
+	}
+	if upstream.calls != 1 {
+		t.Errorf("STS called %d times, want 1", upstream.calls)
+	}
+
+	t.Run("policy without precheck", func(t *testing.T) {
+		upstream.calls = 0
+		h.validator = NewAccessValidatorInternal(rego.Module("policy.rego", "package awsauthjwt.authz\n\nallow := true\n"))
+		if w := doLoginRequest(h, `{"role": "anything"}`); w.Code != http.StatusOK || upstream.calls != 1 {
+			t.Errorf("status %d, %d STS calls: AWS logins must work without a precheck rule", w.Code, upstream.calls)
+		}
+	})
+
+	t.Run("non-boolean precheck denies", func(t *testing.T) {
+		upstream.calls = 0
+		h.validator = NewAccessValidatorInternal(rego.Module("policy.rego", "package awsauthjwt.authz\n\nprecheck := \"yes\"\nallow := true\n"))
+		if w := doLoginRequest(h, `{"role": "anything"}`); w.Code != http.StatusUnauthorized || upstream.calls != 0 {
+			t.Errorf("status %d, %d STS calls, want 401 without STS call", w.Code, upstream.calls)
+		}
+	})
 }

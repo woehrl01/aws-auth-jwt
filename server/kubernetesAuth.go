@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -8,13 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -22,43 +24,53 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	log "github.com/sirupsen/logrus"
-	"k8s.io/client-go/rest"
-	"sigs.k8s.io/yaml"
+	"golang.org/x/time/rate"
 )
 
-// Kubernetes login: a workload in any trusted cluster exchanges a projected service
-// account token, bound to this service's audience, for a token issued by this server.
-// Service account tokens are verified offline against the JWKS of the cluster that
-// issued them, so the server needs no credentials for, and no connection to, the API
-// servers of remote clusters.
+// Kubernetes login: a workload of any cluster exchanges a projected service account
+// token, bound to this service's audience, for a token issued by this server.
+//
+// Which issuers (clusters) are trusted is decided by the policy, like AWS accounts
+// for the AWS login: the precheck rule sees the token's claimed issuer before the
+// server contacts it, the allow rule sees the verified service account. Tokens are
+// verified offline against the JWKS found via OIDC discovery of their issuer, so the
+// server needs no credentials for the clusters.
 
 const authMethodKubernetes = "kubernetes"
 
 var kubernetesJWKSRefreshTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "aws_auth_jwt_kubernetes_jwks_refresh_total",
-	Help: "The total number of JWKS refreshes of trusted Kubernetes clusters",
-}, []string{"cluster", "result"})
+	Help: "The total number of JWKS refreshes of Kubernetes service account issuers",
+}, []string{"issuer", "result"})
+
+// issuerLabels caps the issuer label values: the policy may trust issuer patterns.
+var issuerLabels = newBoundedLabels(maxAudienceLabels)
 
 const (
-	defaultMaxTokenTTL = 1 * time.Hour
-	// jwksMaxAge is how long fetched cluster keys are used without refreshing them.
+	defaultKubernetesAudience = "aws-auth-jwt"
+	defaultMaxTokenTTL        = 1 * time.Hour
+	// jwksMaxAge is how long fetched keys are used without refreshing them.
 	jwksMaxAge = 1 * time.Hour
-	// jwksMinRefreshInterval rate limits refreshes, which are also triggered by tokens
-	// with an unknown key id, i.e. by clients.
+	// jwksMinRefreshInterval rate limits refreshes of an issuer, which are also
+	// triggered by tokens with an unknown key id, i.e. by clients.
 	jwksMinRefreshInterval = 10 * time.Second
 	jwksFetchTimeout       = 10 * time.Second
 	// tokenLeeway is the allowed clock skew between this server and the clusters.
 	tokenLeeway = 1 * time.Minute
 	// maxJWKSBytes caps discovery and JWKS responses.
 	maxJWKSBytes = 1 << 20
+	// maxIssuers caps the number of issuers whose keys are cached.
+	maxIssuers = 100
+	// maxIssuerLength caps the length of an issuer URL.
+	maxIssuerLength = 512
 )
+
+// newIssuerRate limits the discovery of issuers that are not cached yet, so a
+// permissive precheck can't be used to make the server fetch many URLs.
+var newIssuerRate, newIssuerBurst = rate.Every(time.Second), 10
 
 // tokenAlgorithms are the signature algorithms Kubernetes signs service account tokens with.
 var tokenAlgorithms = []jose.SignatureAlgorithm{jose.RS256, jose.RS384, jose.RS512, jose.ES256, jose.ES384, jose.ES512, jose.PS256, jose.PS384, jose.PS512}
-
-// clusterNamePattern is a DNS-1123 label, so a cluster name never contains ":", the
-// separator of the subject.
-var clusterNamePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
 
 // apiServerAudiences are default audiences of Kubernetes API servers. A token for one
 // of them grants access to the cluster API and must never be sent to this service.
@@ -67,224 +79,118 @@ var apiServerAudiences = []string{"https://kubernetes.default.svc", "https://kub
 var (
 	// errInvalidToken wraps every rejection caused by the presented token.
 	errInvalidToken = errors.New("invalid service account token")
-	// errKeysUnavailable means the keys of the token's cluster could not be fetched.
-	errKeysUnavailable = errors.New("keys of the cluster are unavailable")
+	// errKeysUnavailable means the keys of the token's issuer could not be fetched.
+	errKeysUnavailable = errors.New("keys of the issuer are unavailable")
 )
 
-// kubernetesAuthConfig is the content of KUBERNETES_AUTH_CONFIG_FILE.
-type kubernetesAuthConfig struct {
-	// Audience the presented service account tokens must be issued for, and only for.
-	Audience string `json:"audience"`
-	// MaxTokenTTL is the longest accepted lifetime (exp - iat) of a presented token.
-	MaxTokenTTL string                    `json:"maxTokenTTL,omitempty"`
-	Clusters    []kubernetesClusterConfig `json:"clusters"`
+// kubernetesAuthSettings configures the Kubernetes login.
+type kubernetesAuthSettings struct {
+	enabled bool
+	// audience the presented service account tokens must be issued for, and only for.
+	audience string
+	// maxTokenTTL is the longest accepted lifetime (exp - iat) of a presented token.
+	maxTokenTTL time.Duration
+	// caFile is a PEM bundle trusted in addition to the system roots for discovery.
+	caFile string
 }
 
-type kubernetesClusterConfig struct {
-	// Name identifies the cluster in the policy input and the issued token.
-	Name string `json:"name"`
-	// Issuer is the service account issuer of the cluster (the iss claim of its tokens).
-	Issuer string `json:"issuer"`
-	// Exactly one of the following key sources may be set. Without any, the JWKS is
-	// discovered via <issuer>/.well-known/openid-configuration.
-
-	// JWKSURL is fetched instead of using discovery.
-	JWKSURL string `json:"jwksURL,omitempty"`
-	// JWKS is a static key set, as JSON object or string.
-	JWKS json.RawMessage `json:"jwks,omitempty"`
-	// InCluster fetches the JWKS from the API server of the cluster the server runs
-	// in, authenticated with its own service account.
-	InCluster bool `json:"inCluster,omitempty"`
-
-	// CAFile is a PEM bundle trusted in addition to the system roots when fetching
-	// discovery and JWKS documents.
-	CAFile string `json:"caFile,omitempty"`
-}
-
-func loadKubernetesAuthConfig(file string) (*kubernetesAuthConfig, error) {
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return nil, err
+func (s *kubernetesAuthSettings) validate() error {
+	if s.audience == "" {
+		return errors.New("KUBERNETES_AUTH_AUDIENCE must not be empty")
 	}
-	var cfg kubernetesAuthConfig
-	if err := yaml.UnmarshalStrict(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", file, err)
+	if slices.Contains(apiServerAudiences, s.audience) || strings.Contains(s.audience, "://") {
+		return fmt.Errorf("KUBERNETES_AUTH_AUDIENCE %q looks like an API server audience or issuer, use a dedicated audience such as %q", s.audience, defaultKubernetesAudience)
 	}
-	return &cfg, nil
+	if s.maxTokenTTL <= 0 {
+		return errors.New("KUBERNETES_AUTH_MAX_TOKEN_TTL must be positive")
+	}
+	return nil
 }
 
 type kubernetesVerifier struct {
 	audience string
 	maxTTL   time.Duration
-	// clusters by issuer
-	clusters map[string]*trustedCluster
+	keys     *issuerKeySets
 	now      func() time.Time
 }
 
-type trustedCluster struct {
-	name   string
-	issuer string
-	keys   keySet
-}
-
-type keySet interface {
-	// keys returns the verification keys with the key id, or all keys if kid is empty.
-	keys(ctx context.Context, kid string) ([]jose.JSONWebKey, error)
-}
-
-func newKubernetesVerifier(cfg *kubernetesAuthConfig) (*kubernetesVerifier, error) {
-	v := &kubernetesVerifier{
-		audience: cfg.Audience,
-		maxTTL:   defaultMaxTokenTTL,
-		clusters: map[string]*trustedCluster{},
-		now:      time.Now,
+func newKubernetesVerifier(s kubernetesAuthSettings) (*kubernetesVerifier, error) {
+	if err := s.validate(); err != nil {
+		return nil, err
 	}
-	if v.audience == "" {
-		return nil, errors.New("audience is required")
-	}
-	if cfg.MaxTokenTTL != "" {
-		d, err := time.ParseDuration(cfg.MaxTokenTTL)
-		if err != nil {
-			return nil, fmt.Errorf("invalid maxTokenTTL: %w", err)
-		}
-		if d <= 0 {
-			return nil, errors.New("maxTokenTTL must be positive")
-		}
-		v.maxTTL = d
-	}
-	if len(cfg.Clusters) == 0 {
-		return nil, errors.New("at least one cluster is required")
-	}
-	if slices.Contains(apiServerAudiences, v.audience) {
-		return nil, fmt.Errorf("audience %q is an API server audience, use a dedicated audience such as \"aws-auth-jwt\"", v.audience)
-	}
-
-	names := map[string]bool{}
-	for i, c := range cfg.Clusters {
-		if !clusterNamePattern.MatchString(c.Name) {
-			return nil, fmt.Errorf("clusters[%d]: name %q must be a lowercase DNS label", i, c.Name)
-		}
-		if names[c.Name] {
-			return nil, fmt.Errorf("clusters[%d]: duplicate name %q", i, c.Name)
-		}
-		names[c.Name] = true
-		if c.Issuer == "" {
-			return nil, fmt.Errorf("cluster %s: issuer is required", c.Name)
-		}
-		// Tokens are attributed to a cluster by their issuer. Clusters sharing an issuer
-		// (e.g. the kubeadm default) can't be told apart and must be given unique ones.
-		if other, ok := v.clusters[c.Issuer]; ok {
-			return nil, fmt.Errorf("cluster %s: issuer %q is also used by cluster %s, every cluster needs a unique service account issuer", c.Name, c.Issuer, other.name)
-		}
-		// the API server audience defaults to the issuer
-		if c.Issuer == v.audience {
-			return nil, fmt.Errorf("cluster %s: audience %q is the cluster's issuer, i.e. an API server audience, use a dedicated audience such as \"aws-auth-jwt\"", c.Name, v.audience)
-		}
-		keys, err := newKeySet(c)
-		if err != nil {
-			return nil, fmt.Errorf("cluster %s: %w", c.Name, err)
-		}
-		v.clusters[c.Issuer] = &trustedCluster{name: c.Name, issuer: c.Issuer, keys: keys}
-	}
-	return v, nil
-}
-
-func newKeySet(c kubernetesClusterConfig) (keySet, error) {
-	sources := 0
-	for _, set := range []bool{len(c.JWKS) > 0, c.JWKSURL != "", c.InCluster} {
-		if set {
-			sources++
-		}
-	}
-	if sources > 1 {
-		return nil, errors.New("only one of jwks, jwksURL and inCluster may be set")
-	}
-
-	if len(c.JWKS) > 0 {
-		if c.CAFile != "" {
-			return nil, errors.New("caFile can't be used with a static jwks")
-		}
-		set, err := parseStaticJWKS(c.JWKS)
-		if err != nil {
-			return nil, fmt.Errorf("invalid jwks: %w", err)
-		}
-		return &staticKeySet{set: set}, nil
-	}
-
-	if c.InCluster {
-		if c.CAFile != "" {
-			return nil, errors.New("caFile can't be used with inCluster")
-		}
-		config, err := rest.InClusterConfig()
-		if err != nil {
-			return nil, fmt.Errorf("inCluster requires running inside Kubernetes: %w", err)
-		}
-		client, err := rest.HTTPClientFor(config)
-		if err != nil {
-			return nil, err
-		}
-		jwksURL := strings.TrimRight(config.Host, "/") + "/openid/v1/jwks"
-		return newRemoteKeySet(c.Name, func(ctx context.Context) (*jose.JSONWebKeySet, error) {
-			return fetchJWKS(ctx, client, jwksURL)
-		}), nil
-	}
-
-	client, err := httpClientWithCA(c.CAFile)
+	client, err := discoveryClient(s.caFile, discoveryAllowLoopback)
 	if err != nil {
 		return nil, err
 	}
-	if c.JWKSURL != "" {
-		if err := requireHTTPS(c.JWKSURL); err != nil {
-			return nil, fmt.Errorf("jwksURL: %w", err)
-		}
-		return newRemoteKeySet(c.Name, func(ctx context.Context) (*jose.JSONWebKeySet, error) {
-			return fetchJWKS(ctx, client, c.JWKSURL)
-		}), nil
-	}
-	if err := requireHTTPS(c.Issuer); err != nil {
-		return nil, fmt.Errorf("issuer can't be used for discovery, set jwks or jwksURL: %w", err)
-	}
-	issuer := c.Issuer
-	return newRemoteKeySet(c.Name, func(ctx context.Context) (*jose.JSONWebKeySet, error) {
-		return discoverJWKS(ctx, client, issuer)
-	}), nil
+	return &kubernetesVerifier{
+		audience: s.audience,
+		maxTTL:   s.maxTokenTTL,
+		keys: newIssuerKeySets(func(ctx context.Context, issuer string) (*jose.JSONWebKeySet, error) {
+			return discoverJWKS(ctx, client, issuer)
+		}),
+		now: time.Now,
+	}, nil
 }
 
-func requireHTTPS(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return err
-	}
-	if u.Scheme != "https" || u.Host == "" {
-		return fmt.Errorf("%q is not an https URL", raw)
-	}
-	return nil
+// discoveryAllowLoopback lets tests discover issuers served by httptest.
+var discoveryAllowLoopback = false
+
+// blockedIP reports addresses discovery must never connect to: loopback (unless
+// allowed, for tests), link-local (e.g. the cloud metadata endpoint), multicast and
+// unspecified ones.
+func blockedIP(ip net.IP, allowLoopback bool) bool {
+	return (ip.IsLoopback() && !allowLoopback) || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
 }
 
-func httpClientWithCA(caFile string) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+// discoveryClient returns the HTTP client for discovery and JWKS requests. The
+// address check runs on the resolved IP of every connection, so it also covers
+// redirects and DNS names pointing to blocked addresses.
+func discoveryClient(caFile string, allowLoopback bool) (*http.Client, error) {
+	dialer := &net.Dialer{
+		Timeout: 5 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			if ip := net.ParseIP(host); ip == nil || blockedIP(ip, allowLoopback) {
+				return fmt.Errorf("refusing to connect to %s", address)
+			}
+			return nil
+		},
+	}
+	transport := &http.Transport{
+		// no proxy: the address check must apply to the issuer itself
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: jwksFetchTimeout,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+	}
 	if caFile != "" {
 		pem, err := os.ReadFile(caFile)
 		if err != nil {
-			return nil, fmt.Errorf("caFile: %w", err)
+			return nil, fmt.Errorf("KUBERNETES_AUTH_CA_FILE: %w", err)
 		}
 		pool, err := x509.SystemCertPool()
 		if err != nil {
 			pool = x509.NewCertPool()
 		}
 		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("caFile %s contains no certificate", caFile)
+			return nil, fmt.Errorf("KUBERNETES_AUTH_CA_FILE %s contains no certificate", caFile)
 		}
-		transport.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		transport.TLSClientConfig.RootCAs = pool
 	}
 	return &http.Client{
 		Transport: transport,
-		// a redirect must not downgrade to plain http
+		Timeout:   jwksFetchTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if req.URL.Scheme != "https" {
 				return errors.New("refusing redirect to a non-https URL")
 			}
-			if len(via) >= 5 {
+			if len(via) >= 3 {
 				return errors.New("too many redirects")
 			}
 			return nil
@@ -292,20 +198,59 @@ func httpClientWithCA(caFile string) (*http.Client, error) {
 	}, nil
 }
 
-func parseStaticJWKS(raw json.RawMessage) (*jose.JSONWebKeySet, error) {
-	// accept the key set as JSON object or as string containing it
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		raw = json.RawMessage(s)
+// checkIssuer accepts https URLs without credentials, query and fragment, the form
+// OIDC requires for issuers.
+func checkIssuer(issuer string) error {
+	if len(issuer) > maxIssuerLength {
+		return errors.New("issuer too long")
 	}
-	var set jose.JSONWebKeySet
-	if err := json.Unmarshal(raw, &set); err != nil {
-		return nil, err
+	u, err := url.Parse(issuer)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return fmt.Errorf("issuer %q is not an https URL", issuer)
 	}
-	if err := checkKeySet(&set); err != nil {
-		return nil, err
+	return nil
+}
+
+// issuerKeySets caches the key sets of the most recently used issuers.
+type issuerKeySets struct {
+	fetch   func(ctx context.Context, issuer string) (*jose.JSONWebKeySet, error)
+	limiter *rate.Limiter
+
+	mu    sync.Mutex
+	lru   *list.List // of *remoteKeySet, most recently used first
+	byIss map[string]*list.Element
+}
+
+func newIssuerKeySets(fetch func(ctx context.Context, issuer string) (*jose.JSONWebKeySet, error)) *issuerKeySets {
+	return &issuerKeySets{
+		fetch:   fetch,
+		limiter: rate.NewLimiter(newIssuerRate, newIssuerBurst),
+		lru:     list.New(),
+		byIss:   map[string]*list.Element{},
 	}
-	return &set, nil
+}
+
+func (c *issuerKeySets) get(issuer string) (*remoteKeySet, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.byIss[issuer]; ok {
+		c.lru.MoveToFront(e)
+		return e.Value.(*remoteKeySet), nil
+	}
+	if !c.limiter.Allow() {
+		return nil, fmt.Errorf("%w: too many new issuers", errKeysUnavailable)
+	}
+	fetch := c.fetch
+	s := newRemoteKeySet(issuer, func(ctx context.Context) (*jose.JSONWebKeySet, error) {
+		return fetch(ctx, issuer)
+	})
+	c.byIss[issuer] = c.lru.PushFront(s)
+	if c.lru.Len() > maxIssuers {
+		oldest := c.lru.Back()
+		c.lru.Remove(oldest)
+		delete(c.byIss, oldest.Value.(*remoteKeySet).issuer)
+	}
+	return s, nil
 }
 
 // checkKeySet rejects empty key sets and key sets with private or invalid keys.
@@ -337,71 +282,105 @@ func signingKeys(set *jose.JSONWebKeySet, kid string) []jose.JSONWebKey {
 	return keys
 }
 
-type staticKeySet struct {
-	set *jose.JSONWebKeySet
-}
-
-func (s *staticKeySet) keys(_ context.Context, kid string) ([]jose.JSONWebKey, error) {
-	return signingKeys(s.set, kid), nil
-}
-
-// remoteKeySet caches a fetched JWKS. It is refreshed when it is older than
+// remoteKeySet caches the JWKS of an issuer. It is refreshed when it is older than
 // jwksMaxAge or a token has an unknown key id, at most every jwksMinRefreshInterval.
 // If a refresh fails, the previously fetched keys are used.
+//
+// The fetch runs without holding the lock: lookups of cached keys never wait for
+// the network. Only callers that need the result (the key id is unknown, or no keys
+// were fetched yet) wait for the running refresh, which all of them share.
 type remoteKeySet struct {
-	cluster string
-	fetch   func(ctx context.Context) (*jose.JSONWebKeySet, error)
-	now     func() time.Time
+	issuer string
+	fetch  func(ctx context.Context) (*jose.JSONWebKeySet, error)
+	now    func() time.Time
 
 	mu          sync.Mutex
 	set         *jose.JSONWebKeySet
 	fetchedAt   time.Time
 	lastAttempt time.Time
 	lastErr     error
+	// refreshing is closed when the running refresh finishes, nil if none runs.
+	refreshing chan struct{}
 }
 
-func newRemoteKeySet(cluster string, fetch func(ctx context.Context) (*jose.JSONWebKeySet, error)) *remoteKeySet {
-	return &remoteKeySet{cluster: cluster, fetch: fetch, now: time.Now}
+func newRemoteKeySet(issuer string, fetch func(ctx context.Context) (*jose.JSONWebKeySet, error)) *remoteKeySet {
+	return &remoteKeySet{issuer: issuer, fetch: fetch, now: time.Now}
 }
 
 func (s *remoteKeySet) keys(ctx context.Context, kid string) ([]jose.JSONWebKey, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	now := s.now()
-	if s.set != nil && now.Sub(s.fetchedAt) < jwksMaxAge {
-		if keys := signingKeys(s.set, kid); len(keys) > 0 {
-			return keys, nil
+	var cached []jose.JSONWebKey
+	if s.set != nil {
+		cached = signingKeys(s.set, kid)
+	}
+	fresh := s.set != nil && now.Sub(s.fetchedAt) < jwksMaxAge
+	if len(cached) > 0 && fresh {
+		s.mu.Unlock()
+		return cached, nil
+	}
+	if s.refreshing == nil && (s.lastAttempt.IsZero() || now.Sub(s.lastAttempt) >= jwksMinRefreshInterval) {
+		s.lastAttempt = now
+		s.refreshing = make(chan struct{})
+		// not bound to the client's request: a cancelled login must not fail the
+		// refresh for every other login waiting for it
+		go s.refresh(context.WithoutCancel(ctx), s.refreshing)
+	}
+	refreshing := s.refreshing
+	s.mu.Unlock()
+
+	// stale keys with the key id are used while the refresh runs in the background
+	if len(cached) > 0 {
+		return cached, nil
+	}
+	if refreshing != nil {
+		select {
+		case <-refreshing:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%w: %v", errKeysUnavailable, ctx.Err())
 		}
 	}
-	if s.lastAttempt.IsZero() || now.Sub(s.lastAttempt) >= jwksMinRefreshInterval {
-		s.refresh(ctx, now)
-	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.set == nil {
 		return nil, fmt.Errorf("%w: %v", errKeysUnavailable, s.lastErr)
 	}
 	return signingKeys(s.set, kid), nil
 }
 
-func (s *remoteKeySet) refresh(ctx context.Context, now time.Time) {
-	s.lastAttempt = now
-	// not bound to the client's request: a cancelled login must not fail the refresh
-	// for every other login waiting for it
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jwksFetchTimeout)
+// waitRefresh waits for the running refresh, if any. For tests.
+func (s *remoteKeySet) waitRefresh() {
+	s.mu.Lock()
+	refreshing := s.refreshing
+	s.mu.Unlock()
+	if refreshing != nil {
+		<-refreshing
+	}
+}
+
+func (s *remoteKeySet) refresh(ctx context.Context, done chan struct{}) {
+	ctx, cancel := context.WithTimeout(ctx, jwksFetchTimeout)
 	defer cancel()
 	set, err := s.fetch(ctx)
 	if err == nil {
 		err = checkKeySet(set)
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer close(done)
+	s.refreshing = nil
+	label := issuerLabels.value(s.issuer)
 	if err != nil {
 		s.lastErr = err
-		kubernetesJWKSRefreshTotal.WithLabelValues(s.cluster, "error").Inc()
-		log.WithField("cluster", s.cluster).Errorf("Could not refresh the cluster's service account keys: %s", err)
+		kubernetesJWKSRefreshTotal.WithLabelValues(label, "error").Inc()
+		log.WithField("issuer", s.issuer).Warnf("Could not refresh the issuer's service account keys: %s", err)
 		return
 	}
-	s.set, s.fetchedAt, s.lastErr = set, now, nil
-	kubernetesJWKSRefreshTotal.WithLabelValues(s.cluster, "success").Inc()
-	log.WithField("cluster", s.cluster).Debugf("Refreshed service account keys, %d keys", len(set.Keys))
+	s.set, s.fetchedAt, s.lastErr = set, s.now(), nil
+	kubernetesJWKSRefreshTotal.WithLabelValues(label, "success").Inc()
+	log.WithField("issuer", s.issuer).Debugf("Refreshed service account keys, %d keys", len(set.Keys))
 }
 
 func discoverJWKS(ctx context.Context, client *http.Client, issuer string) (*jose.JSONWebKeySet, error) {
@@ -415,15 +394,11 @@ func discoverJWKS(ctx context.Context, client *http.Client, issuer string) (*jos
 	if discovery.Issuer != issuer {
 		return nil, fmt.Errorf("discovery document is for issuer %q", discovery.Issuer)
 	}
-	if err := requireHTTPS(discovery.JWKSURI); err != nil {
-		return nil, fmt.Errorf("discovery document: jwks_uri: %w", err)
+	if u, err := url.Parse(discovery.JWKSURI); err != nil || u.Scheme != "https" || u.Host == "" {
+		return nil, fmt.Errorf("discovery document: jwks_uri %q is not an https URL", discovery.JWKSURI)
 	}
-	return fetchJWKS(ctx, client, discovery.JWKSURI)
-}
-
-func fetchJWKS(ctx context.Context, client *http.Client, url string) (*jose.JSONWebKeySet, error) {
 	var set jose.JSONWebKeySet
-	if err := getJSON(ctx, client, url, &set); err != nil {
+	if err := getJSON(ctx, client, discovery.JWKSURI, &set); err != nil {
 		return nil, err
 	}
 	return &set, nil
@@ -434,7 +409,7 @@ func getJSON(ctx context.Context, client *http.Client, url string, out any) erro
 	if err != nil {
 		return err
 	}
-	// the API server serves its JWKS only as application/jwk-set+json
+	// the Kubernetes API server serves its JWKS only as application/jwk-set+json
 	req.Header.Set("Accept", "application/json, application/jwk-set+json")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -457,19 +432,6 @@ func getJSON(ctx context.Context, client *http.Client, url string, out any) erro
 	return nil
 }
 
-// kubernetesIdentity is the verified identity of a service account token.
-type kubernetesIdentity struct {
-	cluster           string
-	issuer            string
-	namespace         string
-	serviceAccount    string
-	serviceAccountUID string
-	podName           string
-	podUID            string
-	nodeName          string
-	expiry            time.Time
-}
-
 type serviceAccountClaims struct {
 	Kubernetes struct {
 		Namespace      string `json:"namespace"`
@@ -487,13 +449,43 @@ type serviceAccountClaims struct {
 	} `json:"kubernetes.io"`
 }
 
+// unverifiedServiceAccount is what a token claims before it is verified. It is only
+// used for the policy's precheck.
+type unverifiedServiceAccount struct {
+	token          *josejwt.JSONWebToken
+	issuer         string
+	namespace      string
+	serviceAccount string
+}
+
+func (u *unverifiedServiceAccount) precheckInput() map[string]interface{} {
+	return map[string]interface{}{
+		"kubernetes": map[string]interface{}{
+			"issuer":          u.issuer,
+			"namespace":       u.namespace,
+			"service_account": u.serviceAccount,
+		},
+	}
+}
+
+// kubernetesIdentity is the verified identity of a service account token.
+type kubernetesIdentity struct {
+	issuer            string
+	namespace         string
+	serviceAccount    string
+	serviceAccountUID string
+	podName           string
+	podUID            string
+	nodeName          string
+	expiry            time.Time
+}
+
 func invalidToken(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", errInvalidToken, fmt.Sprintf(format, args...))
 }
 
-// verify verifies a service account token of a trusted cluster. Errors wrap
-// errInvalidToken or errKeysUnavailable.
-func (v *kubernetesVerifier) verify(ctx context.Context, raw string) (*kubernetesIdentity, error) {
+// parse parses the token and returns its unverified claims. It contacts nothing.
+func (v *kubernetesVerifier) parse(raw string) (*unverifiedServiceAccount, error) {
 	token, err := josejwt.ParseSigned(raw, tokenAlgorithms)
 	if err != nil {
 		return nil, invalidToken("%s", err)
@@ -501,18 +493,32 @@ func (v *kubernetesVerifier) verify(ctx context.Context, raw string) (*kubernete
 	if len(token.Headers) != 1 {
 		return nil, invalidToken("unexpected number of signatures")
 	}
-
-	// the issuer only selects the keys, the claims are verified below
-	var unverified josejwt.Claims
-	if err := token.UnsafeClaimsWithoutVerification(&unverified); err != nil {
+	var claims josejwt.Claims
+	var private serviceAccountClaims
+	if err := token.UnsafeClaimsWithoutVerification(&claims, &private); err != nil {
 		return nil, invalidToken("%s", err)
 	}
-	cluster, ok := v.clusters[unverified.Issuer]
-	if !ok {
-		return nil, invalidToken("issuer %q is not trusted", unverified.Issuer)
+	if err := checkIssuer(claims.Issuer); err != nil {
+		return nil, invalidToken("%s", err)
 	}
+	return &unverifiedServiceAccount{
+		token:          token,
+		issuer:         claims.Issuer,
+		namespace:      private.Kubernetes.Namespace,
+		serviceAccount: private.Kubernetes.ServiceAccount.Name,
+	}, nil
+}
 
-	keys, err := cluster.keys.keys(ctx, token.Headers[0].KeyID)
+// verify verifies a parsed token against the keys of its issuer. Only call it for
+// tokens that passed the precheck: it fetches the issuer's keys. Errors wrap
+// errInvalidToken or errKeysUnavailable.
+func (v *kubernetesVerifier) verify(ctx context.Context, u *unverifiedServiceAccount) (*kubernetesIdentity, error) {
+	keySet, err := v.keys.get(u.issuer)
+	if err != nil {
+		return nil, err
+	}
+	kid := u.token.Headers[0].KeyID
+	keys, err := keySet.keys(ctx, kid)
 	if err != nil {
 		return nil, err
 	}
@@ -520,17 +526,17 @@ func (v *kubernetesVerifier) verify(ctx context.Context, raw string) (*kubernete
 	var private serviceAccountClaims
 	verified := false
 	for _, key := range keys {
-		if token.Claims(key.Key, &claims, &private) == nil {
+		if u.token.Claims(key.Key, &claims, &private) == nil {
 			verified = true
 			break
 		}
 	}
 	if !verified {
-		return nil, invalidToken("signature not valid for any key of cluster %s (kid %q)", cluster.name, token.Headers[0].KeyID)
+		return nil, invalidToken("signature not valid for any key of issuer %s (kid %q)", u.issuer, kid)
 	}
 
 	now := v.now()
-	if err := claims.ValidateWithLeeway(josejwt.Expected{Issuer: cluster.issuer, Time: now}, tokenLeeway); err != nil {
+	if err := claims.ValidateWithLeeway(josejwt.Expected{Issuer: u.issuer, Time: now}, tokenLeeway); err != nil {
 		return nil, invalidToken("%s", err)
 	}
 	// Only accept tokens issued for this service and nothing else: a token that is
@@ -555,8 +561,7 @@ func (v *kubernetesVerifier) verify(ctx context.Context, raw string) (*kubernete
 	}
 
 	id := &kubernetesIdentity{
-		cluster:           cluster.name,
-		issuer:            cluster.issuer,
+		issuer:            u.issuer,
 		namespace:         k8s.Namespace,
 		serviceAccount:    k8s.ServiceAccount.Name,
 		serviceAccountUID: k8s.ServiceAccount.UID,
@@ -572,16 +577,15 @@ func (v *kubernetesVerifier) verify(ctx context.Context, raw string) (*kubernete
 }
 
 // toIdentity maps the service account to the identity a token is issued for. The
-// subject contains the cluster name, as namespaces and service accounts of different
+// subject contains the issuer, as namespaces and service accounts of different
 // clusters may have the same names.
 func (k *kubernetesIdentity) toIdentity() *identity {
 	tokenClaims := map[string]interface{}{
-		"cluster":         k.cluster,
+		"issuer":          k.issuer,
 		"namespace":       k.namespace,
 		"service_account": k.serviceAccount,
 	}
 	policyInput := map[string]interface{}{
-		"cluster":         k.cluster,
 		"issuer":          k.issuer,
 		"namespace":       k.namespace,
 		"service_account": k.serviceAccount,
@@ -601,7 +605,7 @@ func (k *kubernetesIdentity) toIdentity() *identity {
 	}
 	return &identity{
 		method:      authMethodKubernetes,
-		subject:     "k8s:" + k.cluster + ":" + k.namespace + ":" + k.serviceAccount,
+		subject:     k.issuer + "#system:serviceaccount:" + k.namespace + ":" + k.serviceAccount,
 		claims:      map[string]interface{}{"kubernetes": tokenClaims},
 		policyInput: map[string]interface{}{"kubernetes": policyInput},
 		notAfter:    k.expiry,

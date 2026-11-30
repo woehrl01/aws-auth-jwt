@@ -35,8 +35,8 @@ spec:
       {{- fail (printf "terminationGracePeriodSeconds (%d) must be greater than the shutdown delay (%s) + 10s, otherwise pods are killed before in-flight requests finish and the lease is released" $grace $delayValue) }}
       {{- end }}
       terminationGracePeriodSeconds: {{ $grace }}
-      {{- if and (not .Values.keyRotation.enabled) (not (include "aws-auth-jwt.kubernetesAuthInCluster" .)) }}
-      # the Kubernetes API is only used for key rotation and the inCluster Kubernetes login
+      {{- if not .Values.keyRotation.enabled }}
+      # the Kubernetes API is only used for key rotation
       automountServiceAccountToken: false
       {{- end }}
       securityContext:
@@ -91,9 +91,17 @@ spec:
             - name: OPA_POLICY_FOLDER
               value: /policy/
           {{- end }}
-          {{- if .Values.kubernetesAuth.clusters }}
-            - name: KUBERNETES_AUTH_CONFIG_FILE
-              value: /etc/aws-auth-jwt/kubernetes-auth/config.yaml
+          {{- if .Values.kubernetesAuth.enabled }}
+            - name: KUBERNETES_AUTH_ENABLED
+              value: "true"
+            - name: KUBERNETES_AUTH_AUDIENCE
+              value: {{ .Values.kubernetesAuth.audience | quote }}
+            - name: KUBERNETES_AUTH_MAX_TOKEN_TTL
+              value: {{ .Values.kubernetesAuth.maxTokenTTL | quote }}
+            {{- with .Values.kubernetesAuth.caFile }}
+            - name: KUBERNETES_AUTH_CA_FILE
+              value: {{ . | quote }}
+            {{- end }}
           {{- end }}
           {{- with .Values.logLevel }}
             - name: LOG_LEVEL
@@ -138,11 +146,6 @@ spec:
           volumeMounts:
             - name: policy
               mountPath: /policy
-            {{- if .Values.kubernetesAuth.clusters }}
-            - name: kubernetes-auth
-              mountPath: /etc/aws-auth-jwt/kubernetes-auth
-              readOnly: true
-            {{- end }}
             {{- if and .Values.certificateSecretName (not .Values.keyRotation.enabled) }}
             - name: certificate
               mountPath: /certs
@@ -166,11 +169,6 @@ spec:
         - name: policy
           configMap:
             name: {{ include "aws-auth-jwt.fullname" . }}-policy
-        {{- if .Values.kubernetesAuth.clusters }}
-        - name: kubernetes-auth
-          configMap:
-            name: {{ include "aws-auth-jwt.fullname" . }}-kubernetes-auth
-        {{- end }}
         {{- if and .Values.certificateSecretName (not .Values.keyRotation.enabled) }}
         - name: certificate
           secret:

@@ -31,6 +31,10 @@ var (
 		Name: "aws_auth_jwt_successful_login_total",
 		Help: "The total number of successful login requests",
 	}, []string{"role"})
+	precheckDeniedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "aws_auth_jwt_precheck_denied_total",
+		Help: "The total number of logins denied by the policy's precheck, before the credential was verified",
+	}, []string{"method"})
 	failedLoginsTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "aws_auth_jwt_failed_login_total",
 		Help: "The total number of failed login requests",
@@ -108,8 +112,8 @@ func startServer(ctx context.Context) {
 	}
 
 	var kubernetesLogin http.Handler
-	if settings.kubernetesAuthConfigFile != "" {
-		kubernetesLogin = newKubernetesLoginHandler(settings.kubernetesAuthConfigFile, keys, loginHandler.validator)
+	if settings.kubernetesAuth.enabled {
+		kubernetesLogin = newKubernetesLoginHandler(settings.kubernetesAuth, keys, loginHandler.validator)
 	}
 
 	wellKnownHandler := &wellKnownHandler{
@@ -151,20 +155,14 @@ func startServer(ctx context.Context) {
 	}
 }
 
-// newKubernetesLoginHandler sets up the Kubernetes login from the config file.
-func newKubernetesLoginHandler(configFile string, keys keyProvider, v validator) http.Handler {
-	cfg, err := loadKubernetesAuthConfig(configFile)
-	if err != nil {
-		log.Fatalf("Invalid Kubernetes auth config: %s", err)
-	}
+// newKubernetesLoginHandler sets up the Kubernetes login.
+func newKubernetesLoginHandler(cfg kubernetesAuthSettings, keys keyProvider, v validator) http.Handler {
 	verifier, err := newKubernetesVerifier(cfg)
 	if err != nil {
-		log.Fatalf("Invalid Kubernetes auth config %s: %s", configFile, err)
+		log.Fatalf("Invalid Kubernetes login settings: %s", err)
 	}
-	for _, c := range cfg.Clusters {
-		log.WithFields(log.Fields{"cluster": c.Name, "issuer": c.Issuer}).Info("Kubernetes login: trusting cluster")
-	}
-	log.Warn("Kubernetes login is enabled: make sure the policy checks input.auth_method, the same policy decides about AWS and Kubernetes logins")
+	log.WithFields(log.Fields{"audience": cfg.audience, "max_token_ttl": cfg.maxTokenTTL}).Info("Kubernetes login enabled, the policy's precheck decides which issuers are trusted")
+	log.Warn("Make sure the policy checks input.auth_method, the same policy decides about AWS and Kubernetes logins")
 	return &kubernetesLoginHandler{keys: keys, verifier: verifier, validator: v}
 }
 

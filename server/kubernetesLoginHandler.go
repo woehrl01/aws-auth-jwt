@@ -11,6 +11,10 @@ import (
 // kubernetesLoginHandler serves /v1/auth/kubernetes/login. The request has the shape
 // of the Vault Kubernetes auth login: {"jwt": "<service account token>", "role": "..."},
 // with "audience" and the other fields handled like for the AWS login.
+//
+// The policy decides in two phases: precheck sees the token's unverified issuer,
+// namespace and service account and decides whether the server may fetch the
+// issuer's keys at all; allow sees the verified service account.
 type kubernetesLoginHandler struct {
 	keys      keyProvider
 	verifier  serviceAccountVerifier
@@ -18,7 +22,8 @@ type kubernetesLoginHandler struct {
 }
 
 type serviceAccountVerifier interface {
-	verify(ctx context.Context, raw string) (*kubernetesIdentity, error)
+	parse(raw string) (*unverifiedServiceAccount, error)
+	verify(ctx context.Context, u *unverifiedServiceAccount) (*kubernetesIdentity, error)
 }
 
 func (h *kubernetesLoginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -32,12 +37,25 @@ func (h *kubernetesLoginHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	unverified, err := h.verifier.parse(raw)
+	if err != nil {
+		handleFailedLogin(r, &UpstreamResponseError{ErrorMessage: err.Error()}, w)
+		return
+	}
+	if !precheck(w, r, h.validator, requestData, audience, &precheckRequest{
+		method:      authMethodKubernetes,
+		input:       unverified.precheckInput(),
+		requireRule: true,
+	}) {
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), upstreamLoginTimeout)
 	defer cancel()
-	sa, err := h.verifier.verify(ctx, raw)
+	sa, err := h.verifier.verify(ctx, unverified)
 	if errors.Is(err, errKeysUnavailable) {
 		failedLoginsTotal.Inc()
-		log.WithFields(log.Fields{"ip": r.RemoteAddr}).Errorf("Kubernetes login failed: %s", err)
+		log.WithFields(log.Fields{"ip": r.RemoteAddr, "issuer": unverified.issuer}).Errorf("Kubernetes login failed: %s", err)
 		http.Error(w, "service account keys unavailable", http.StatusServiceUnavailable)
 		return
 	}

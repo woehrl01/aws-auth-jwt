@@ -22,11 +22,9 @@ type Settings struct {
 	iamServerID string
 	// shutdownDelay is how long the server keeps serving after SIGTERM while reporting
 	// not ready, so that load balancers stop routing to it before it closes.
-	shutdownDelay time.Duration
-	keyRotation   keyRotationSettings
-	// kubernetesAuthConfigFile, if set, enables the Kubernetes login with the trusted
-	// clusters configured in this file.
-	kubernetesAuthConfigFile string
+	shutdownDelay  time.Duration
+	keyRotation    keyRotationSettings
+	kubernetesAuth kubernetesAuthSettings
 }
 
 // keyRotationSettings configures the Kubernetes based signing key rotation.
@@ -121,7 +119,16 @@ func initSettings() {
 	}
 
 	settings.iamServerID = os.Getenv("IAM_SERVER_ID")
-	settings.kubernetesAuthConfigFile = os.Getenv("KUBERNETES_AUTH_CONFIG_FILE")
+	settings.kubernetesAuth = kubernetesAuthSettings{
+		enabled:     os.Getenv("KUBERNETES_AUTH_ENABLED") == "true",
+		audience:    defaultKubernetesAudience,
+		maxTokenTTL: defaultMaxTokenTTL,
+		caFile:      os.Getenv("KUBERNETES_AUTH_CA_FILE"),
+	}
+	if a := os.Getenv("KUBERNETES_AUTH_AUDIENCE"); a != "" {
+		settings.kubernetesAuth.audience = a
+	}
+	parseDurationEnv("KUBERNETES_AUTH_MAX_TOKEN_TTL", &settings.kubernetesAuth.maxTokenTTL)
 
 	parseDurationEnv("SHUTDOWN_DELAY", &settings.shutdownDelay)
 	if settings.shutdownDelay < 0 {

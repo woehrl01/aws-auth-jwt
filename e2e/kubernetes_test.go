@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,14 +17,22 @@ import (
 
 const (
 	k8sAudience = "aws-auth-jwt"
-	// remoteIssuer is the service account issuer of the second cluster. Both kind
-	// clusters would otherwise have the same default issuer and could not be told apart.
-	remoteIssuer = "https://remote.e2e.aws-auth-jwt.example.com"
 	// remoteAppNamespace hosts the allowed service account of the remote cluster.
 	remoteAppNamespace = "remote-apps"
+	// localIssuer is the default service account issuer of kind clusters.
+	localIssuer = "https://kubernetes.default.svc.cluster.local"
 )
 
-const remoteKindConfig = `kind: Cluster
+// remoteClusterName is the kind cluster acting as a remote cluster.
+func remoteClusterName() string { return cluster + "-remote" }
+
+// remoteIssuer is the service account issuer of the remote cluster: its API server,
+// reachable from the pods of the main cluster by the container name on the kind
+// network, serves the discovery document and the JWKS.
+func remoteIssuer() string { return "https://" + remoteClusterName() + "-control-plane:6443" }
+
+func remoteKindConfig() string {
+	return `kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 kubeadmConfigPatches:
 - |
@@ -31,11 +40,46 @@ kubeadmConfigPatches:
   apiServer:
     extraArgs:
     - name: service-account-issuer
-      value: ` + remoteIssuer + `
+      value: ` + remoteIssuer() + `
+    - name: service-account-jwks-uri
+      value: ` + remoteIssuer() + `/openid/v1/jwks
+`
+}
+
+// discoveryForAnonymous lets unauthenticated clients read the discovery document and
+// the JWKS, like the public OIDC endpoints of managed clusters.
+const discoveryForAnonymous = `apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: service-account-issuer-discovery-anonymous
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:service-account-issuer-discovery
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:unauthenticated
 `
 
-// kubernetesPolicy allows one service account per cluster, plus AWS logins.
-const kubernetesPolicy = `package awsauthjwt.authz
+// kubernetesPolicy trusts the remote cluster's issuer and one of its service
+// accounts, plus AWS logins for my-api.
+func kubernetesPolicy() string {
+	return `package awsauthjwt.authz
+
+issuers := {"` + remoteIssuer() + `": "remote"}
+
+default precheck := false
+
+precheck if {
+	input.auth_method == "aws"
+	input.audience in {"generic", "my-api"}
+}
+
+precheck if {
+	input.auth_method == "kubernetes"
+	issuers[input.kubernetes.issuer]
+}
 
 default allow := false
 
@@ -46,66 +90,65 @@ allow if {
 
 allow if {
 	input.auth_method == "kubernetes"
-	input.kubernetes.cluster == "local"
-	input.kubernetes.namespace == "` + kubernetesNamespace + `"
-	input.kubernetes.service_account == "workload"
-}
-
-allow if {
-	input.auth_method == "kubernetes"
-	input.kubernetes.cluster == "remote"
+	issuers[input.kubernetes.issuer] == "remote"
 	input.kubernetes.namespace == "` + remoteAppNamespace + `"
 	input.kubernetes.service_account == "client"
 }
 
+claims["cluster"] := issuers[input.kubernetes.issuer] if input.auth_method == "kubernetes"
+
 claims["pod_bound"] := true if input.kubernetes.pod_name
 `
+}
 
-// TestKubernetesLogin exchanges service account tokens of two clusters: the one
-// the server runs in (keys read from its API server) and a second kind cluster
-// with its own issuer (static JWKS, i.e. no connection between the clusters).
+// TestKubernetesLogin exchanges service account tokens of a second kind cluster with
+// its own issuer, trusted by the policy and discovered via its API server, and checks
+// that tokens of untrusted issuers (the server's own cluster) are rejected without
+// contacting them, and that the precheck also gates AWS logins.
 func TestKubernetesLogin(t *testing.T) {
 	t.Parallel()
 	const ns = kubernetesNamespace
 
 	remote := setupRemoteCluster(t)
-	remoteJWKS, err := remote.output(suiteCtx, "kubectl", "get", "--raw", "/openid/v1/jwks")
+	if err := remote.apply(suiteCtx, discoveryForAnonymous); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.apply(suiteCtx, serviceAccounts(map[string][]string{remoteAppNamespace: {"client", "other"}})); err != nil {
+		t.Fatal(err)
+	}
+	remoteCA, err := remote.output(suiteCtx, "kubectl", "config", "view", "--raw", "--minify", "-o", "jsonpath={.clusters[0].cluster.certificate-authority-data}")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := remote.apply(suiteCtx, serviceAccounts(map[string][]string{
-		remoteAppNamespace: {"client"},
-		// same names as the allowed service account of the local cluster
-		ns: {"workload"},
-	})); err != nil {
-		t.Fatal(err)
-	}
-
-	var discovery struct {
-		Issuer string `json:"issuer"`
-	}
-	out, err := k.output(suiteCtx, "kubectl", "get", "--raw", "/.well-known/openid-configuration")
+	caPEM, err := base64.StdEncoding.DecodeString(strings.TrimSpace(remoteCA))
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal([]byte(out), &discovery); err != nil || discovery.Issuer == "" {
-		t.Fatalf("no issuer in discovery document %s: %v", out, err)
+		t.Fatalf("decode CA of the remote cluster: %v", err)
 	}
 
 	setupReleaseNamespace(t, ns)
 	if err := k.apply(suiteCtx, serviceAccounts(map[string][]string{ns: {"workload"}})); err != nil {
 		t.Fatal(err)
 	}
+	caConfigMap, _ := json.Marshal(map[string]any{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]any{"name": "remote-cluster-ca", "namespace": ns},
+		"data":     map[string]any{"ca.crt": string(caPEM)},
+	})
+	if err := k.apply(suiteCtx, string(caConfigMap)); err != nil {
+		t.Fatal(err)
+	}
 	values := releaseValues(localImage, 1)
-	values["opa"] = map[string]any{"policyInline": kubernetesPolicy}
+	values["opa"] = map[string]any{"policyInline": kubernetesPolicy()}
 	values["kubernetesAuth"] = map[string]any{
+		"enabled":     true,
 		"audience":    k8sAudience,
 		"maxTokenTTL": "1h",
-		"clusters": []any{
-			map[string]any{"name": "local", "issuer": discovery.Issuer, "inCluster": true},
-			map[string]any{"name": "remote", "issuer": remoteIssuer, "jwks": strings.TrimSpace(remoteJWKS)},
-		},
+		"caFile":      "/etc/remote-ca/ca.crt",
 	}
+	values["additionalVolumes"] = append(values["additionalVolumes"].([]any),
+		map[string]any{"name": "remote-ca", "configMap": map[string]any{"name": "remote-cluster-ca"}})
+	values["additionalVolumeMounts"] = append(values["additionalVolumeMounts"].([]any),
+		map[string]any{"name": "remote-ca", "mountPath": "/etc/remote-ca", "readOnly": true})
 	if err := installRelease(suiteCtx, ns, filepath.Join(repoRoot, "chart"), values); err != nil {
 		t.Fatal(err)
 	}
@@ -115,18 +158,18 @@ func TestKubernetesLogin(t *testing.T) {
 	}
 	// a token can only be bound to a pod running as its service account; the pod
 	// only has to exist, so its image is irrelevant
-	const workloadPod = "workload"
-	if err := k.apply(suiteCtx, fmt.Sprintf(`apiVersion: v1
+	const clientPod = "client"
+	if err := remote.apply(suiteCtx, fmt.Sprintf(`apiVersion: v1
 kind: Pod
 metadata:
   name: %s
   namespace: %s
 spec:
-  serviceAccountName: workload
+  serviceAccountName: client
   containers:
     - name: pause
       image: registry.k8s.io/pause:3.10
-`, workloadPod, ns)); err != nil {
+`, clientPod, remoteAppNamespace)); err != nil {
 		t.Fatal(err)
 	}
 	keys := tg.jwks(t)
@@ -136,21 +179,26 @@ spec:
 		body, _ := json.Marshal(map[string]any{"jwt": saToken, "role": audience})
 		return tg.do(t, http.MethodPost, "/v1/auth/kubernetes/login", "application/json", body)
 	}
+	metrics := func(t *testing.T) string {
+		t.Helper()
+		return string(tg.do(t, http.MethodGet, "/metrics", "", nil).body)
+	}
 
-	t.Run("pod bound token of the local cluster", func(t *testing.T) {
-		saToken := createToken(t, k, ns, "workload", "--audience", k8sAudience, "--duration", "10m",
-			"--bound-object-kind", "Pod", "--bound-object-name", workloadPod)
+	t.Run("pod bound token of the remote cluster", func(t *testing.T) {
+		saToken := createToken(t, remote, remoteAppNamespace, "client", "--audience", k8sAudience, "--duration", "10m",
+			"--bound-object-kind", "Pod", "--bound-object-name", clientPod)
 		before := time.Now()
 		resp := login(t, saToken, "my-api")
 		if resp.status != http.StatusOK {
 			t.Fatalf("status %d: %s", resp.status, resp.body)
 		}
 		claims, _ := keys.mustVerify(t, clientToken(t, resp))
-		if claims["sub"] != "k8s:local:"+ns+":workload" || claims["aud"] != "my-api" || claims["pod_bound"] != true {
+		if claims["sub"] != remoteIssuer()+"#system:serviceaccount:"+remoteAppNamespace+":client" ||
+			claims["aud"] != "my-api" || claims["pod_bound"] != true || claims["cluster"] != "remote" {
 			t.Errorf("unexpected claims: %v", claims)
 		}
 		k8s, _ := claims["kubernetes"].(map[string]any)
-		if k8s["cluster"] != "local" || k8s["namespace"] != ns || k8s["service_account"] != "workload" || k8s["pod_name"] != workloadPod {
+		if k8s["issuer"] != remoteIssuer() || k8s["namespace"] != remoteAppNamespace || k8s["service_account"] != "client" || k8s["pod_name"] != clientPod {
 			t.Errorf("unexpected kubernetes claim: %v", claims["kubernetes"])
 		}
 		// capped at the expiry of the service account token, not the 15m token TTL
@@ -159,15 +207,12 @@ spec:
 		}
 	})
 
-	t.Run("token of the remote cluster", func(t *testing.T) {
+	t.Run("token without pod binding", func(t *testing.T) {
 		resp := login(t, createToken(t, remote, remoteAppNamespace, "client", "--audience", k8sAudience, "--duration", "10m"), "my-api")
 		if resp.status != http.StatusOK {
 			t.Fatalf("status %d: %s", resp.status, resp.body)
 		}
 		claims, _ := keys.mustVerify(t, clientToken(t, resp))
-		if claims["sub"] != "k8s:remote:"+remoteAppNamespace+":client" {
-			t.Errorf("unexpected sub: %v", claims["sub"])
-		}
 		if _, ok := claims["pod_bound"]; ok {
 			t.Errorf("token without pod binding got the pod_bound claim")
 		}
@@ -177,17 +222,20 @@ spec:
 		name  string
 		token func(t *testing.T) string
 	}{
-		{"remote service account with the names of an allowed local one", func(t *testing.T) string {
-			return createToken(t, remote, ns, "workload", "--audience", k8sAudience, "--duration", "10m")
+		{"other service account of the trusted cluster", func(t *testing.T) string {
+			return createToken(t, remote, remoteAppNamespace, "other", "--audience", k8sAudience, "--duration", "10m")
+		}},
+		{"token of an untrusted cluster", func(t *testing.T) string {
+			return createToken(t, k, ns, "workload", "--audience", k8sAudience, "--duration", "10m")
 		}},
 		{"token for the API server", func(t *testing.T) string {
-			return createToken(t, k, ns, "workload", "--duration", "10m")
+			return createToken(t, remote, remoteAppNamespace, "client", "--duration", "10m")
 		}},
 		{"token for the API server and this service", func(t *testing.T) string {
-			return createToken(t, k, ns, "workload", "--audience", k8sAudience, "--audience", discovery.Issuer, "--duration", "10m")
+			return createToken(t, remote, remoteAppNamespace, "client", "--audience", k8sAudience, "--audience", remoteIssuer(), "--duration", "10m")
 		}},
 		{"token lifetime above maxTokenTTL", func(t *testing.T) string {
-			return createToken(t, k, ns, "workload", "--audience", k8sAudience, "--duration", "2h")
+			return createToken(t, remote, remoteAppNamespace, "client", "--audience", k8sAudience, "--duration", "2h")
 		}},
 	}
 	for _, tc := range rejected {
@@ -198,21 +246,56 @@ spec:
 		})
 	}
 
+	t.Run("untrusted issuers are never contacted", func(t *testing.T) {
+		m := metrics(t)
+		if strings.Contains(m, localIssuer) {
+			t.Errorf("keys of the untrusted local issuer were fetched:\n%s", grepLines(m, "jwks_refresh"))
+		}
+		if !strings.Contains(m, `aws_auth_jwt_kubernetes_jwks_refresh_total{issuer="`+remoteIssuer()+`",result="success"}`) {
+			t.Errorf("no successful refresh of the remote issuer:\n%s", grepLines(m, "jwks_refresh"))
+		}
+		if !strings.Contains(m, `aws_auth_jwt_precheck_denied_total{method="kubernetes"}`) {
+			t.Errorf("no precheck denial counted:\n%s", grepLines(m, "precheck"))
+		}
+	})
+
 	t.Run("AWS login on the same release", func(t *testing.T) {
 		claims, _ := keys.mustVerify(t, tg.issueToken(t, developerCreds))
 		if !strings.HasPrefix(claims["sub"].(string), "arn:aws:iam::"+accountID) {
 			t.Errorf("unexpected sub: %v", claims["sub"])
 		}
 	})
+
+	t.Run("AWS login denied by the precheck does not call STS", func(t *testing.T) {
+		const stsCalls = "aws_auth_jwt_sts_backend_duration_seconds_count"
+		before := grepLines(metrics(t), stsCalls)
+		if resp := tg.login(t, loginRequest(t, developerCreds, map[string]any{"role": "unknown-api"})); resp.status != http.StatusUnauthorized {
+			t.Fatalf("status %d, want 401: %s", resp.status, resp.body)
+		}
+		if after := grepLines(metrics(t), stsCalls); after != before {
+			t.Errorf("STS called: %q -> %q", before, after)
+		}
+	})
+}
+
+// grepLines returns the lines of s containing substr.
+func grepLines(s, substr string) string {
+	var lines []string
+	for _, line := range strings.Split(s, "\n") {
+		if strings.Contains(line, substr) && !strings.HasPrefix(line, "#") {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // setupRemoteCluster creates (or reuses) the second kind cluster and deletes it
 // after the test, unless it is kept.
 func setupRemoteCluster(t *testing.T) *kube {
 	t.Helper()
-	name := cluster + "-remote"
+	name := remoteClusterName()
 	remote := &kube{kubeconfig: filepath.Join(workDir, "kubeconfig-remote")}
-	created, err := setupCluster(suiteCtx, name, remote.kubeconfig, remoteKindConfig)
+	created, err := setupCluster(suiteCtx, name, remote.kubeconfig, remoteKindConfig())
 	if created && os.Getenv("E2E_KEEP_CLUSTER") != "true" {
 		t.Cleanup(func() {
 			logf("deleting kind cluster %s", name)

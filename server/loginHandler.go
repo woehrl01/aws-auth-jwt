@@ -91,6 +91,10 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !precheck(w, r, h.validator, requestData, audience, &precheckRequest{method: authMethodAWS}) {
+		return
+	}
+
 	upstreamCtx, cancel := context.WithTimeout(r.Context(), upstreamLoginTimeout)
 	defer cancel()
 	upstreamResponse := h.upstream.executeUpstreamLogin(upstreamCtx, requestData)
@@ -139,6 +143,19 @@ func decodeLoginRequest(w http.ResponseWriter, r *http.Request, methods ...strin
 		return nil, "", false
 	}
 	return requestData, audience, true
+}
+
+// precheck asks the policy whether the unverified request may proceed to the
+// verification of its credential. If not, it writes the response and returns false.
+func precheck(w http.ResponseWriter, r *http.Request, v validator, requestData map[string]interface{}, audience string, req *precheckRequest) bool {
+	if v.Precheck(requestData, audience, req) {
+		return true
+	}
+	precheckDeniedTotal.WithLabelValues(req.method).Inc()
+	handleFailedLogin(r, &UpstreamResponseError{
+		ErrorMessage: "Login denied by the policy's precheck",
+	}, w)
+	return false
 }
 
 // issueToken asks the policy whether the authenticated caller may get a token for
@@ -245,6 +262,15 @@ func handleSuccessfulLogin(r *http.Request, id *identity, w http.ResponseWriter,
 	expiry := now.Add(settings.tokenExpirationDuration)
 	if !id.notAfter.IsZero() && id.notAfter.Before(expiry) {
 		expiry = id.notAfter
+	}
+	// The credential may have expired within the verifier's clock skew leeway, or
+	// during the policy evaluation. Never extend it: refuse to issue a token that
+	// would already be expired.
+	if expiry.Unix() <= now.Unix() {
+		handleFailedLogin(r, &UpstreamResponseError{
+			ErrorMessage: "The credential expired, refusing to issue an already expired token",
+		}, w)
+		return
 	}
 	jwtClaims := jwt.MapClaims{
 		"sub": id.subject,

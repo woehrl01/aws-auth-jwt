@@ -11,12 +11,28 @@ import (
 )
 
 type AccessValidatior struct {
-	rego    *rego.PreparedEvalQuery
-	context context.Context
+	rego     *rego.PreparedEvalQuery
+	precheck *rego.PreparedEvalQuery
+	context  context.Context
 }
 
 type validator interface {
+	// Precheck decides with the unverified request, before the server contacts STS
+	// or the issuer of a service account token, whether the login may proceed.
+	Precheck(requestData map[string]interface{}, audience string, req *precheckRequest) bool
+	// HasAccess decides about the authenticated caller.
 	HasAccess(requestData map[string]interface{}, audience string, id *identity) ValidatorResult
+}
+
+// precheckRequest is the unverified part of a login request the precheck sees.
+type precheckRequest struct {
+	method string
+	// input is merged into the precheck input, e.g. {"kubernetes": {"issuer": ...}}.
+	input map[string]interface{}
+	// requireRule denies if the policy has no precheck rule. Logins whose
+	// verification contacts a server chosen by the caller (the issuer of a service
+	// account token) require it, AWS logins don't, for backward compatibility.
+	requireRule bool
 }
 
 type ValidatorResult struct {
@@ -47,6 +63,18 @@ func (l regoLogWrapper) Print(ctx print.Context, s string) error {
 func NewAccessValidatorInternal(moduleLoader func(r *rego.Rego)) *AccessValidatior {
 	ctx := context.Background()
 
+	// precheck is collected into an array, which is empty if the rule is undefined
+	precheck, err := rego.New(
+		rego.Query(`precheck = [p | p := data.awsauthjwt.authz.precheck]`),
+		moduleLoader,
+		rego.EnablePrintStatements(settings.getLogLevel() == log.DebugLevel),
+		rego.PrintHook(&regoLogWrapper{}),
+	).PrepareForEval(ctx)
+	if err != nil {
+		log.Fatalf("Failed to prepare precheck query: %v", err)
+		return nil
+	}
+
 	query, err := rego.New(
 		// allow and claims are evaluated independently: a policy without (or with an
 		// undefined) claims rule only means "no additional claims" and must not deny.
@@ -66,8 +94,9 @@ func NewAccessValidatorInternal(moduleLoader func(r *rego.Rego)) *AccessValidati
 	}
 
 	return &AccessValidatior{
-		rego:    &query,
-		context: ctx,
+		rego:     &query,
+		precheck: &precheck,
+		context:  ctx,
 	}
 }
 
@@ -101,6 +130,31 @@ func NewAccessValidatorFromDefault() *AccessValidatior {
 
 	default allow := false
 	`))
+}
+
+func (v *AccessValidatior) Precheck(requestData map[string]interface{}, audience string, req *precheckRequest) bool {
+	defer measureTime(policyEvaluationDuration)()
+
+	input := buildPolicyInput(requestData, audience, req.method, req.input)
+	results, err := v.precheck.Eval(v.context, rego.EvalInput(input))
+	if err != nil || len(results) == 0 {
+		log.Warnf("Failed to evaluate precheck: %v", err)
+		return false
+	}
+	values, _ := results[0].Bindings["precheck"].([]interface{})
+	if len(values) == 0 {
+		if req.requireRule {
+			log.Debugf("No precheck rule in the policy, denying the %s login", req.method)
+			return false
+		}
+		return true
+	}
+	allowed, ok := values[0].(bool)
+	if !ok {
+		log.Warnf("precheck is not a bool: %v", values[0])
+		return false
+	}
+	return allowed
 }
 
 func (v *AccessValidatior) HasAccess(requestData map[string]interface{}, audience string, id *identity) ValidatorResult {
@@ -143,6 +197,10 @@ func firstClaims(binding interface{}) (map[string]interface{}, bool) {
 // i.e. the value the token's aud claim will have. Credential fields of the request
 // are not passed to the policy.
 func buildValidationInput(requestData map[string]interface{}, audience string, id *identity) map[string]interface{} {
+	return buildPolicyInput(requestData, audience, id.method, id.policyInput)
+}
+
+func buildPolicyInput(requestData map[string]interface{}, audience, method string, extra map[string]interface{}) map[string]interface{} {
 	inputRequested := map[string]interface{}{}
 	for key, value := range requestData {
 		if !isCredentialField(key) {
@@ -151,11 +209,11 @@ func buildValidationInput(requestData map[string]interface{}, audience string, i
 	}
 
 	input := map[string]interface{}{
-		"auth_method": id.method,
+		"auth_method": method,
 		"audience":    audience,
 		"requested":   inputRequested,
 	}
-	for key, value := range id.policyInput {
+	for key, value := range extra {
 		input[key] = value
 	}
 	return input
