@@ -30,6 +30,8 @@
 <span>|</span>
 <a href="#deploying-on-kubernetes">Deploying on Kubernetes</a>
 <span>|</span>
+<a href="#security">Security</a>
+<span>|</span>
 <a href="#client-usage">Client usage</a>
 <span>|</span>
 <a href="#observability">Observability</a>
@@ -69,7 +71,9 @@ Without it, calling your own internal API or a third-party system from an AWS wo
 | 📜  | **Policy as code.** [Open Policy Agent](https://www.openpolicyagent.org/) policies decide *who* may get a token and *which claims* it carries. Deny by default. |
 | 🧩  | **Drop-in Vault compatibility.** Speaks the Vault AWS auth API, so existing Vault SDKs and clients work unchanged.                    |
 | ☸️  | **Kubernetes native.** Ships with a Helm chart and [rotates its signing keys automatically](#key-rotation) with zero downtime, no cert-manager or mounted secrets needed. |
+| 🛡️  | **Secure defaults.** Deny-by-default policies, audience binding, optional replay protection via an IAM server ID, and a non-root, read-only container. See [Security](#security). |
 | 📈  | **Observable.** Prometheus metrics for logins, failures, policy latency, STS latency and key rotation, plus `/healthz` and `/readyz` endpoints. |
+| 🧪  | **Tested end to end.** Every change runs against a real Kubernetes cluster: logins, key rotation across replicas, leader failover and the upgrade from the last release. |
 | 🪶  | **Tiny footprint.** Single static Go binary in a `scratch` image, multi-arch (`amd64` / `arm64`).                                    |
 
 ## How it works
@@ -114,7 +118,7 @@ The workload never hands over its AWS credentials. It only sends a **pre-signed*
 }
 ```
 
-`aud` is taken from the requested `audience` (or `role`) and defaults to `generic`. A request that sets both `audience` and `role` to different values is rejected with `400`. Any additional claims (such as `team` above) come from your OPA policy.
+`aud` is taken from the requested `audience` (or `role`) and defaults to `generic`; empty values count as unset. A request that sets both `audience` and `role` to different values is rejected with `400`. Any additional claims (such as `team` above) come from your OPA policy.
 
 ## Quick start
 
@@ -161,8 +165,8 @@ All configuration is done via environment variables.
 | `ISSUER`                    | `aws-auth-jwt` | Value of the `iss` claim. Identifies who issued the token.                                                   |
 | `PRIVATE_KEY_FILE`          | *(generated)*  | Path to the PEM private key used to sign tokens. Keep it secret.                                             |
 | `PUBLIC_KEY_FILE`           | *(generated)*  | Path to the matching PEM public key, published via JWKS. If either key is missing, a key pair is generated at startup. |
-| `TOKEN_EXPIRATION_DURATION` | `1h`           | Token lifetime as a Go duration (e.g. `15m`, `1h`, `12h`).                                                   |
-| `TOKEN_EXPIRATION_HOURS`    | -              | Legacy: token lifetime in hours. Ignored when `TOKEN_EXPIRATION_DURATION` is set.                            |
+| `TOKEN_EXPIRATION_DURATION` | `1h`           | Token lifetime as a Go duration (e.g. `15m`, `1h`, `12h`). An invalid or non-positive value stops the server at startup. |
+| `TOKEN_EXPIRATION_HOURS`    | -              | Legacy: token lifetime in hours. Ignored when `TOKEN_EXPIRATION_DURATION` is set. Validated the same way.    |
 | `OPA_POLICY_FOLDER`         | -              | Path to a folder of `.rego` policies. If unset, the built-in policy denies every login.                      |
 | `OPA_POLICY_FILE`           | -              | Legacy alias for `OPA_POLICY_FOLDER`.                                                                        |
 | `IAM_SERVER_ID`             | -              | If set, the signed login request must contain this value in the `X-Vault-AWS-IAM-Server-ID` header (like Vault's `iam_server_id_header_value`). Prevents a request signed for another service from being replayed here. |
@@ -177,7 +181,7 @@ These only apply when `KEY_ROTATION_ENABLED=true` (the Helm chart's default). Se
 | --------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `KEY_ROTATION_ENABLED`            | `false`                    | Store the signing keys as Kubernetes secrets and rotate them automatically. Replaces `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`. |
 | `KEY_ROTATION_INTERVAL`           | `720h`                     | How long a key is used for signing before it is replaced.                                                    |
-| `KEY_ROTATION_PREPUBLISH`         | `24h`                      | How long a new key is published in the JWKS before it signs tokens. Minimum `1h`. Keep your consumers' JWKS cache time below ¾ of it. |
+| `KEY_ROTATION_PREPUBLISH`         | `24h`                      | How long a new key is published in the JWKS before it signs tokens. Minimum `1h`. Keep your consumers' JWKS cache time below ½ of it. |
 | `KEY_ROTATION_RETENTION_GRACE`    | `1h`                       | How long a retired key stays published after the last token signed with it expired.                         |
 | `KEY_ROTATION_SECRET_PREFIX`      | `aws-auth-jwt`             | Name prefix and label value of the key secrets.                                                              |
 | `KEY_ROTATION_LEASE_NAME`         | `<prefix>-key-rotation`    | Name of the leader election Lease.                                                                           |
@@ -310,6 +314,8 @@ One replica, elected via the Lease `<fullname>-key-rotation`, manages the lifecy
 2. **Rotation.** `keyRotation.prePublish` (default `24h`) before a key has been signing for `keyRotation.interval` (default `720h`), a new key is created. It shows up in `/.well-known/jwks.json` immediately but only starts signing tokens once its activation time is reached, so consumers that cache the JWKS already know it. All replicas switch at the same moment.
 3. **Cleanup.** A retired key's Secret is deleted once no token signed with it can still be valid: the longest token lifetime used with that key plus `keyRotation.retentionGrace` (default `1h`) after its successor became active. Every pod records its token lifetime on the current key (annotation `max-token-ttl`, which only ever grows), so shortening `jwt.tokenExpirationDuration` never deletes a key that older, longer-lived tokens still need.
 
+Any replica can sign, so losing the leader only delays the next rotation step. On shutdown the leader releases the Lease, so another replica takes over right away instead of waiting for it to expire. A new leader first confirms its key cache against the API server, so it doesn't create a duplicate of a key the previous leader created just before it stepped down.
+
 #### How replicas stay consistent
 
 No pod ever signs with a key that another pod's JWKS doesn't contain:
@@ -337,6 +343,18 @@ Before and after the upgrade:
 - Use a **dedicated namespace**: the Role covers all secrets in the namespace, and the import guard looks at every managed key secret in it.
 
 To keep the old behaviour (mounted secret, no rotation), set `keyRotation.enabled=false`.
+
+## Security
+
+What the service does for you, and what you need to configure:
+
+- **Deny by default.** Without a policy, no tokens are issued. Restrict `allow` to your AWS accounts and audiences, and check the audience via `input.audience`, which is always the token's `aud`.
+- **Replay protection.** A signed login request is valid for about 15 minutes, and anyone who receives it could replay it, including another service that accepts the same login API. Set `IAM_SERVER_ID` (chart: `jwt.iamServerId`) so that only requests signed for this server are accepted.
+- **Request limits.** Login bodies are limited to 1 MiB, the HTTP server enforces read, write and idle timeouts, and the STS round trip is bounded to 10 seconds.
+- **No credentials in logs.** The signed STS request is redacted from debug logs, and the client never forwards a `VAULT_TOKEN` from its environment.
+- **Hardened container.** The image runs as non-root (`65532`), and the chart defaults to a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile.
+- **Dedicated namespace.** With key rotation, the service account can read and write every secret in its namespace. Kubernetes RBAC can't narrow that down by label (see [Key rotation](#key-rotation)).
+- **Standard verification.** Consumers should check the signature against the JWKS, plus `iss`, `aud` and `exp`. The JWKS is standard RFC 7517: `x5c` is only present for keys imported from a certificate, so libraries such as go-jose and go-oidc can parse it.
 
 ## Client usage
 
@@ -376,9 +394,19 @@ import (
 
 func main() {
     config := vault.DefaultConfig()
-    config.Address = "http://your-aws-auth-jwt-server"
-    client, _ := vault.NewClient(config)
-    awsAuth, _ := auth.NewAWSAuth()
+    config.Address = "https://your-aws-auth-jwt-server"
+    client, err := vault.NewClient(config)
+    if err != nil {
+        fmt.Println(err)
+        return
+    }
+    // NewClient picks up VAULT_TOKEN from the environment; don't send it to this server
+    client.ClearToken()
+
+    awsAuth, _ := auth.NewAWSAuth(
+        auth.WithRole("my-api"), // becomes the token's aud
+        // auth.WithIAMServerIDHeader("auth.example.com"), // if the server sets IAM_SERVER_ID
+    )
     authInfo, err := awsAuth.Login(context.TODO(), client)
     if err != nil {
         fmt.Println(err)
@@ -390,14 +418,14 @@ func main() {
 
 ### Other languages
 
-Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request (without sending it) and `PUT` the method, URL, body and headers to `/v1/auth/aws/login`. The algorithm is documented step by step in [`client/main.go`](client/main.go).
+Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request (without sending it) and `PUT` the method, URL, body and headers to `/v1/auth/aws/login`. If the server sets `IAM_SERVER_ID`, add the `X-Vault-AWS-IAM-Server-ID` header **before** signing. The algorithm is documented step by step in [`client/main.go`](client/main.go).
 
 ## Observability
 
 | Metric                                            | Type      | Description                         |
 | ------------------------------------------------- | --------- | ----------------------------------- |
 | `aws_auth_jwt_login_requests_total`               | counter   | All login attempts                  |
-| `aws_auth_jwt_successful_login_total`             | counter   | Tokens issued (by audience; after 50 distinct audiences, further ones are counted as `_other`) |
+| `aws_auth_jwt_successful_login_total`             | counter   | Tokens issued, labelled `role` with the token's audience. After 50 distinct values, further ones are counted as `_other`. |
 | `aws_auth_jwt_failed_login_total`                 | counter   | Rejected logins                     |
 | `aws_auth_jwt_jwks_total`                         | counter   | JWKS requests                       |
 | `aws_auth_jwt_policy_evaluation_duration_seconds` | histogram | OPA policy evaluation latency       |
@@ -431,7 +459,17 @@ The end-to-end suite in [`e2e/`](e2e/) installs the chart into a [kind](https://
 - the key lifecycle with two replicas: bootstrap, pre-publishing, activation, the retention window, leader failover and cleanup
 - the migration from the last release image (pulled by digest), both with a cert-manager issued key (`helm upgrade` with unchanged values) and with key files mounted via `additionalVolumes`
 
-It needs `docker`, `kind`, `kubectl`, `helm` and the git tags (`git fetch --tags`), from which the legacy chart is taken. Set `E2E_KEEP_CLUSTER=true E2E_REUSE_CLUSTER=true` to keep the cluster between runs, and `E2E_LEGACY_REF` to migrate from a different release.
+It needs `docker`, `kind`, `kubectl`, `helm` and the git tags (`git fetch --tags`), from which the legacy chart is taken. A full run takes about 10 minutes.
+
+| Variable            | Effect                                                                                       |
+| ------------------- | -------------------------------------------------------------------------------------------- |
+| `E2E_KEEP_CLUSTER`  | `true` keeps the kind cluster after the run.                                                 |
+| `E2E_REUSE_CLUSTER` | `true` reuses an existing cluster. The test namespaces are deleted first, and the cluster is kept. |
+| `E2E_SKIP_BUILD`    | `true` skips rebuilding the server image, which must then exist locally.                     |
+| `E2E_CLUSTER_NAME`  | Name of the kind cluster (default `aws-auth-jwt-e2e`).                                       |
+| `E2E_LEGACY_REF`    | Release the migration test upgrades from (default `v0.10.3`).                                |
+
+On Ctrl-C, or shortly before the `go test` timeout, the suite prints diagnostics and deletes the cluster it created. In CI, the kind logs are uploaded as an artifact when the job fails.
 
 ## Prior art
 
