@@ -44,6 +44,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	"k8s.io/client-go/util/retry"
 )
 
 const (
@@ -53,8 +54,11 @@ const (
 	keySecretAnnotationCreated  = "aws-auth-jwt.woehrl01.github.io/created-at"
 	keySecretAnnotationActiveAt = "aws-auth-jwt.woehrl01.github.io/active-at"
 	keySecretAnnotationTokenTTL = "aws-auth-jwt.woehrl01.github.io/max-token-ttl"
-	keySecretDataPrivateKey     = "private.pem"
-	keySecretDataPublicKey      = "public.pem"
+	// set on the leader election Lease once the legacy key pair has been imported,
+	// so it is never imported again, even after all managed key secrets are gone
+	leaseAnnotationLegacyImported = "aws-auth-jwt.woehrl01.github.io/legacy-key-imported"
+	keySecretDataPrivateKey       = "private.pem"
+	keySecretDataPublicKey        = "public.pem"
 
 	reconcileInterval      = 1 * time.Minute
 	informerResync         = 10 * time.Minute
@@ -607,9 +611,10 @@ func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 
 	if plan.create {
 		var private, public []byte
+		var imported bool
 		var err error
 		if len(p.planningRing()) == 0 {
-			private, public, err = p.initialKeyPair(ctx)
+			private, public, imported, err = p.initialKeyPair(ctx)
 		} else {
 			private, public, err = getPrivateKeysGenerated()
 		}
@@ -630,6 +635,9 @@ func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 				p.mu.Lock()
 				p.created[key.name] = key
 				p.mu.Unlock()
+			}
+			if imported {
+				p.recordLegacyImport(ctx, created.Name)
 			}
 		}
 	}
@@ -659,57 +667,105 @@ func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 //  1. the secret configured via KEY_ROTATION_IMPORT_SECRET
 //  2. the files configured via PRIVATE_KEY_FILE / PUBLIC_KEY_FILE
 //
-// The import only runs if the namespace holds no managed key secret at all (of any
-// key set). Otherwise the migration already happened, and importing again would bring
-// back a key that was rotated out (e.g. after all managed keys were deleted, or for a
-// second key set in the same namespace); a fresh key is generated instead.
+// The import only runs once: not if the Lease records an earlier import, and not if
+// the namespace holds any managed key secret (of any key set). Otherwise importing
+// again would bring back a key that was rotated out (e.g. after all managed keys were
+// deleted, or for a second key set in the same namespace); a fresh key is generated
+// instead.
 //
 // A configured import source must succeed: if it is missing, unreadable or invalid,
 // an error is returned and the bootstrap retried, rather than silently persisting a
 // different key that pre-upgrade tokens cannot be verified with. To start with a fresh
 // key instead, remove the import configuration. A fresh key pair is only generated if
 // no import source is configured at all.
-func (p *kubernetesKeyProvider) initialKeyPair(ctx context.Context) ([]byte, []byte, error) {
+//
+// imported reports whether the returned key pair was imported.
+func (p *kubernetesKeyProvider) initialKeyPair(ctx context.Context) (private, public []byte, imported bool, err error) {
 	const hint = "remove the import configuration to start with a newly generated key instead"
 
 	importFiles := p.cfg.importPrivateKeyFile != "" && p.cfg.importPublicKeyFile != ""
 	if p.cfg.importSecret == "" && !importFiles {
-		return getPrivateKeysGenerated()
+		private, public, err = getPrivateKeysGenerated()
+		return private, public, false, err
+	}
+
+	if previous, err := p.legacyImportRecord(ctx); err != nil {
+		return nil, nil, false, err
+	} else if previous != "" {
+		log.Warnf("Not importing the legacy key pair: it was already imported as %s (recorded on Lease %s), generating a new key instead; remove the import configuration to silence this warning", previous, p.cfg.leaseName)
+		private, public, err = getPrivateKeysGenerated()
+		return private, public, false, err
 	}
 
 	existing, err := p.managedKeySecretNames(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if len(existing) > 0 {
 		log.Warnf("Not importing the legacy key pair: namespace %s already contains managed signing key secrets (%v), generating a new key instead; remove the import configuration to silence this warning", p.cfg.namespace, existing)
-		return getPrivateKeysGenerated()
+		private, public, err = getPrivateKeysGenerated()
+		return private, public, false, err
 	}
 
 	if name := p.cfg.importSecret; name != "" {
 		secret, err := p.client.CoreV1().Secrets(p.cfg.namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return nil, nil, fmt.Errorf("could not read import secret %s (%s): %w", name, hint, err)
+			return nil, nil, false, fmt.Errorf("could not read import secret %s (%s): %w", name, hint, err)
 		}
 		private, public := secret.Data[p.cfg.importPrivateKey], secret.Data[p.cfg.importPublicKey]
 		material, err := getKeyMaterialFromKeys(private, public)
 		if err != nil {
-			return nil, nil, fmt.Errorf("import secret %s (keys %s, %s) is invalid (%s): %w", name, p.cfg.importPrivateKey, p.cfg.importPublicKey, hint, err)
+			return nil, nil, false, fmt.Errorf("import secret %s (keys %s, %s) is invalid (%s): %w", name, p.cfg.importPrivateKey, p.cfg.importPublicKey, hint, err)
 		}
 		log.Infof("Importing existing key pair from secret %s as initial signing key, kid %s", name, material.public.keyID)
-		return private, public, nil
+		return private, public, true, nil
 	}
 
-	private, public, err := getPrivateKeysFromFile(p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile)
+	private, public, err = getPrivateKeysFromFile(p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile)
 	if err != nil {
-		return nil, nil, fmt.Errorf("could not read key files for import (%s): %w", hint, err)
+		return nil, nil, false, fmt.Errorf("could not read key files for import (%s): %w", hint, err)
 	}
 	material, err := getKeyMaterialFromKeys(private, public)
 	if err != nil {
-		return nil, nil, fmt.Errorf("key files %s, %s are invalid (%s): %w", p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile, hint, err)
+		return nil, nil, false, fmt.Errorf("key files %s, %s are invalid (%s): %w", p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile, hint, err)
 	}
 	log.Infof("Importing existing key pair from %s as initial signing key, kid %s", p.cfg.importPrivateKeyFile, material.public.keyID)
-	return private, public, nil
+	return private, public, true, nil
+}
+
+// legacyImportRecord returns the key secret the legacy key pair was imported as,
+// according to the leader election Lease, or "" if it was never imported.
+func (p *kubernetesKeyProvider) legacyImportRecord(ctx context.Context) (string, error) {
+	lease, err := p.client.CoordinationV1().Leases(p.cfg.namespace).Get(ctx, p.cfg.leaseName, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("could not read Lease %s to check for an earlier key import: %w", p.cfg.leaseName, err)
+	}
+	return lease.Annotations[leaseAnnotationLegacyImported], nil
+}
+
+// recordLegacyImport marks the legacy key pair as imported on the leader election
+// Lease. The Lease outlives all key secrets, so the import never runs again. Failures
+// are only logged: the key secret exists, which also prevents another import.
+func (p *kubernetesKeyProvider) recordLegacyImport(ctx context.Context, secretName string) {
+	leases := p.client.CoordinationV1().Leases(p.cfg.namespace)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		lease, err := leases.Get(ctx, p.cfg.leaseName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if lease.Annotations == nil {
+			lease.Annotations = map[string]string{}
+		}
+		lease.Annotations[leaseAnnotationLegacyImported] = secretName
+		_, err = leases.Update(ctx, lease, metav1.UpdateOptions{})
+		return err
+	})
+	if err != nil {
+		log.Warnf("Could not record the key import on Lease %s: %s", p.cfg.leaseName, err)
+	}
 }
 
 // managedKeySecretNames lists the names of all managed key secrets in the namespace,

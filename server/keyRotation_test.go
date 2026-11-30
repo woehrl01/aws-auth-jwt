@@ -462,6 +462,71 @@ func TestKubernetesKeyProviderImportsLegacySecret(t *testing.T) {
 	}
 }
 
+// Once imported, the legacy key pair must not come back, even if every managed key
+// secret is lost while the import configuration is still in place.
+func TestKubernetesKeyProviderImportsLegacyKeyOnlyOnce(t *testing.T) {
+	ctx := context.Background()
+	private, public, err := getPrivateKeysGenerated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, _ := getKeyMaterialFromKeys(private, public)
+
+	client := fake.NewSimpleClientset(
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "issuer-certificate", Namespace: testNamespace},
+			Data:       map[string][]byte{"tls.key": private, "tls.crt": public},
+		},
+		// held by the leader in a real deployment
+		&coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: testRotationSettings.leaseName, Namespace: testNamespace}},
+	)
+
+	cfg := testRotationSettings
+	cfg.importSecret = "issuer-certificate"
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	p := startTestProvider(t, client, clock, cfg)
+
+	if err := p.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "imported key", func() bool { return len(p.verificationKeys()) == 1 })
+	if key, _ := p.signingKey(); key.keyID != legacy.private.keyID {
+		t.Fatalf("first bootstrap must import the legacy key")
+	}
+	lease, err := client.CoordinationV1().Leases(testNamespace).Get(ctx, cfg.leaseName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported := lease.Annotations[leaseAnnotationLegacyImported]
+	if imported == "" {
+		t.Fatal("the import must be recorded on the Lease")
+	}
+
+	// lose every managed key
+	for _, s := range listKeySecrets(t, client) {
+		if err := client.CoreV1().Secrets(testNamespace).Delete(ctx, s.Name, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.mu.Lock()
+	p.created = map[string]*managedKey{}
+	p.mu.Unlock()
+	waitFor(t, "empty key cache", func() bool { return len(p.planningRing()) == 0 })
+	confirmFresh(t, p)
+
+	logs := captureLog(t)
+	if err := p.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "new bootstrap key", func() bool { _, err := p.signingKey(); return err == nil })
+	if key, _ := p.signingKey(); key.keyID == legacy.private.keyID {
+		t.Fatal("the legacy key must not be imported a second time")
+	}
+	if !strings.Contains(logs.String(), "already imported as "+imported) {
+		t.Fatalf("expected a warning naming the earlier import, got:\n%s", logs.String())
+	}
+}
+
 // captureLog redirects the global logger into a buffer for the duration of the test.
 func captureLog(t *testing.T) *syncBuffer {
 	t.Helper()
