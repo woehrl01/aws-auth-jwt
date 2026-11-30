@@ -390,13 +390,12 @@ func TestSTSUpstream_ClientURLCannotChangeDestination(t *testing.T) {
 }
 
 // presignedGetLogin builds a login with a presigned GET GetCallerIdentity URL, as sent by
-// clients that sign the query string instead of the headers. Like in Vault, X-Amz-Expires
-// is not part of the default allowlist of X-Amz-* query parameters, so it is not included.
+// clients that sign the query string instead of the headers (e.g. boto3 generate_presigned_url).
 func presignedGetLogin(signedHeaders string, headers map[string]interface{}) map[string]interface{} {
 	query := "Action=GetCallerIdentity&Version=2011-06-15" +
 		"&X-Amz-Algorithm=AWS4-HMAC-SHA256" +
 		"&X-Amz-Credential=AKID%2F20260102%2Fus-east-1%2Fsts%2Faws4_request" +
-		"&X-Amz-Date=20260102T030405Z" +
+		"&X-Amz-Date=20260102T030405Z&X-Amz-Expires=900" +
 		"&X-Amz-SignedHeaders=" + signedHeaders +
 		"&X-Amz-Signature=abc"
 	return map[string]interface{}{
@@ -429,7 +428,7 @@ func TestSTSUpstream_PresignedGetLogin(t *testing.T) {
 	// The signed query must be forwarded unchanged, as the signature covers it.
 	wantURI := "/?Action=GetCallerIdentity&Version=2011-06-15&X-Amz-Algorithm=AWS4-HMAC-SHA256" +
 		"&X-Amz-Credential=AKID%2F20260102%2Fus-east-1%2Fsts%2Faws4_request" +
-		"&X-Amz-Date=20260102T030405Z&X-Amz-SignedHeaders=host&X-Amz-Signature=abc"
+		"&X-Amz-Date=20260102T030405Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=abc"
 	if got.requestURI != wantURI {
 		t.Errorf("query was not forwarded unchanged:\n got %s\nwant %s", got.requestURI, wantURI)
 	}
@@ -466,5 +465,56 @@ func TestSTSUpstream_PresignedGetServerIdHeader(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSTSUpstream_PresignedGetExpiry(t *testing.T) {
+	tests := []struct {
+		expires string
+		wantOK  bool
+	}{
+		{"1", true},
+		{"900", true},
+		{"901", false},
+		{"604800", false},
+		{"0", false},
+		{"-1", false},
+		{"abc", false},
+		{"900&X-Amz-Expires=60", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.expires, func(t *testing.T) {
+			sts, requests := newFakeSTS(t)
+			u := newTestUpstream(sts.URL, "")
+
+			data := presignedGetLogin("host", map[string]interface{}{"Host": "sts.amazonaws.com"})
+			data["iam_request_url"] = b64("https://sts.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15" +
+				"&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20260102T030405Z&X-Amz-Expires=" + tt.expires +
+				"&X-Amz-SignedHeaders=host&X-Amz-Signature=abc")
+			resp := u.executeUpstreamLogin(context.Background(), data)
+			if resp.LoginSucceeded != tt.wantOK {
+				t.Fatalf("LoginSucceeded = %v, want %v (%+v)", resp.LoginSucceeded, tt.wantOK, resp.Error)
+			}
+			if !tt.wantOK && len(*requests) != 0 {
+				t.Errorf("rejected requests must not reach STS")
+			}
+		})
+	}
+}
+
+func TestSTSUpstream_ExpiresHeaderStaysRejected(t *testing.T) {
+	sts, requests := newFakeSTS(t)
+	u := newTestUpstream(sts.URL, "")
+
+	// X-Amz-Expires is only meaningful for presigned query strings, not as a header.
+	data := loginData(map[string][]string{
+		"Authorization": {"AWS4-HMAC-SHA256 Credential=AKID/20260102/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=abc"},
+		"X-Amz-Expires": {"900"},
+	})
+	if resp := u.executeUpstreamLogin(context.Background(), data); resp.LoginSucceeded {
+		t.Errorf("expected X-Amz-Expires header to be rejected")
+	}
+	if len(*requests) != 0 {
+		t.Errorf("rejected requests must not reach STS")
 	}
 }
