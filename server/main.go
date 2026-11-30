@@ -170,10 +170,10 @@ func checkPolicyNotPermissive(v *AccessValidatior) {
 		return
 	}
 	if settings.allowPermissivePolicy {
-		log.Warnf("The policy allows %v logins of any identity for any audience (ALLOW_PERMISSIVE_POLICY=true)", permissive)
+		log.Warnf("The policy allows %v logins of any AWS account / cluster (ALLOW_PERMISSIVE_POLICY=true)", permissive)
 		return
 	}
-	log.Fatalf("The policy allows %v logins of any identity for any audience, e.g. it contains \"allow := true\". Restrict it to your AWS accounts / clusters, or set ALLOW_PERMISSIVE_POLICY=true for testing", permissive)
+	log.Fatalf("The policy allows %v logins of any AWS account / cluster, e.g. it contains \"allow := true\" or only checks the audience. Restrict it to your AWS accounts / clusters, or set ALLOW_PERMISSIVE_POLICY=true for testing", permissive)
 }
 
 // newKubernetesLoginHandler sets up the Kubernetes login.

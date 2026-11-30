@@ -3,6 +3,7 @@ package main
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/open-policy-agent/opa/v1/rego"
 	log "github.com/sirupsen/logrus"
@@ -230,16 +231,19 @@ func TestPermissiveFor(t *testing.T) {
 		policy string
 		want   []string
 	}{
-		"allow all":           {"allow := true", both},
-		"any AWS identity":    {`allow if input.auth_method == "aws"`, []string{authMethodAWS}},
-		"any service account": {`allow if input.auth_method == "kubernetes"`, []string{authMethodKubernetes}},
-		"deny list":           {`allow if input.sts.account_id != "999999999999"`, []string{authMethodAWS}},
-		"any ARN":             {`allow if startswith(input.sts.arn, "arn:aws:iam::")`, []string{authMethodAWS}},
-		"any https issuer":    {`allow if startswith(input.kubernetes.issuer, "https://")`, []string{authMethodKubernetes}},
-		"default deny":        {"default allow := false", nil},
-		"one account":         {`allow if input.sts.account_id == "123456789012"`, nil},
-		"one audience":        {`allow if input.audience == "payments-api"`, nil},
-		"precheck only":       {"precheck := true", nil},
+		"allow all":             {"allow := true", both},
+		"any AWS identity":      {`allow if input.auth_method == "aws"`, []string{authMethodAWS}},
+		"any service account":   {`allow if input.auth_method == "kubernetes"`, []string{authMethodKubernetes}},
+		"deny list":             {`allow if input.sts.account_id != "999999999999"`, []string{authMethodAWS}},
+		"any ARN":               {`allow if startswith(input.sts.arn, "arn:aws:iam::")`, []string{authMethodAWS}},
+		"any https issuer":      {`allow if startswith(input.kubernetes.issuer, "https://")`, []string{authMethodKubernetes}},
+		"default deny":          {"default allow := false", nil},
+		"one account":           {`allow if input.sts.account_id == "123456789012"`, nil},
+		"one audience":          {`allow if input.audience == "payments-api"`, both},
+		"audience set":          {`allow if input.audience in {"a", "payments-api"}`, both},
+		"AWS audience":          {`allow if { input.auth_method == "aws"; input.requested.role == "payments-api" }`, []string{authMethodAWS}},
+		"one account, audience": {`allow if { input.sts.account_id == "123456789012"; input.audience == "payments-api" }`, nil},
+		"precheck only":         {"precheck := true", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := NewAccessValidatorInternal(rego.Module("policy.rego", "package awsauthjwt.authz\n\n"+tc.policy+"\n"))
@@ -283,5 +287,32 @@ func TestCheckPolicyNotPermissive(t *testing.T) {
 	checkPolicyNotPermissive(NewAccessValidatorInternal(rego.Module("policy.rego", "package awsauthjwt.authz\n\nallow if input.auth_method == \"kubernetes\"\n")))
 	if fatal {
 		t.Errorf("Kubernetes rules must not be checked while the Kubernetes login is disabled")
+	}
+}
+
+func TestPolicyEvaluationTimeout(t *testing.T) {
+	captureLogs(t)
+	defer func(d time.Duration) { policyEvaluationTimeout = d }(policyEvaluationTimeout)
+	policyEvaluationTimeout = 200 * time.Millisecond
+
+	// a policy that doesn't finish in time: 10^9 iterations
+	v := NewAccessValidatorInternal(rego.Module("policy.rego", `package awsauthjwt.authz
+
+r := numbers.range(1, 1000)
+
+allow if {
+	some a in r
+	some b in r
+	some c in r
+	a + b + c < 0
+}
+`))
+	start := time.Now()
+	result := v.HasAccess(map[string]interface{}{}, "a", awsIdentity(&UpstreamResponseSuccess{AccountId: "123456789012"}))
+	if result.Allowed {
+		t.Error("a timed out evaluation must deny")
+	}
+	if elapsed := time.Since(start); elapsed > policyEvaluationTimeout+2*time.Second {
+		t.Errorf("evaluation took %v", elapsed)
 	}
 }

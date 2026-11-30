@@ -5,12 +5,20 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"io/fs"
+	"sort"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 
+	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/rego"
 	"github.com/open-policy-agent/opa/v1/topdown/print"
 )
+
+// policyEvaluationTimeout bounds a policy evaluation. The precheck runs with
+// unauthenticated input, so a slow policy (e.g. regex or http.send on requested
+// fields) must not tie up the server.
+var policyEvaluationTimeout = 5 * time.Second
 
 type AccessValidatior struct {
 	rego     *rego.PreparedEvalQuery
@@ -138,9 +146,14 @@ func (v *AccessValidatior) Precheck(requestData map[string]interface{}, audience
 	defer measureTime(policyEvaluationDuration)()
 
 	input := buildPolicyInput(requestData, audience, req.method, req.input)
-	results, err := v.precheck.Eval(v.context, rego.EvalInput(input))
-	if err != nil || len(results) == 0 {
+	ctx, cancel := context.WithTimeout(v.context, policyEvaluationTimeout)
+	defer cancel()
+	results, err := v.precheck.Eval(ctx, rego.EvalInput(input))
+	if err != nil {
 		log.Warnf("Failed to evaluate precheck: %v", err)
+		return false
+	} else if len(results) == 0 {
+		log.Debug("Precheck query has no result, denying")
 		return false
 	}
 	values, _ := results[0].Bindings["precheck"].([]interface{})
@@ -164,10 +177,15 @@ func (v *AccessValidatior) HasAccess(requestData map[string]interface{}, audienc
 
 	input := buildValidationInput(requestData, audience, id)
 
-	results, err := v.rego.Eval(v.context, rego.EvalInput(input))
+	ctx, cancel := context.WithTimeout(v.context, policyEvaluationTimeout)
+	defer cancel()
+	results, err := v.rego.Eval(ctx, rego.EvalInput(input))
 
-	if err != nil || len(results) == 0 {
+	if err != nil {
 		log.Warnf("Failed to evaluate policy: %v", err)
+		return Deny()
+	} else if len(results) == 0 {
+		log.Debug("Access denied, allow is undefined")
 		return Deny()
 	} else if allowResult, ok := results[0].Bindings["allow"].(bool); !ok {
 		log.Warnf("allowResult is not a bool: %v", allowResult)
@@ -221,11 +239,16 @@ func buildPolicyInput(requestData map[string]interface{}, audience, method strin
 	return input
 }
 
+// maxCanaryAudiences caps the string literals of the policy tried as audiences.
+const maxCanaryAudiences = 1000
+
 // permissiveFor returns the login methods for which the policy allows canary
 // identities nobody can have configured: an AWS role of an unknown account and a
-// Kubernetes service account of an unknown issuer, each for a random audience. A
-// policy allowing them, e.g. "allow := true" or "allow if input.auth_method ==
-// \"aws\"", issues tokens to every AWS account or cluster.
+// Kubernetes service account of an unknown issuer. The canaries ask for a random
+// audience and for every string literal of the policy as audience, so a policy
+// allowing them, e.g. "allow := true", "allow if input.auth_method == \"aws\"" or
+// "allow if input.audience == \"payments-api\"", issues tokens to every AWS account
+// or cluster. The precheck isn't evaluated.
 func (v *AccessValidatior) permissiveFor(methods []string) []string {
 	random := make([]byte, 8)
 	_, _ = rand.Read(random)
@@ -242,12 +265,38 @@ func (v *AccessValidatior) permissiveFor(methods []string) []string {
 			serviceAccount: canary,
 		}).toIdentity(),
 	}
+	audiences := append([]string{canary}, v.stringLiterals(maxCanaryAudiences)...)
 	var permissive []string
 	for _, method := range methods {
-		requestData := map[string]interface{}{"role": canary}
-		if v.HasAccess(requestData, canary, identities[method]).Allowed {
-			permissive = append(permissive, method)
+		for _, audience := range audiences {
+			requestData := map[string]interface{}{"role": audience}
+			if v.HasAccess(requestData, audience, identities[method]).Allowed {
+				permissive = append(permissive, method)
+				break
+			}
 		}
 	}
 	return permissive
+}
+
+// stringLiterals returns up to limit distinct string literals of the policy modules.
+func (v *AccessValidatior) stringLiterals(limit int) []string {
+	seen := map[string]bool{}
+	for _, module := range v.rego.Modules() {
+		ast.WalkTerms(module, func(term *ast.Term) bool {
+			if str, ok := term.Value.(ast.String); ok && str != "" {
+				seen[string(str)] = true
+			}
+			return false
+		})
+	}
+	literals := make([]string, 0, len(seen))
+	for literal := range seen {
+		literals = append(literals, literal)
+	}
+	sort.Strings(literals)
+	if len(literals) > limit {
+		literals = literals[:limit]
+	}
+	return literals
 }

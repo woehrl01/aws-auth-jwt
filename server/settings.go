@@ -242,6 +242,9 @@ func (s *Settings) hasCustomPolicy() bool {
 }
 
 func (s *Settings) hasCustomKeys() bool {
+	if (s.privateKeyFile == "") != (s.publicKeyFile == "") {
+		log.Warn("Only one of PRIVATE_KEY_FILE and PUBLIC_KEY_FILE is set, both are needed to use static keys, ignoring it")
+	}
 	return s.privateKeyFile != "" && s.publicKeyFile != ""
 }
 
