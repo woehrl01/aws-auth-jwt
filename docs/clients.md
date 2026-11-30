@@ -4,9 +4,9 @@
 | --- | --- | --- | --- | --- |
 | Go SDK (Go 1.24+) | `go get github.com/woehrl01/aws-auth-jwt/sdk` | yes | yes | [sdk/README.md](../sdk/README.md) |
 | CLI | [release binaries](https://github.com/woehrl01/aws-auth-jwt/releases) (Linux), container image | yes | yes | [below](#cli) |
-| JavaScript / TypeScript (Node.js ≥ 20, Bun, Deno) | `npm install @woehrl01/aws-auth-jwt` | yes | not yet | [sdks/js/README.md](../sdks/js/README.md) |
-| PHP ≥ 8.1 | `composer require woehrl01/aws-auth-jwt` | yes | not yet | [sdks/php/README.md](../sdks/php/README.md) |
-| .NET 8+ / .NET Standard 2.0 | `dotnet add package AwsAuthJwt.Client` | yes | not yet | [sdks/dotnet/README.md](../sdks/dotnet/README.md) |
+| JavaScript / TypeScript (Node.js ≥ 20, Bun, Deno) | `npm install @woehrl01/aws-auth-jwt` | yes | yes | [sdks/js/README.md](../sdks/js/README.md) |
+| PHP ≥ 8.1 | `composer require woehrl01/aws-auth-jwt` | yes | yes | [sdks/php/README.md](../sdks/php/README.md) |
+| .NET 8+ / .NET Standard 2.0 | `dotnet add package AwsAuthJwt.Client` | yes | yes | [sdks/dotnet/README.md](../sdks/dotnet/README.md) |
 | Other languages | - | [protocol](api.md#other-languages) | [protocol](api.md#kubernetes-login) | [sdks/SPEC.md](../sdks/SPEC.md) |
 
 All SDKs offer a one-shot login and a cached, self-refreshing token source that plugs into the usual HTTP client:

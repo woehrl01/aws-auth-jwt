@@ -16,6 +16,7 @@ The server is configured with environment variables only. The [Helm chart](deplo
 | `ALLOW_PERMISSIVE_POLICY`       | `false`        | `true` lets the server start with a policy that allows any identity, e.g. `allow := true`. For testing only, see [the allow-all check](policies.md#the-allow-all-check). |
 | `IAM_SERVER_ID`                 | -              | If set, the signed login request must contain this value in the `X-Vault-AWS-IAM-Server-ID` header. See [Replay protection](aws.md#replay-protection-with-an-iam-server-id). |
 | `SHUTDOWN_DELAY`                | `5s`           | On `SIGTERM` (or `SIGINT`), `/readyz` fails immediately and the server keeps serving for this long before it shuts down. See [Graceful shutdown](deployment.md#graceful-shutdown). |
+| `METRICS_PORT`                  | `9090`         | Port of the separate listener serving `/metrics`. Must be a port number other than 8081, otherwise the server exits. See [Network](#network). |
 | `KUBERNETES_AUTH_ENABLED`       | `false`        | `true` enables the [Kubernetes login](kubernetes.md) at `/v1/auth/kubernetes/login`. The trusted clusters are defined by the policy. |
 | `KUBERNETES_AUTH_AUDIENCE`      | `aws-auth-jwt` | The only audience accepted in presented service account tokens. |
 | `KUBERNETES_AUTH_MAX_TOKEN_TTL` | `1h`           | Longest accepted lifetime (`exp - iat`) of a presented service account token. |
@@ -49,6 +50,7 @@ The server exits at startup instead of running with a configuration it can't hon
 - **Durations.** All duration variables use Go duration syntax (`90s`, `15m`, `1h30m`). A value that can't be parsed stops the server. This applies to `SHUTDOWN_DELAY`, `KUBERNETES_AUTH_MAX_TOKEN_TTL` and the `KEY_ROTATION_*` durations even if the feature they belong to is disabled.
 - **Token lifetime.** `TOKEN_EXPIRATION_DURATION` (or `TOKEN_EXPIRATION_HOURS`) must be positive.
 - **`SHUTDOWN_DELAY`** must be `>= 0`.
+- **`METRICS_PORT`** must be a port number other than 8081.
 - **Kubernetes login** (only if enabled): `KUBERNETES_AUTH_MAX_TOKEN_TTL` must be `> 0`. `KUBERNETES_AUTH_AUDIENCE` must not be empty, must not contain `://` and must not be a default API server audience (`https://kubernetes.default.svc`, `https://kubernetes.default.svc.cluster.local`, `kubernetes`, `api`). `KUBERNETES_AUTH_CA_FILE`, if set, must be readable and contain at least one certificate.
 - **Key rotation** (only if enabled): `KEY_ROTATION_INTERVAL` must be positive, `KEY_ROTATION_PREPUBLISH` at least `1h` and smaller than `KEY_ROTATION_INTERVAL`, `KEY_ROTATION_RETENTION_GRACE` `>= 0`. The namespace (`POD_NAMESPACE`, or the service account's namespace file) and the instance identity (`POD_NAME`, or the hostname) must be known, and the server must run inside Kubernetes.
 - **Policy.** The policy must compile as Rego v1, and it must not allow any identity unless `ALLOW_PERMISSIVE_POLICY=true` (see [the allow-all check](policies.md#the-allow-all-check)).
@@ -65,6 +67,8 @@ Without key rotation, the server signs with one static key pair:
 
 ## Network
 
-The server listens on **port 8081** with **plain HTTP**. The port can't be changed and there is no TLS option, so terminate TLS in front of it (ingress controller, load balancer or service mesh); see [TLS](deployment.md#tls-and-ingress). All endpoints share the port, including `/metrics`.
+The server listens on **port 8081** with **plain HTTP**. The port can't be changed and there is no TLS option, so terminate TLS in front of it (ingress controller, load balancer or service mesh); see [TLS](deployment.md#tls-and-ingress). All endpoints share the port, except `/metrics`.
+
+`/metrics` has its own listener on `METRICS_PORT` (default `9090`, must differ from 8081), so exposing the login and discovery endpoints doesn't expose the metrics, which name the trusted cluster issuers and the issued audiences.
 
 The HTTP server uses a read header timeout of 5s, a read timeout of 15s, a write timeout of 30s and an idle timeout of 60s. Login request bodies are limited to 1 MiB.

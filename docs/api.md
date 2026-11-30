@@ -1,6 +1,6 @@
 # HTTP API
 
-All endpoints are served over plain HTTP on port 8081 (see [Network](configuration.md#network)).
+All endpoints are served over plain HTTP on port 8081, except `/metrics` on port 9090 (see [Network](configuration.md#network)).
 
 ## Endpoints
 

@@ -81,13 +81,13 @@ The server only speaks plain HTTP on port 8081 (see [Network](configuration.md#n
 
 A forged AWS request that passes the `precheck` still reaches STS, so consider rate limiting `/v1/auth/*` at the ingress.
 
-Consumers that verify tokens need `/.well-known/jwks.json` (and `/.well-known/openid-configuration` for OIDC discovery). Cloud federation (AWS IAM, GCP, Azure) fetches them from the internet, so in that case those two paths must be publicly reachable at the `ISSUER` URL. `/metrics` is served on the same port, so don't expose it publicly.
+Consumers that verify tokens need `/.well-known/jwks.json` (and `/.well-known/openid-configuration` for OIDC discovery). Cloud federation (AWS IAM, GCP, Azure) fetches them from the internet, so in that case those two paths must be publicly reachable at the `ISSUER` URL. `/metrics` is served on its own port (`metrics.port`, default `9090`) and only reachable through the separate ClusterIP Service `<fullname>-metrics`, so exposing the main Service doesn't expose it.
 
 ## Observability
 
 ### Metrics
 
-`GET /metrics` serves Prometheus metrics. The chart creates no ServiceMonitor; scrape port `8081` with your own configuration.
+`GET /metrics` serves Prometheus metrics on port `9090` (`METRICS_PORT`; chart: `metrics.port`), not on the service port. The chart creates the ClusterIP Service `<fullname>-metrics` with the port `metrics` (disable with `metrics.service.enabled=false`) but no ServiceMonitor; point your scrape configuration at that Service or at the pods' `metrics` port.
 
 | Metric                                            | Type      | Description |
 | ------------------------------------------------- | --------- | ----------- |
