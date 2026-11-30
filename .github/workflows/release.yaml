@@ -1,32 +1,37 @@
 name: Build and Publish Docker Image
 
-# on release tag
+# Release Drafter keeps a draft release up to date; publishing it creates the v* tag and starts
+# this workflow, which pushes the images and the chart and attaches the client binaries to that
+# release.
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types: [published]
 
 permissions: {}
 
 jobs:
   build-and-publish:
+    # SDK releases (sdks/*) have their own workflow
+    if: startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-latest
     permissions:
-      # create the GitHub release
+      # upload the client binaries to the release
       contents: write
-      # push the images to GHCR
+      # push the images and the chart to GHCR
       packages: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      IMAGE_PREFIX: ghcr.io/${{ github.repository }}
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.release.tag_name }}
           persist-credentials: false
 
       # helm install ./chart pulls the image tagged with the chart's appVersion
       - name: Check the chart's appVersion
-        env:
-          TAG: ${{ github.ref_name }}
         run: |
           app_version=$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' chart/Chart.yaml)
           if [ "$app_version" != "$TAG" ]; then
@@ -53,7 +58,7 @@ jobs:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/${{ github.repository }}/aws-auth-jwt:${{ github.ref_name }}
+          tags: ${{ env.IMAGE_PREFIX }}/aws-auth-jwt:${{ env.TAG }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -64,29 +69,37 @@ jobs:
           file: ./Dockerfile.Client
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/${{ github.repository }}/aws-auth-jwt-client:${{ github.ref_name }}
+          tags: ${{ env.IMAGE_PREFIX }}/aws-auth-jwt-client:${{ env.TAG }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Extract amd64 client binary
+      - name: Install helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      # the chart is versioned in lockstep with the app: chart 1.2.3 runs image v1.2.3
+      - name: Package and push the chart
+        env:
+          GHCR_USER: ${{ github.repository_owner }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          container_id=$(docker create --platform linux/amd64 ghcr.io/${{ github.repository }}/aws-auth-jwt-client:${{ github.ref_name }})
-          docker cp $container_id:/aws_auth_jwt_client ./linux-client-amd64
-          docker rm $container_id
+          version="${TAG#v}"
+          echo "$GHCR_TOKEN" | helm registry login ghcr.io --username "$GHCR_USER" --password-stdin
+          helm package chart --version "$version" --app-version "$TAG"
+          helm push "aws-auth-jwt-${version}.tgz" "oci://${IMAGE_PREFIX}/charts"
 
-      - name: Extract arm64 client binary
+      - name: Extract the client binaries
         run: |
           set -e
-          container_id=$(docker create --platform linux/arm64 ghcr.io/${{ github.repository }}/aws-auth-jwt-client:${{ github.ref_name }})
-          docker cp $container_id:/aws_auth_jwt_client ./linux-client-arm64
-          docker rm $container_id
+          for arch in amd64 arm64; do
+            container_id=$(docker create --platform "linux/$arch" "$IMAGE_PREFIX/aws-auth-jwt-client:$TAG")
+            docker cp "$container_id:/aws_auth_jwt_client" "./linux-client-$arch"
+            docker rm "$container_id"
+          done
 
-      - name: Create Release
-        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
-        with:
-          artifacts: "linux-client-amd64,linux-client-arm64"
-          generateReleaseNotes: true
-          allowUpdates: true
-          omitBodyDuringUpdate: true
-          omitNameDuringUpdate: true
+      # attach to the release that started this run; --clobber makes a re-run replace them
+      - name: Upload the client binaries to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" linux-client-amd64 linux-client-arm64 --clobber

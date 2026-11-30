@@ -4,7 +4,7 @@ The server is a single static binary in a `scratch` image, `ghcr.io/woehrl01/aws
 
 ## Helm chart
 
-The chart lives in [`chart/`](../chart/). Install it into a **dedicated namespace** (the key rotation Role covers every secret in its namespace, see [Permissions](key-rotation.md#permissions-and-namespace)), with your policy:
+Each release publishes the chart as an OCI artifact, `oci://ghcr.io/woehrl01/aws-auth-jwt/charts/aws-auth-jwt` (Helm 3.8 or newer). Its version is the release version without the `v` (chart `1.0.0` runs image `v1.0.0`); the source is in [`chart/`](../chart/). Install it into a **dedicated namespace** (the key rotation Role covers every secret in its namespace, see [Permissions](key-rotation.md#permissions-and-namespace)), with your policy:
 
 ```bash
 cat > values.yaml <<'EOF'
@@ -23,12 +23,13 @@ opa:
     }
 EOF
 
-helm install aws-auth-jwt ./chart --namespace aws-auth-jwt --create-namespace -f values.yaml
+helm install aws-auth-jwt oci://ghcr.io/woehrl01/aws-auth-jwt/charts/aws-auth-jwt \
+  --version 1.0.0 --namespace aws-auth-jwt --create-namespace -f values.yaml
 ```
 
 That's all you need for signing keys: the chart enables [key rotation](key-rotation.md), so keys are created, rotated and cleaned up automatically. No cert-manager and no mounted secret.
 
-The image tag defaults to the chart's `appVersion`; override it with `image.tag`.
+The image tag defaults to the chart's `appVersion`, the matching release; override it with `image.tag`. To install from a checkout instead, use `./chart` at a release tag: on `main`, `appVersion` may already name the next release, whose image does not exist yet.
 
 ### Policy
 
