@@ -30,7 +30,7 @@
 <span>|</span>
 <a href="#deploying-on-kubernetes">Deploying on Kubernetes</a>
 <span>|</span>
-<a href="#kubernetes-workloads-cross-cluster">Kubernetes workloads</a>
+<a href="#kubernetes-workloads-cross-cluster">Kubernetes workloads (cross-cluster)</a>
 <span>|</span>
 <a href="#security">Security</a>
 <span>|</span>
