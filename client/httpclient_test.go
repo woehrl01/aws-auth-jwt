@@ -77,6 +77,7 @@ func TestLoadConfig(t *testing.T) {
 	t.Setenv("VAULT_CLIENT_CERT", "/vault/client.pem")
 	t.Setenv("VAULT_CLIENT_KEY", "/vault/client-key.pem")
 	t.Setenv("AWS_AUTH_JWT_IAM_SERVER_ID", "my-server")
+	t.Setenv("VAULT_TLS_SERVER_NAME", "auth.example.com")
 
 	config, err := loadConfig([]string{"--addr", "https://example.com", "--role", "app", "--client-key", "/flag/key.pem"})
 	if err != nil {
@@ -88,6 +89,7 @@ func TestLoadConfig(t *testing.T) {
 		CAPath:     "/own/ca",           // own env name wins over VAULT_*
 		ClientCert: "/vault/client.pem", // VAULT_* env is honored
 		ClientKey:  "/flag/key.pem",     // flag wins over env
+		ServerName: "auth.example.com",
 	}
 	if config.TLS != want {
 		t.Errorf("unexpected TLS config: %+v", config.TLS)
@@ -228,5 +230,29 @@ func TestCheckRedirect(t *testing.T) {
 	}
 	if err := checkRedirect(req("https://b.example/"), via); err == nil {
 		t.Errorf("expected redirect limit to be enforced")
+	}
+}
+
+func TestNewHTTPClientTLSServerName(t *testing.T) {
+	// The httptest certificate is valid for 127.0.0.1 and example.com, but not for localhost.
+	server := httptest.NewTLSServer(http.HandlerFunc(tokenHandler))
+	defer server.Close()
+	addr := strings.Replace(server.URL, "127.0.0.1", "localhost", 1)
+	caFile := serverCAFile(t, server)
+
+	client, err := newHTTPClient(TLSConfig{CACert: caFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sendLogin(context.Background(), client, addr, map[string]interface{}{}); err == nil {
+		t.Errorf("expected host name verification to fail for localhost")
+	}
+
+	client, err = newHTTPClient(TLSConfig{CACert: caFile, ServerName: "example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token, err := sendLogin(context.Background(), client, addr, map[string]interface{}{}); err != nil || token != "the-token" {
+		t.Errorf("login with server name override failed: %v", err)
 	}
 }

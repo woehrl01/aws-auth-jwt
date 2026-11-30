@@ -13,12 +13,16 @@ import (
 
 // TLSConfig configures how the client connects to the server. The settings can also be
 // provided with the environment variables of the Vault client (VAULT_CACERT, VAULT_CAPATH,
-// VAULT_CLIENT_CERT, VAULT_CLIENT_KEY), which the client honored while it was based on it.
+// VAULT_CLIENT_CERT, VAULT_CLIENT_KEY, VAULT_TLS_SERVER_NAME), which the client honored while it
+// was based on it.
 type TLSConfig struct {
 	CACert     string `mapstructure:"ca-cert"`
 	CAPath     string `mapstructure:"ca-path"`
 	ClientCert string `mapstructure:"client-cert"`
 	ClientKey  string `mapstructure:"client-key"`
+	// ServerName overrides the host name the server certificate is verified against, e.g. when
+	// connecting via an IP address or a tunnel.
+	ServerName string `mapstructure:"tls-server-name"`
 }
 
 const maxRedirects = 10
@@ -54,7 +58,7 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 }
 
 func (cfg TLSConfig) build() (*tls.Config, error) {
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: cfg.ServerName}
 
 	if cfg.CACert != "" || cfg.CAPath != "" {
 		pool := x509.NewCertPool()

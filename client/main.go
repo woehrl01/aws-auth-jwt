@@ -126,6 +126,7 @@ func loadConfig(args []string) (*Config, error) {
 	fs.String("ca-path", "", "Directory of PEM encoded CA certificates to verify the server (env AWS_AUTH_JWT_CA_PATH or VAULT_CAPATH)")
 	fs.String("client-cert", "", "PEM encoded client certificate for mutual TLS (env AWS_AUTH_JWT_CLIENT_CERT or VAULT_CLIENT_CERT)")
 	fs.String("client-key", "", "PEM encoded private key of the client certificate (env AWS_AUTH_JWT_CLIENT_KEY or VAULT_CLIENT_KEY)")
+	fs.String("tls-server-name", "", "Host name to verify the server certificate against (env AWS_AUTH_JWT_TLS_SERVER_NAME or VAULT_TLS_SERVER_NAME)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -137,10 +138,11 @@ func loadConfig(args []string) (*Config, error) {
 	envs := map[string][]string{
 		"iam-server-id": {"AWS_AUTH_JWT_IAM_SERVER_ID"},
 		// VAULT_* names are still honored, as the client used to be based on the Vault client
-		"ca-cert":     {"AWS_AUTH_JWT_CA_CERT", "VAULT_CACERT"},
-		"ca-path":     {"AWS_AUTH_JWT_CA_PATH", "VAULT_CAPATH"},
-		"client-cert": {"AWS_AUTH_JWT_CLIENT_CERT", "VAULT_CLIENT_CERT"},
-		"client-key":  {"AWS_AUTH_JWT_CLIENT_KEY", "VAULT_CLIENT_KEY"},
+		"ca-cert":         {"AWS_AUTH_JWT_CA_CERT", "VAULT_CACERT"},
+		"ca-path":         {"AWS_AUTH_JWT_CA_PATH", "VAULT_CAPATH"},
+		"client-cert":     {"AWS_AUTH_JWT_CLIENT_CERT", "VAULT_CLIENT_CERT"},
+		"client-key":      {"AWS_AUTH_JWT_CLIENT_KEY", "VAULT_CLIENT_KEY"},
+		"tls-server-name": {"AWS_AUTH_JWT_TLS_SERVER_NAME", "VAULT_TLS_SERVER_NAME"},
 	}
 	for key, names := range envs {
 		if err := v.BindEnv(append([]string{key}, names...)...); err != nil {
