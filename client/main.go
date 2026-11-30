@@ -16,8 +16,8 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 
-	"woehrl01/aws_auth_jwt/internal/awslogin"
-	"woehrl01/aws_auth_jwt/internal/logging"
+	"github.com/woehrl01/aws-auth-jwt/internal/awslogin"
+	"github.com/woehrl01/aws-auth-jwt/internal/logging"
 )
 
 // see: awslogin.GenerateLoginData (port of https://github.com/hashicorp/go-secure-stdlib/blob/main/awsutil/generate_credentials.go GenerateLoginData to AWS SDK v2)

@@ -19,7 +19,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
-	"woehrl01/aws_auth_jwt/internal/logging"
+	"github.com/woehrl01/aws-auth-jwt/internal/logging"
 )
 
 var (

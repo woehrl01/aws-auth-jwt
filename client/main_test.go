@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"woehrl01/aws_auth_jwt/internal/awslogin"
+	"github.com/woehrl01/aws-auth-jwt/internal/awslogin"
 )
 
 func decodeField(t *testing.T, data map[string]interface{}, key string) string {

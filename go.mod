@@ -1,4 +1,4 @@
-module woehrl01/aws_auth_jwt
+module github.com/woehrl01/aws-auth-jwt
 
 go 1.27
 
