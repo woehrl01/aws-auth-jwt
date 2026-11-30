@@ -291,7 +291,7 @@ That's all you need for signing keys: the chart enables [key rotation](#key-rota
 
 The chart's default policy (`opa.policyInline` in [`values.yaml`](chart/values.yaml)) denies every login, so you always have to provide your own. Additional files can be added via `opa.additionalFiles`. Set `jwt.iamServerId` to require the `X-Vault-AWS-IAM-Server-ID` header (`IAM_SERVER_ID`), and `shutdownDelay` / `terminationGracePeriodSeconds` to tune graceful shutdown.
 
-### Upgrading to chart 0.7.0
+### Upgrading to 1.0.0
 
 This release contains breaking changes:
 
@@ -329,7 +329,7 @@ The chart creates the required permissions (`rbac.create`): `secrets` get/list/w
 
 ### Migrating from a mounted secret (e.g. cert-manager)
 
-Earlier versions mounted a secret configured via `certificateSecretName`, typically one issued by cert-manager. Upgrading needs no changes to your values, apart from the [0.7.0 breaking changes](#upgrading-to-chart-070):
+Earlier versions mounted a secret configured via `certificateSecretName`, typically one issued by cert-manager. Upgrading needs no changes to your values, apart from the [1.0.0 breaking changes](#upgrading-to-100):
 
 - On first start, the existing key pair is imported **byte for byte** as the first managed key. The key id stays the same, so tokens issued before the upgrade stay valid, and old and new pods sign with the same key during the rolling update.
 - The chart imports from `certificateSecretName` if `jwt.privateKeyFile` and `jwt.publicKeyFile` point into its `/certs` mount, using their file names as data keys. Key files from `additionalVolumes` stay mounted and are imported from there. To configure it explicitly, use `keyRotation.importSecret`, `keyRotation.importPrivateKey` and `keyRotation.importPublicKey`. Outside of the chart, set `KEY_ROTATION_IMPORT_SECRET`, or keep `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`.
