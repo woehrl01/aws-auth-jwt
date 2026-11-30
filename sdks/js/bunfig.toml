@@ -1,0 +1,3 @@
+# run package binaries such as tsc with bun, also where no node is installed
+[run]
+bun = true

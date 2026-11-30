@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AwsAuthJwt.Client.Extensions.Http/AwsAuthJwt.Client.Extensions.Http.csproj" />
+    <Project Path="src/AwsAuthJwt.Client/AwsAuthJwt.Client.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AwsAuthJwt.Client.Tests/AwsAuthJwt.Client.Tests.csproj" />
+  </Folder>
+</Solution>

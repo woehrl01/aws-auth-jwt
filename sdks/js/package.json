@@ -1,0 +1,46 @@
+{
+  "name": "@woehrl01/aws-auth-jwt",
+  "version": "0.0.0",
+  "description": "Client for aws-auth-jwt: exchange your AWS identity for a JWT",
+  "keywords": ["aws", "iam", "sts", "jwt", "authentication", "sigv4"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/woehrl01/aws-auth-jwt.git",
+    "directory": "sdks/js"
+  },
+  "homepage": "https://github.com/woehrl01/aws-auth-jwt/tree/main/sdks/js#readme",
+  "bugs": "https://github.com/woehrl01/aws-auth-jwt/issues",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist"],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "bun test",
+    "prepublishOnly": "bun run build"
+  },
+  "dependencies": {
+    "@aws-crypto/sha256-js": "^5.2.0",
+    "@aws-sdk/credential-provider-node": "^3.920.0",
+    "@smithy/protocol-http": "^5.0.0",
+    "@smithy/signature-v4": "^5.0.0",
+    "@smithy/types": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}

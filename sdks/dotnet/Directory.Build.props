@@ -1,0 +1,21 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true' or '$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+    <IsPackable>false</IsPackable>
+
+    <VersionPrefix>0.1.0</VersionPrefix>
+    <Authors>Lukas Wöhrl</Authors>
+    <Copyright>Copyright (c) Lukas Wöhrl</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/woehrl01/aws-auth-jwt</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/woehrl01/aws-auth-jwt</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>aws;iam;sts;jwt;authentication;aws-auth-jwt</PackageTags>
+  </PropertyGroup>
+</Project>

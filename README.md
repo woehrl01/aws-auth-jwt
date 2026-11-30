@@ -458,9 +458,41 @@ func main() {
 }
 ```
 
+### JavaScript / TypeScript, PHP and .NET
+
+Client libraries that behave like the Go SDK: a one-shot login, and a cached, self-refreshing token source that plugs into the usual HTTP client.
+
+| Language | Package | HTTP integration | Docs |
+| --- | --- | --- | --- |
+| JavaScript / TypeScript (Node.js ≥ 20, Bun, Deno) | [`@woehrl01/aws-auth-jwt`](https://www.npmjs.com/package/@woehrl01/aws-auth-jwt) | `tokens.fetch`, `wrapFetch(fetch)` | [sdks/js](sdks/js/README.md) |
+| PHP ≥ 8.1 | [`woehrl01/aws-auth-jwt`](https://packagist.org/packages/woehrl01/aws-auth-jwt) | Guzzle middleware, PSR-18 decorator, optional PSR-16 cache | [sdks/php](sdks/php/README.md) |
+| .NET 8+ / .NET Standard 2.0 | [`AwsAuthJwt.Client`](https://www.nuget.org/packages/AwsAuthJwt.Client) | `BearerTokenHandler`, `IHttpClientFactory` (`AwsAuthJwt.Client.Extensions.Http`) | [sdks/dotnet](sdks/dotnet/README.md) |
+
+```ts
+// npm install @woehrl01/aws-auth-jwt
+import { TokenSource } from "@woehrl01/aws-auth-jwt";
+
+const tokens = new TokenSource("https://auth.example.com", { audience: "my-api" });
+const resp = await tokens.fetch("https://my-api.example.com/things"); // Authorization: Bearer <token>
+```
+
+```php
+// composer require woehrl01/aws-auth-jwt
+$tokens = new Woehrl01\AwsAuthJwt\TokenSource('https://auth.example.com', new Woehrl01\AwsAuthJwt\LoginOptions(audience: 'my-api'));
+$stack = GuzzleHttp\HandlerStack::create();
+$tokens->pushTo($stack); // outside redirect handling, so the token is not sent to other origins
+$api = new GuzzleHttp\Client(['base_uri' => 'https://my-api.example.com', 'handler' => $stack]);
+```
+
+```csharp
+// dotnet add package AwsAuthJwt.Client.Extensions.Http
+services.AddSingleton(new TokenSource("https://auth.example.com", new TokenSourceOptions { Audience = "my-api" }));
+services.AddHttpClient("my-api").AddAwsAuthJwt(sp => sp.GetRequiredService<TokenSource>());
+```
+
 ### Other languages
 
-Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request (without sending it) and `PUT` the method, URL, body and headers to `/v1/auth/aws/login`. If the server sets `IAM_SERVER_ID`, add the `X-Vault-AWS-IAM-Server-ID` header **before** signing. See [`sdk/sign.go`](sdk/sign.go) (signing) and [`sdk/login.go`](sdk/login.go) (the login request) for a reference implementation. Send the audience as both `audience` and `role`, so that policies and servers using either field work.
+Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request (without sending it) and `PUT` the method, URL, body and headers to `/v1/auth/aws/login`. If the server sets `IAM_SERVER_ID`, add the `X-Vault-AWS-IAM-Server-ID` header **before** signing. See [`sdk/sign.go`](sdk/sign.go) (signing) and [`sdk/login.go`](sdk/login.go) (the login request) for a reference implementation, and [`sdks/SPEC.md`](sdks/SPEC.md) for the behaviour all SDKs share, including a signature test vector. Send the audience as both `audience` and `role`, so that policies and servers using either field work.
 
 ## Observability
 
@@ -488,6 +520,11 @@ make test           # run the test suite
 ```
 
 The Go SDK in [`sdk/`](sdk/) is its own module (`github.com/woehrl01/aws-auth-jwt/sdk`); the main module uses it through a `replace` directive. Keep it on Go 1.24 and on the oldest dependency versions that work, because importers inherit them as minimums (CI tests it on Go 1.24 and the latest Go). SDK releases are tagged separately and by hand, as `sdk/vX.Y.Z`. These tags don't trigger the image release.
+
+The other SDKs live in [`sdks/`](sdks/) and follow [`sdks/SPEC.md`](sdks/SPEC.md). Each has its own toolchain (`bun` in `sdks/js`, `composer` at the repository root for `sdks/php`, `dotnet` in `sdks/dotnet`) and CI job. Releases:
+
+- **npm and NuGet:** push a tag `sdks/js/vX.Y.Z` or `sdks/dotnet/vX.Y.Z`. [`release-sdks.yaml`](.github/workflows/release-sdks.yaml) takes the version from the tag and publishes with trusted publishing. Set up trusted publishing for this repository and workflow on npmjs.com and nuget.org first; NuGet also needs the `NUGET_USER` repository variable.
+- **Packagist** only reads a `composer.json` at the repository root, so the PHP package is versioned by the regular `vX.Y.Z` release tags. [`.gitattributes`](.gitattributes) keeps everything but the PHP sources out of its archive; add new top-level files and directories there.
 
 ## Testing
 

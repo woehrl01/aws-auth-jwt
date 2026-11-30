@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>AwsAuthJwt</RootNamespace>
+    <PackageId>AwsAuthJwt.Client</PackageId>
+    <Description>Client for aws-auth-jwt: exchanges the caller's AWS IAM identity for a JWT (signed sts:GetCallerIdentity login), with a cached, auto-refreshing TokenSource and an HttpClient bearer token handler.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="AWSSDK.Core" Version="4.0.3.3" />
+    <!-- AWSSDK.Core loads this assembly at runtime for web identity (IRSA, EKS) and assume-role profile credentials -->
+    <PackageReference Include="AWSSDK.SecurityToken" Version="4.0.5.1" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <PackageReference Include="System.Text.Json" Version="8.0.5" />
+    <PackageReference Include="Microsoft.Bcl.TimeProvider" Version="8.0.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="AwsAuthJwt.Client.Tests" />
+  </ItemGroup>
+
+</Project>

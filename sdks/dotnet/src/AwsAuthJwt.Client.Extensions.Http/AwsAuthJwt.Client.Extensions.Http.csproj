@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>AwsAuthJwt</RootNamespace>
+    <PackageId>AwsAuthJwt.Client.Extensions.Http</PackageId>
+    <Description>IHttpClientBuilder integration (Microsoft.Extensions.Http) for AwsAuthJwt.Client: adds "Authorization: Bearer &lt;token&gt;" from an aws-auth-jwt TokenSource to every request.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AwsAuthJwt.Client\AwsAuthJwt.Client.csproj" />
+    <PackageReference Include="Microsoft.Extensions.Http" Version="8.0.1" />
+  </ItemGroup>
+
+</Project>
