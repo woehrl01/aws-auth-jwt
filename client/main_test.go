@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +26,7 @@ func TestGenerateLoginData(t *testing.T) {
 	creds := aws.Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secret", SessionToken: "session-token"}
 	signingTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
-	data, err := generateLoginData(context.Background(), creds, signingTime)
+	data, err := generateLoginData(context.Background(), creds, signingTime, "")
 	if err != nil {
 		t.Fatalf("generateLoginData failed: %v", err)
 	}
@@ -57,5 +58,71 @@ func TestGenerateLoginData(t *testing.T) {
 	}
 	if headers.Get("X-Amz-Security-Token") != "session-token" {
 		t.Errorf("session token header missing")
+	}
+	if _, ok := headers[iamServerIDHeader]; ok {
+		t.Errorf("server id header must not be set without a server id")
+	}
+}
+
+func TestGenerateLoginDataWithIAMServerID(t *testing.T) {
+	creds := aws.Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secret"}
+
+	data, err := generateLoginData(context.Background(), creds, time.Now(), "my-server")
+	if err != nil {
+		t.Fatalf("generateLoginData failed: %v", err)
+	}
+
+	var headers http.Header
+	if err := json.Unmarshal([]byte(decodeField(t, data, "iam_request_headers")), &headers); err != nil {
+		t.Fatalf("headers are not valid JSON: %v", err)
+	}
+	if got := headers.Get(iamServerIDHeader); got != "my-server" {
+		t.Errorf("unexpected server id header: %q", got)
+	}
+	auth := headers.Get("Authorization")
+	signed := auth[strings.Index(auth, "SignedHeaders=")+len("SignedHeaders="):]
+	signed = signed[:strings.Index(signed, ",")]
+	if !strings.Contains(";"+signed+";", ";x-vault-aws-iam-server-id;") {
+		t.Errorf("server id header is not signed: %s", auth)
+	}
+}
+
+func TestDoLoginDoesNotSendVaultToken(t *testing.T) {
+	t.Setenv("VAULT_TOKEN", "secret-vault-token")
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("AWS_CONFIG_FILE", "/dev/null")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+	t.Setenv("AWS_PROFILE", "")
+
+	var gotToken string
+	var gotBody map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotToken = r.Header.Get("X-Vault-Token")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"auth":{"client_token":"jwt"}}`))
+	}))
+	defer server.Close()
+
+	token, err := doLogin(context.Background(), &Config{Addr: server.URL, Role: "my-role", IAMServerID: "my-server"})
+	if err != nil {
+		t.Fatalf("doLogin failed: %v", err)
+	}
+	if token != "jwt" {
+		t.Errorf("unexpected token: %s", token)
+	}
+	if gotToken != "" {
+		t.Errorf("VAULT_TOKEN was sent: %q", gotToken)
+	}
+	if gotBody["role"] != "my-role" {
+		t.Errorf("unexpected role: %v", gotBody["role"])
+	}
+	var headers http.Header
+	if err := json.Unmarshal([]byte(decodeField(t, gotBody, "iam_request_headers")), &headers); err != nil {
+		t.Fatalf("headers are not valid JSON: %v", err)
+	}
+	if headers.Get(iamServerIDHeader) != "my-server" {
+		t.Errorf("server id header missing: %v", headers)
 	}
 }

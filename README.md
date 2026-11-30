@@ -30,6 +30,8 @@
 <span>|</span>
 <a href="#deploying-on-kubernetes">Deploying on Kubernetes</a>
 <span>|</span>
+<a href="#security">Security</a>
+<span>|</span>
 <a href="#client-usage">Client usage</a>
 <span>|</span>
 <a href="#observability">Observability</a>
@@ -66,10 +68,12 @@ Without it, calling your own internal API or a third-party system from an AWS wo
 | 🪪  | **Zero secrets.** Workloads authenticate with the IAM credentials they already have, so there is nothing to distribute or rotate.     |
 | ✅  | **Proven verification.** Identity is checked by AWS STS itself, using the same battle-tested mechanism as Vault and `aws-iam-authenticator`. |
 | 🔏  | **Standard JWTs + JWKS.** Tokens are RS256-signed, and a `/.well-known/jwks.json` endpoint lets any consumer verify them offline.     |
-| 📜  | **Policy as code.** Optional [Open Policy Agent](https://www.openpolicyagent.org/) policies decide *who* may get a token and *which claims* it carries. |
+| 📜  | **Policy as code.** [Open Policy Agent](https://www.openpolicyagent.org/) policies decide *who* may get a token and *which claims* it carries. Deny by default. |
 | 🧩  | **Drop-in Vault compatibility.** Speaks the Vault AWS auth API, so existing Vault SDKs and clients work unchanged.                    |
 | ☸️  | **Kubernetes native.** Ships with a Helm chart and [rotates its signing keys automatically](#key-rotation) with zero downtime, no cert-manager or mounted secrets needed. |
+| 🛡️  | **Secure defaults.** Deny-by-default policies, audience binding, optional replay protection via an IAM server ID, and a non-root, read-only container. See [Security](#security). |
 | 📈  | **Observable.** Prometheus metrics for logins, failures, policy latency, STS latency and key rotation, plus `/healthz` and `/readyz` endpoints. |
+| 🧪  | **Tested end to end.** Every change runs against a real Kubernetes cluster: logins, key rotation across replicas, leader failover and the upgrade from the last release. |
 | 🪶  | **Tiny footprint.** Single static Go binary in a `scratch` image, multi-arch (`amd64` / `arm64`).                                    |
 
 ## How it works
@@ -114,17 +118,28 @@ The workload never hands over its AWS credentials. It only sends a **pre-signed*
 }
 ```
 
-`aud` is taken from the requested `audience` (or `role`) and defaults to `generic`. Any additional claims (such as `team` above) come from your OPA policy.
+`aud` is taken from the requested `audience` (or `role`) and defaults to `generic`; empty values count as unset. A request that sets both `audience` and `role` to different values is rejected with `400`. Any additional claims (such as `team` above) come from your OPA policy.
 
 ## Quick start
 
 **1. Run the server**
 
+Without a policy, every login is denied. For a first try, allow every authenticated AWS identity:
+
 ```bash
-docker run --rm -p 8081:8081 ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:<version>
+mkdir -p policy
+cat > policy/policy.rego <<'EOF'
+package awsauthjwt.authz
+
+# for trying things out only: every authenticated AWS identity gets a token
+allow := true
+EOF
+
+docker run --rm -p 8081:8081 -v "$PWD/policy:/policy:ro" -e OPA_POLICY_FOLDER=/policy/ \
+  ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:<version>
 ```
 
-With no keys configured, a fresh RSA key pair is generated at startup, which is ideal for trying things out. In production on Kubernetes, keys are persisted and rotated automatically (see [Key rotation](#key-rotation)).
+Before using it for real, restrict the policy (see [Policies with OPA](#policies-with-opa)). With no keys configured, a fresh RSA key pair is generated at startup, which is ideal for trying things out. In production on Kubernetes, keys are persisted and rotated automatically (see [Key rotation](#key-rotation)).
 
 **2. Get a token** from any machine with AWS credentials (env vars, profile, instance role, IRSA, …):
 
@@ -150,10 +165,12 @@ All configuration is done via environment variables.
 | `ISSUER`                    | `aws-auth-jwt` | Value of the `iss` claim. Identifies who issued the token.                                                   |
 | `PRIVATE_KEY_FILE`          | *(generated)*  | Path to the PEM private key used to sign tokens. Keep it secret.                                             |
 | `PUBLIC_KEY_FILE`           | *(generated)*  | Path to the matching PEM public key, published via JWKS. If either key is missing, a key pair is generated at startup. |
-| `TOKEN_EXPIRATION_DURATION` | `1h`           | Token lifetime as a Go duration (e.g. `15m`, `1h`, `12h`).                                                   |
-| `TOKEN_EXPIRATION_HOURS`    | -              | Legacy: token lifetime in hours. Ignored when `TOKEN_EXPIRATION_DURATION` is set.                            |
-| `OPA_POLICY_FOLDER`         | -              | Path to a folder of `.rego` policies. If unset, every successfully authenticated identity gets a token.     |
+| `TOKEN_EXPIRATION_DURATION` | `1h`           | Token lifetime as a Go duration (e.g. `15m`, `1h`, `12h`). An invalid or non-positive value stops the server at startup. |
+| `TOKEN_EXPIRATION_HOURS`    | -              | Legacy: token lifetime in hours. Ignored when `TOKEN_EXPIRATION_DURATION` is set. Validated the same way.    |
+| `OPA_POLICY_FOLDER`         | -              | Path to a folder of `.rego` policies. If unset, the built-in policy denies every login.                      |
 | `OPA_POLICY_FILE`           | -              | Legacy alias for `OPA_POLICY_FOLDER`.                                                                        |
+| `IAM_SERVER_ID`             | -              | If set, the signed login request must contain this value in the `X-Vault-AWS-IAM-Server-ID` header (like Vault's `iam_server_id_header_value`). Prevents a request signed for another service from being replayed here. |
+| `SHUTDOWN_DELAY`            | `5s`           | On `SIGTERM`, `/readyz` fails immediately and the server keeps serving for this long (Go duration) before it shuts down, so load balancers stop sending traffic first. |
 | `LOG_LEVEL`                 | `info`         | One of `debug`, `info`, `warn`, `error`. `debug` also enables `print()` output from Rego policies and verbose Kubernetes client logs. |
 
 ### Key rotation variables
@@ -164,7 +181,7 @@ These only apply when `KEY_ROTATION_ENABLED=true` (the Helm chart's default). Se
 | --------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `KEY_ROTATION_ENABLED`            | `false`                    | Store the signing keys as Kubernetes secrets and rotate them automatically. Replaces `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`. |
 | `KEY_ROTATION_INTERVAL`           | `720h`                     | How long a key is used for signing before it is replaced.                                                    |
-| `KEY_ROTATION_PREPUBLISH`         | `24h`                      | How long a new key is published in the JWKS before it signs tokens. Minimum `1h`. Keep your consumers' JWKS cache time below ¾ of it. |
+| `KEY_ROTATION_PREPUBLISH`         | `24h`                      | How long a new key is published in the JWKS before it signs tokens. Minimum `1h`. Keep your consumers' JWKS cache time below ½ of it. |
 | `KEY_ROTATION_RETENTION_GRACE`    | `1h`                       | How long a retired key stays published after the last token signed with it expired.                         |
 | `KEY_ROTATION_SECRET_PREFIX`      | `aws-auth-jwt`             | Name prefix and label value of the key secrets.                                                              |
 | `KEY_ROTATION_LEASE_NAME`         | `<prefix>-key-rotation`    | Name of the leader election Lease.                                                                           |
@@ -181,18 +198,19 @@ These only apply when `KEY_ROTATION_ENABLED=true` (the Helm chart's default). Se
 | `GET /.well-known/jwks.json` | Public keys (JWKS) for verifying issued tokens.                      |
 | `GET /metrics`               | Prometheus metrics.                                                  |
 | `GET /healthz`               | Liveness probe.                                                      |
-| `GET /readyz`                | Readiness probe. Fails until a signing key is available, or while the key cache is [stale](#how-replicas-stay-consistent). |
+| `GET /readyz`                | Readiness probe: the pod can serve a correct JWKS. Fails while no key is available, while the key cache is [stale](#how-replicas-stay-consistent) for more than `prePublish / 2`, and during the shutdown delay. |
 
 ## Policies with OPA
 
 Authentication tells you **who** is calling. A policy decides **whether** they get a token and **what** goes in it. The policy runs *after* STS has verified the caller, so `input.sts` holds verified data. `input.requested` is client-supplied and should be treated as untrusted.
 
-The package name must be `awsauthjwt.authz`.
+The package name must be `awsauthjwt.authz`. Policies are compiled as Rego v1 (OPA 1.x). Logins are **denied by default**: without a policy folder, the built-in policy denies everything, and a policy must define `allow` to issue tokens.
 
 ### Input
 
 ```json
 {
+  "audience": "awesome-role",
   "requested": {
     "role": "awesome-role",
     "someclaim": "ABC"
@@ -205,58 +223,86 @@ The package name must be `awsauthjwt.authz`.
 }
 ```
 
+- `audience`: the audience the token is issued for, i.e. the value its `aud` claim will have: the requested `audience`, otherwise the requested `role`, otherwise `generic`. **Write audience checks against `input.audience`**, not `input.requested.role`; a request that sets `audience` and `role` to different values is rejected before the policy runs.
+- `requested`: everything the client sent (`role`, `audience`, custom claims), unverified.
+- `sts`: the identity verified by STS.
+
 ### Output
 
-- `allow` (boolean): whether a token is issued. If `false`, the request is denied.
-- `claims` (object): additional claims added to the token. Built-in claims (`sub`, `iss`, `aud`, …) can't be overridden.
+- `allow` (boolean): whether a token is issued. If `false` or undefined, the request is denied.
+- `claims` (object, optional): additional claims added to the token. If undefined, no claims are added. Built-in claims (`sub`, `iss`, `aud`, …) can't be overridden.
+
+Claims whose value comes from `input.requested` ("pass-through" claims) are chosen by the caller. Consumers must not use them for authorization decisions unless the policy restricts the allowed values.
 
 ### Example
 
 ```rego
 package awsauthjwt.authz
 
-import future.keywords.if
-
+# Deny unless a rule below allows the request
 default allow := false
-default claims := {}
 
-# Only issue tokens to identities from our AWS account
+# Only issue tokens to identities from our AWS account, and only for known audiences
 allow if {
-    {"123456789012"}[input.sts.account_id]
+    input.sts.account_id == "123456789012"
+    input.audience in {"payments-api", "orders-api"}
 }
 
-# Role-based flags
-claims[name] if {
+# Claim based on the verified caller
+claims["admin"] := true if {
     input.sts.arn == "arn:aws:iam::123456789012:role/admin"
-    name := "admin"
 }
 
-# Static claim based on the requested role
-claims[name] = val if {
-    input.requested.role == "awesome-role"
-    name := "customerid"
-    val := 1234
+# Static claim based on the audience
+claims["customerid"] := 1234 if {
+    input.audience == "payments-api"
 }
 
-# Pass through a claim from the request
-claims[name] = val if {
-    name := "someclaim"
-    val := input.requested.someclaim
-}
+# Pass through a claim from the request: the caller chooses its value
+claims["someclaim"] := input.requested.someclaim
 ```
 
 ## Deploying on Kubernetes
 
 A Helm chart lives in [`chart/`](chart/):
 
+Install it into a **dedicated namespace** (see [Key rotation](#key-rotation) for why), with a policy:
+
 ```bash
-helm install aws-auth-jwt ./chart \
-  --set jwt.issuer=https://auth.example.com
+cat > values.yaml <<'EOF'
+jwt:
+  issuer: https://auth.example.com
+opa:
+  policyInline: |
+    package awsauthjwt.authz
+
+    default allow := false
+
+    allow if {
+        input.sts.account_id == "123456789012"
+        input.audience == "my-api"
+    }
+EOF
+
+helm install aws-auth-jwt ./chart --namespace aws-auth-jwt --create-namespace -f values.yaml
 ```
 
 That's all you need for signing keys: the chart enables [key rotation](#key-rotation), so keys are created, rotated and cleaned up automatically. No cert-manager and no mounted secret.
 
-Policies can be provided inline via `opa.policyInline` in [`values.yaml`](chart/values.yaml).
+The chart's default policy (`opa.policyInline` in [`values.yaml`](chart/values.yaml)) denies every login, so you always have to provide your own. Additional files can be added via `opa.additionalFiles`. Set `jwt.iamServerId` to require the `X-Vault-AWS-IAM-Server-ID` header (`IAM_SERVER_ID`), and `shutdownDelay` / `terminationGracePeriodSeconds` to tune graceful shutdown.
+
+### Upgrading to 1.0.0
+
+This release contains breaking changes:
+
+- **The default policy denies every login.** Previously `opa.policyInline` allowed every authenticated AWS identity to get a token for any audience. If you didn't set `opa.policyInline`, all logins now fail with `401` until you add a policy. The server's built-in policy (no `OPA_POLICY_FOLDER`) denies too.
+- **Audience and role must agree.** A login that sets both `audience` and `role` to different values is rejected with `400`. Policies should check `input.audience` (the token's `aud`) instead of `input.requested.role`.
+- **The pod runs as non-root** (uid/gid `65532`) with a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile. Files mounted via `additionalVolumes` must be readable by that user or group (`fsGroup: 65532` covers secrets and configmaps). The service account token is no longer mounted when `keyRotation.enabled=false`.
+- **`serviceAccount.create=false` requires `serviceAccount.name`** when key rotation and `rbac.create` are enabled. The chart no longer binds the Role to the `default` ServiceAccount.
+- **PodDisruptionBudget:** defaults to `maxUnavailable: 1` (was `minAvailable: 1`) and sets `unhealthyPodEvictionPolicy: AlwaysAllow`. A budget that blocks every voluntary eviction at the lowest replica count (`replicaCount`, or `autoscaling.minReplicas`) now fails the render: `pdb.minAvailable` at or above that count (percentages rounded up, as Kubernetes does), or `pdb.maxUnavailable` of `0` / `0%`.
+- **`jwt.tokenExpirationHours`** now takes effect when set; before, the default `jwt.tokenExpirationDuration: 1h` always overrode it.
+- **`terminationGracePeriodSeconds`** must be greater than `shutdownDelay` + 10s (defaults: `30` and `5s`).
+- The config checksum moved to the pod template, so the pods restart once on upgrade, and from then on whenever the policy changes.
 
 ### Key rotation
 
@@ -268,27 +314,47 @@ One replica, elected via the Lease `<fullname>-key-rotation`, manages the lifecy
 2. **Rotation.** `keyRotation.prePublish` (default `24h`) before a key has been signing for `keyRotation.interval` (default `720h`), a new key is created. It shows up in `/.well-known/jwks.json` immediately but only starts signing tokens once its activation time is reached, so consumers that cache the JWKS already know it. All replicas switch at the same moment.
 3. **Cleanup.** A retired key's Secret is deleted once no token signed with it can still be valid: the longest token lifetime used with that key plus `keyRotation.retentionGrace` (default `1h`) after its successor became active. Every pod records its token lifetime on the current key (annotation `max-token-ttl`, which only ever grows), so shortening `jwt.tokenExpirationDuration` never deletes a key that older, longer-lived tokens still need.
 
+Any replica can sign, so losing the leader only delays the next rotation step. On shutdown the leader releases the Lease, so another replica takes over right away instead of waiting for it to expire. A new leader first confirms its key cache against the API server, so it doesn't create a duplicate of a key the previous leader created just before it stepped down.
+
 #### How replicas stay consistent
 
 No pod ever signs with a key that another pod's JWKS doesn't contain:
 
 - **Pre-publishing.** A new key is in every pod's JWKS for `prePublish` (at least `1h`) before any pod signs with it. Activation is based on the key's `active-at` time, so a pod that heard about the key late still switches at the same moment as the others. A pod that is late in the other direction keeps signing with the previous key, which stays published everywhere until its tokens have expired.
-- **Stale cache protection.** A broken watch looks exactly like a quiet one, so every pod lists the key secrets from the API server once a minute and compares them with its informer cache. If a pod hasn't been able to confirm its cache for longer than `prePublish / 4` (6h by default), it stops signing (`503`) and fails `/readyz`, which takes it out of the Service until it recovers. The leader also stops creating or deleting keys while its cache is stale. The threshold is deliberately generous: during a control plane outage no keys can change anyway, so a short outage doesn't affect logins.
+- **Stale cache protection.** A broken watch looks exactly like a quiet one, so every pod lists the key secrets from the API server once a minute and compares them with its informer cache. If a pod hasn't been able to confirm its cache for longer than `prePublish / 4` (6h by default), it stops signing (logins get `503`). After `prePublish / 2` (12h by default) it also fails `/readyz`, which takes it out of the Service until it recovers. Until then it keeps serving the JWKS, so consumers can still verify tokens. The leader also stops creating or deleting keys while its cache is stale. The threshold is deliberately generous: during a control plane outage no keys can change anyway, so a short outage doesn't affect logins.
 
-Because a ready pod may lag by up to `prePublish / 4`, consumers should cache the JWKS for less than `¾ × prePublish` (18h by default).
+Because a ready pod may serve a JWKS that lags by up to `prePublish / 2`, consumers should cache the JWKS for less than `½ × prePublish` (12h by default).
 
-The chart creates the required permissions (`rbac.create`): `secrets` get/list/watch/create/update/delete and `leases` get/create/update. Key secrets are not removed by `helm uninstall`; delete them via the label above if needed.
+The chart creates the required permissions (`rbac.create`): `secrets` get/list/watch/create/update/delete, `leases` create, and get/update on the Lease `<fullname>-key-rotation` only. Kubernetes RBAC can't restrict access by label, so the secret permissions cover **every** secret in the namespace. **Install the chart into a dedicated namespace** that holds nothing else. With `serviceAccount.create=false`, `serviceAccount.name` must be set; the chart refuses to bind the Role to the namespace's `default` ServiceAccount. Key secrets are not removed by `helm uninstall`; delete them via the label above if needed.
 
 ### Migrating from a mounted secret (e.g. cert-manager)
 
-Earlier versions mounted a secret configured via `certificateSecretName`, typically one issued by cert-manager. Upgrading needs no changes to your values:
+Earlier versions mounted a secret configured via `certificateSecretName`, typically one issued by cert-manager. Upgrading needs no changes to your values, apart from the [1.0.0 breaking changes](#upgrading-to-100):
 
 - On first start, the existing key pair is imported **byte for byte** as the first managed key. The key id stays the same, so tokens issued before the upgrade stay valid, and old and new pods sign with the same key during the rolling update.
 - The chart imports from `certificateSecretName` if `jwt.privateKeyFile` and `jwt.publicKeyFile` point into its `/certs` mount, using their file names as data keys. Key files from `additionalVolumes` stay mounted and are imported from there. To configure it explicitly, use `keyRotation.importSecret`, `keyRotation.importPrivateKey` and `keyRotation.importPublicKey`. Outside of the chart, set `KEY_ROTATION_IMPORT_SECRET`, or keep `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`.
-- The import happens only once, while no managed key exists. Afterwards the imported key is rotated like any other, and the original secret is never modified or deleted. Once a `<fullname>-signing-key-*` secret exists, you can remove the cert-manager `Certificate` and its secret.
+- The import happens **once**. It is recorded on the leader election Lease (annotation `aws-auth-jwt.woehrl01.github.io/legacy-key-imported`), and it is also skipped while the namespace has any managed key secret (of any release). In both cases a fresh key is generated instead and a warning is logged, so a stale secret is never imported again, even if all managed key secrets are lost later. The kid of the imported key is logged at `info`. Afterwards the imported key is rotated like any other, and the original secret is never modified or deleted.
 - If a configured import source is missing, unreadable or invalid, no key is generated. The error is logged and the import retried, so you never silently end up with a different key. To start with a fresh key instead, remove the import configuration.
 
+Before and after the upgrade:
+
+- **Restart the old pods after the last cert-manager renewal, before upgrading.** Old versions read the key files only at startup, so after a renewal the running pods still sign with the previous key while the secret already holds the new one. The upgrade imports what is in the secret, and the kid would change: tokens signed by the old pods during the rollout would not verify.
+- **Remove `certificateSecretName`** (and `keyRotation.importSecret`) from your values once a `<fullname>-signing-key-*` secret exists. Then you can delete the cert-manager `Certificate` and its secret.
+- Use a **dedicated namespace**: the Role covers all secrets in the namespace, and the import guard looks at every managed key secret in it.
+
 To keep the old behaviour (mounted secret, no rotation), set `keyRotation.enabled=false`.
+
+## Security
+
+What the service does for you, and what you need to configure:
+
+- **Deny by default.** Without a policy, no tokens are issued. Restrict `allow` to your AWS accounts and audiences, and check the audience via `input.audience`, which is always the token's `aud`.
+- **Replay protection.** A signed login request is valid for about 15 minutes, and anyone who receives it could replay it, including another service that accepts the same login API. Set `IAM_SERVER_ID` (chart: `jwt.iamServerId`) so that only requests signed for this server are accepted.
+- **Request limits.** Login bodies are limited to 1 MiB, the HTTP server enforces read, write and idle timeouts, and the STS round trip is bounded to 10 seconds.
+- **No credentials in logs.** The signed STS request is redacted from debug logs, and the client never forwards a `VAULT_TOKEN` from its environment.
+- **Hardened container.** The image runs as non-root (`65532`), and the chart defaults to a read-only root filesystem, no capabilities and the `RuntimeDefault` seccomp profile.
+- **Dedicated namespace.** With key rotation, the service account can read and write every secret in its namespace. Kubernetes RBAC can't narrow that down by label (see [Key rotation](#key-rotation)).
+- **Standard verification.** Consumers should check the signature against the JWKS, plus `iss`, `aud` and `exp`. The JWKS is standard RFC 7517: `x5c` is only present for keys imported from a certificate, so libraries such as go-jose and go-oidc can parse it.
 
 ## Client usage
 
@@ -301,6 +367,8 @@ curl -sLo aws_auth_jwt_client https://github.com/woehrl01/aws-auth-jwt/releases/
 chmod +x aws_auth_jwt_client
 ./aws_auth_jwt_client --addr https://auth.example.com --role my-api --claims someclaim=ABC
 ```
+
+If the server sets `IAM_SERVER_ID`, pass the same value with `--iam-server-id` (or `AWS_AUTH_JWT_IAM_SERVER_ID`).
 
 The token is printed to stdout, so it's easy to use in scripts:
 
@@ -326,9 +394,19 @@ import (
 
 func main() {
     config := vault.DefaultConfig()
-    config.Address = "http://your-aws-auth-jwt-server"
-    client, _ := vault.NewClient(config)
-    awsAuth, _ := auth.NewAWSAuth()
+    config.Address = "https://your-aws-auth-jwt-server"
+    client, err := vault.NewClient(config)
+    if err != nil {
+        fmt.Println(err)
+        return
+    }
+    // NewClient picks up VAULT_TOKEN from the environment; don't send it to this server
+    client.ClearToken()
+
+    awsAuth, _ := auth.NewAWSAuth(
+        auth.WithRole("my-api"), // becomes the token's aud
+        // auth.WithIAMServerIDHeader("auth.example.com"), // if the server sets IAM_SERVER_ID
+    )
     authInfo, err := awsAuth.Login(context.TODO(), client)
     if err != nil {
         fmt.Println(err)
@@ -340,14 +418,14 @@ func main() {
 
 ### Other languages
 
-Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request (without sending it) and `PUT` the method, URL, body and headers to `/v1/auth/aws/login`. The algorithm is documented step by step in [`client/main.go`](client/main.go).
+Any language with an AWS SDK can do it: sign an STS `GetCallerIdentity` request (without sending it) and `PUT` the method, URL, body and headers to `/v1/auth/aws/login`. If the server sets `IAM_SERVER_ID`, add the `X-Vault-AWS-IAM-Server-ID` header **before** signing. The algorithm is documented step by step in [`client/main.go`](client/main.go).
 
 ## Observability
 
 | Metric                                            | Type      | Description                         |
 | ------------------------------------------------- | --------- | ----------------------------------- |
 | `aws_auth_jwt_login_requests_total`               | counter   | All login attempts                  |
-| `aws_auth_jwt_successful_login_total`             | counter   | Tokens issued (by audience)         |
+| `aws_auth_jwt_successful_login_total`             | counter   | Tokens issued, labelled `role` with the token's audience. After 50 distinct values, further ones are counted as `_other`. |
 | `aws_auth_jwt_failed_login_total`                 | counter   | Rejected logins                     |
 | `aws_auth_jwt_jwks_total`                         | counter   | JWKS requests                       |
 | `aws_auth_jwt_policy_evaluation_duration_seconds` | histogram | OPA policy evaluation latency       |
@@ -376,11 +454,22 @@ make e2e            # end-to-end tests in a kind cluster
 
 The end-to-end suite in [`e2e/`](e2e/) installs the chart into a [kind](https://kind.sigs.k8s.io/) cluster, with [floci](https://github.com/floci-io/floci) emulating AWS STS and IAM. The service is not reconfigured for it: the cluster DNS points `sts.amazonaws.com` at a TLS proxy in front of floci. The suite covers:
 
-- logins with IAM roles and users, OPA policies and claims, and rejected or forged requests, with every token verified against the JWKS
-- the key lifecycle with two replicas: bootstrap, pre-publishing, activation and cleanup
-- the migration from the last release with a cert-manager issued key (`helm upgrade` with unchanged values)
+- logins with IAM roles and users, OPA policies and claims (including `input.audience` and reserved claims the policy cannot override), and rejected, tampered or forged requests, with every token verified against the JWKS parsed by go-jose
+- the IAM server ID header binding (`jwt.iamServerId`)
+- the key lifecycle with two replicas: bootstrap, pre-publishing, activation, the retention window, leader failover and cleanup
+- the migration from the last release image (pulled by digest), both with a cert-manager issued key (`helm upgrade` with unchanged values) and with key files mounted via `additionalVolumes`
 
-It needs `docker`, `kind`, `kubectl`, `helm` and the git tags (`git fetch --tags`). Set `E2E_KEEP_CLUSTER=true E2E_REUSE_CLUSTER=true` to keep the cluster between runs, and `E2E_LEGACY_REF` to migrate from a different release.
+It needs `docker`, `kind`, `kubectl`, `helm` and the git tags (`git fetch --tags`), from which the legacy chart is taken. A full run takes about 10 minutes.
+
+| Variable            | Effect                                                                                       |
+| ------------------- | -------------------------------------------------------------------------------------------- |
+| `E2E_KEEP_CLUSTER`  | `true` keeps the kind cluster after the run.                                                 |
+| `E2E_REUSE_CLUSTER` | `true` reuses an existing cluster. The test namespaces are deleted first, and the cluster is kept. |
+| `E2E_SKIP_BUILD`    | `true` skips rebuilding the server image, which must then exist locally.                     |
+| `E2E_CLUSTER_NAME`  | Name of the kind cluster (default `aws-auth-jwt-e2e`).                                       |
+| `E2E_LEGACY_REF`    | Release the migration test upgrades from (default `v0.10.3`).                                |
+
+On Ctrl-C, or shortly before the `go test` timeout, the suite prints diagnostics and deletes the cluster it created. In CI, the kind logs are uploaded as an artifact when the job fails.
 
 ## Prior art
 

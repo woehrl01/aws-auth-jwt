@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -48,15 +51,18 @@ var (
 	})
 )
 
-// setupKeyProvider returns the key provider and a readiness check for it.
-func setupKeyProvider(ctx context.Context) (keyProvider, healthcheck.CheckerFunc) {
+// setupKeyProvider returns the key provider, a readiness check for it and a channel
+// that is closed once the provider stopped (i.e. released its lease) after ctx is done.
+func setupKeyProvider(ctx context.Context) (keyProvider, healthcheck.CheckerFunc, <-chan struct{}) {
+	stopped := make(chan struct{})
 	if !settings.keyRotation.enabled {
 		keyMaterial, err := getKeyMaterial()
 		if err != nil {
 			log.Fatalf("Could not get key material: %s", err)
 		}
 		log.Warn("Key rotation is disabled, using a static signing key")
-		return &staticKeyProvider{keys: keyMaterial}, func(context.Context) error { return nil }
+		close(stopped)
+		return &staticKeyProvider{keys: keyMaterial}, func(context.Context) error { return nil }, stopped
 	}
 
 	if err := settings.keyRotation.validate(); err != nil {
@@ -73,15 +79,27 @@ func setupKeyProvider(ctx context.Context) (keyProvider, healthcheck.CheckerFunc
 
 	provider := newKubernetesKeyProvider(client, settings.keyRotation, settings.tokenExpirationDuration)
 	go func() {
+		defer close(stopped)
 		if err := provider.Run(ctx); err != nil && ctx.Err() == nil {
 			log.Fatalf("Signing key management failed: %s", err)
 		}
 	}()
-	return provider, func(context.Context) error { return provider.ready() }
+	return provider, func(context.Context) error { return provider.ready() }, stopped
 }
 
+const (
+	// shutdownTimeout bounds draining in-flight requests after the shutdown delay.
+	shutdownTimeout = 10 * time.Second
+	// providerStopTimeout bounds waiting for the key provider to release its lease.
+	providerStopTimeout = 10 * time.Second
+)
+
 func startServer(ctx context.Context) {
-	keys, keysReady := setupKeyProvider(ctx)
+	// The key provider outlives ctx: it keeps the key cache fresh while requests are
+	// drained and is only stopped (releasing the lease) once the server is shut down.
+	providerCtx, stopProvider := context.WithCancel(context.Background())
+	defer stopProvider()
+	keys, keysReady, providerStopped := setupKeyProvider(providerCtx)
 
 	loginHandler := &loginHandler{
 		keys:      keys,
@@ -93,6 +111,8 @@ func startServer(ctx context.Context) {
 		keys: keys,
 	}
 
+	var draining atomic.Bool
+
 	mux := http.NewServeMux()
 	mux.Handle("/v1/auth/aws/login", loginHandler)
 	mux.Handle("/.well-known/jwks.json", wellKnownHandler)
@@ -100,28 +120,76 @@ func startServer(ctx context.Context) {
 	mux.Handle("/healthz", healthcheck.Handler(healthcheck.WithTimeout(5*time.Second)))
 	mux.Handle("/readyz", healthcheck.Handler(
 		healthcheck.WithTimeout(5*time.Second),
+		healthcheck.WithChecker("shutdown", drainingChecker(&draining)),
 		healthcheck.WithChecker("signing-key", keysReady),
 	))
 
-	server := &http.Server{Addr: ":8081", Handler: mux}
-	shutdownDone := make(chan struct{})
-	go func() {
-		defer close(shutdownDone)
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			log.Warnf("Graceful shutdown did not complete: %s", err)
-		}
-	}()
-
-	log.Info("Starting server on port 8081")
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	server := newHTTPServer(mux)
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
 		log.Fatalf("Server failed: %s", err)
 	}
-	// ListenAndServe returns as soon as the listener is closed; wait for in-flight
-	// requests to drain
-	<-shutdownDone
+
+	log.Info("Starting server on port 8081")
+	if err := serve(ctx, server, listener, settings.shutdownDelay, &draining); err != nil {
+		log.Fatalf("Server failed: %s", err)
+	}
+
+	stopProvider()
+	select {
+	case <-providerStopped:
+	case <-time.After(providerStopTimeout):
+		log.Warn("Signing key management did not stop in time")
+	}
+}
+
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              ":8081",
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
+// drainingChecker fails the readiness check once the server is shutting down.
+func drainingChecker(draining *atomic.Bool) healthcheck.CheckerFunc {
+	return func(context.Context) error {
+		if draining.Load() {
+			return errors.New("shutting down")
+		}
+		return nil
+	}
+}
+
+// serve runs server on listener until ctx is done. It then reports not ready (via
+// draining), keeps serving for shutdownDelay so that load balancers stop sending
+// traffic, and finally shuts the server down, waiting for in-flight requests.
+func serve(ctx context.Context, server *http.Server, listener net.Listener, shutdownDelay time.Duration, draining *atomic.Bool) error {
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+	}
+
+	draining.Store(true)
+	log.Infof("Shutting down, waiting %s before closing the server", shutdownDelay)
+	time.Sleep(shutdownDelay)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Warnf("Graceful shutdown did not complete: %s", err)
+	}
+	if err := <-serveErr; err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
 }
 
 func initLogging() {

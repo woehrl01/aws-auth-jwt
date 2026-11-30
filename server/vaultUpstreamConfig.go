@@ -23,7 +23,14 @@ type awsRoleEntry struct {
 	AuthType string `json:"auth_type"` // Type of authentication to use
 }
 
-func setupVaultUpstreamConfig() *logical.InmemStorage {
+// copy from: github.com/hashicorp/vault/builtin/credential/aws/path_config_client.go
+type clientConfig struct {
+	// IAMServerIdHeaderValue, if set, requires logins to carry a signed
+	// X-Vault-AWS-IAM-Server-ID header with this value.
+	IAMServerIdHeaderValue string `json:"iam_server_id_header_value"`
+}
+
+func setupVaultUpstreamConfig(iamServerID string) *logical.InmemStorage {
 	context := context.Background()
 	storage := &logical.InmemStorage{}
 
@@ -32,7 +39,10 @@ func setupVaultUpstreamConfig() *logical.InmemStorage {
 	rootConfigEntry, _ := logical.StorageEntryJSON("config/root", rootConfig)
 	storage.Put(context, rootConfigEntry)
 
-	storage.Put(context, &logical.StorageEntry{Key: "config/client", Value: []byte("{}")})
+	clientConfigEntry, _ := logical.StorageEntryJSON("config/client", clientConfig{
+		IAMServerIdHeaderValue: iamServerID,
+	})
+	storage.Put(context, clientConfigEntry)
 
 	// Add a role to the storage
 	role := awsRoleEntry{

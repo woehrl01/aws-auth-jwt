@@ -17,7 +17,13 @@ type Settings struct {
 	publicKeyFile           string
 	issuer                  string
 	tokenExpirationDuration time.Duration
-	keyRotation             keyRotationSettings
+	// iamServerID, if set, must be sent by clients as signed X-Vault-AWS-IAM-Server-ID
+	// header, binding the signed STS request to this server.
+	iamServerID string
+	// shutdownDelay is how long the server keeps serving after SIGTERM while reporting
+	// not ready, so that load balancers stop routing to it before it closes.
+	shutdownDelay time.Duration
+	keyRotation   keyRotationSettings
 }
 
 // keyRotationSettings configures the Kubernetes based signing key rotation.
@@ -68,6 +74,7 @@ func initSettings() {
 		publicKeyFile:           "",
 		issuer:                  "aws-auth-jwt",
 		tokenExpirationDuration: 1 * time.Hour,
+		shutdownDelay:           5 * time.Second,
 		keyRotation: keyRotationSettings{
 			secretPrefix:     "aws-auth-jwt",
 			interval:         30 * 24 * time.Hour,
@@ -102,15 +109,45 @@ func initSettings() {
 		settings.issuer = os.Getenv("ISSUER")
 	}
 
-	if os.Getenv("TOKEN_EXPIRATION_DURATION") != "" {
-		settings.tokenExpirationDuration, _ = time.ParseDuration(os.Getenv("TOKEN_EXPIRATION_DURATION"))
-	} else if os.Getenv("TOKEN_EXPIRATION_HOURS") != "" {
-		settings.tokenExpirationDuration, _ = time.ParseDuration(os.Getenv("TOKEN_EXPIRATION_HOURS") + "h")
+	tokenExpiration, err := parseTokenExpiration(os.Getenv("TOKEN_EXPIRATION_DURATION"), os.Getenv("TOKEN_EXPIRATION_HOURS"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if tokenExpiration > 0 {
+		settings.tokenExpirationDuration = tokenExpiration
+	}
+
+	settings.iamServerID = os.Getenv("IAM_SERVER_ID")
+
+	parseDurationEnv("SHUTDOWN_DELAY", &settings.shutdownDelay)
+	if settings.shutdownDelay < 0 {
+		log.Fatal("SHUTDOWN_DELAY must be >= 0")
 	}
 
 	settings.keyRotation.importPrivateKeyFile = settings.privateKeyFile
 	settings.keyRotation.importPublicKeyFile = settings.publicKeyFile
 	initKeyRotationSettings(&settings.keyRotation)
+}
+
+// parseTokenExpiration parses TOKEN_EXPIRATION_DURATION (a Go duration) or, if that is
+// empty, the legacy TOKEN_EXPIRATION_HOURS (a number of hours). It returns 0 if neither
+// is set and an error if the set value is invalid or not positive.
+func parseTokenExpiration(duration, hours string) (time.Duration, error) {
+	name, value := "TOKEN_EXPIRATION_DURATION", duration
+	if value == "" {
+		if hours == "" {
+			return 0, nil
+		}
+		name, value = "TOKEN_EXPIRATION_HOURS", hours+"h"
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid value for %s: %s", name, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s must be positive", name)
+	}
+	return d, nil
 }
 
 func initKeyRotationSettings(s *keyRotationSettings) {

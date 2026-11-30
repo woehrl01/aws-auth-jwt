@@ -2,10 +2,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "aws-auth-jwt.fullname" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "aws-auth-jwt.labels" . | nindent 4 }}
-  annotations:
-    checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
 spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
@@ -18,10 +17,9 @@ spec:
       {{- include "aws-auth-jwt.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
       annotations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- $checksum := dict "checksum/config" (include (print $.Template.BasePath "/configmap.yaml") . | sha256sum) }}
+        {{- merge $checksum (.Values.podAnnotations | default dict) | toYaml | nindent 8 }}
       labels:
         {{- include "aws-auth-jwt.selectorLabels" . | nindent 8 }}
     spec:
@@ -30,6 +28,17 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "aws-auth-jwt.serviceAccountName" . }}
+      {{- $grace := .Values.terminationGracePeriodSeconds | int }}
+      {{- $delayValue := include "aws-auth-jwt.shutdownDelay" . }}
+      {{- $delay := include "aws-auth-jwt.durationSeconds" $delayValue | float64 }}
+      {{- if le (float64 $grace) (addf $delay 10) }}
+      {{- fail (printf "terminationGracePeriodSeconds (%d) must be greater than the shutdown delay (%s) + 10s, otherwise pods are killed before in-flight requests finish and the lease is released" $grace $delayValue) }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ $grace }}
+      {{- if not .Values.keyRotation.enabled }}
+      # the Kubernetes API is only used for key rotation
+      automountServiceAccountToken: false
+      {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -54,21 +63,28 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           env:
             - name: ISSUER
-              value: {{ .Values.jwt.issuer }}
+              value: {{ .Values.jwt.issuer | quote }}
           {{- with .Values.jwt.publicKeyFile }}
             - name: PUBLIC_KEY_FILE
-              value: {{ . }}
+              value: {{ . | quote }}
           {{- end }}
           {{- with .Values.jwt.privateKeyFile }}
             - name: PRIVATE_KEY_FILE
-              value: {{ . }}
-          {{- end }}
-          {{- with .Values.jwt.tokenExpirationHours }}
-            - name: TOKEN_EXPIRATION_HOURS
               value: {{ . | quote }}
           {{- end }}
-          {{- with .Values.jwt.tokenExpirationDuration }}
+          {{- if .Values.jwt.tokenExpirationHours }}
+            - name: TOKEN_EXPIRATION_HOURS
+              value: {{ .Values.jwt.tokenExpirationHours | quote }}
+          {{- else if .Values.jwt.tokenExpirationDuration }}
             - name: TOKEN_EXPIRATION_DURATION
+              value: {{ .Values.jwt.tokenExpirationDuration | quote }}
+          {{- end }}
+          {{- with .Values.jwt.iamServerId }}
+            - name: IAM_SERVER_ID
+              value: {{ . | quote }}
+          {{- end }}
+          {{- with .Values.shutdownDelay }}
+            - name: SHUTDOWN_DELAY
               value: {{ . | quote }}
           {{- end }}
           {{- if .Values.opa.policyInline }}
@@ -77,14 +93,14 @@ spec:
           {{- end }}
           {{- with .Values.logLevel }}
             - name: LOG_LEVEL
-              value: {{ . }}
+              value: {{ . | quote }}
           {{- end }}
           {{- with .Values.keyRotation }}
           {{- if .enabled }}
             - name: KEY_ROTATION_ENABLED
               value: "true"
             - name: KEY_ROTATION_SECRET_PREFIX
-              value: {{ include "aws-auth-jwt.fullname" $ }}
+              value: {{ include "aws-auth-jwt.fullname" $ | quote }}
             - name: KEY_ROTATION_INTERVAL
               value: {{ .interval | quote }}
             - name: KEY_ROTATION_PREPUBLISH
@@ -93,11 +109,11 @@ spec:
               value: {{ .retentionGrace | quote }}
             {{- with include "aws-auth-jwt.keyRotationImportSecret" $ }}
             - name: KEY_ROTATION_IMPORT_SECRET
-              value: {{ . }}
+              value: {{ . | quote }}
             - name: KEY_ROTATION_IMPORT_PRIVATE_KEY
-              value: {{ include "aws-auth-jwt.keyRotationImportPrivateKey" $ }}
+              value: {{ include "aws-auth-jwt.keyRotationImportPrivateKey" $ | quote }}
             - name: KEY_ROTATION_IMPORT_PUBLIC_KEY
-              value: {{ include "aws-auth-jwt.keyRotationImportPublicKey" $ }}
+              value: {{ include "aws-auth-jwt.keyRotationImportPublicKey" $ | quote }}
             {{- end }}
             - name: POD_NAME
               valueFrom:
@@ -144,7 +160,7 @@ spec:
         {{- if and .Values.certificateSecretName (not .Values.keyRotation.enabled) }}
         - name: certificate
           secret:
-            secretName: {{ .Values.certificateSecretName }}
+            secretName: {{ .Values.certificateSecretName | quote }}
         {{- end }}
         {{- with .Values.additionalVolumes }}
           {{- toYaml . | nindent 8 }}

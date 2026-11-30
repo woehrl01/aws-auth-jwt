@@ -44,6 +44,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	"k8s.io/client-go/util/retry"
 )
 
 const (
@@ -53,8 +54,11 @@ const (
 	keySecretAnnotationCreated  = "aws-auth-jwt.woehrl01.github.io/created-at"
 	keySecretAnnotationActiveAt = "aws-auth-jwt.woehrl01.github.io/active-at"
 	keySecretAnnotationTokenTTL = "aws-auth-jwt.woehrl01.github.io/max-token-ttl"
-	keySecretDataPrivateKey     = "private.pem"
-	keySecretDataPublicKey      = "public.pem"
+	// set on the leader election Lease once the legacy key pair has been imported,
+	// so it is never imported again, even after all managed key secrets are gone
+	leaseAnnotationLegacyImported = "aws-auth-jwt.woehrl01.github.io/legacy-key-imported"
+	keySecretDataPrivateKey       = "private.pem"
+	keySecretDataPublicKey        = "public.pem"
 
 	reconcileInterval      = 1 * time.Minute
 	informerResync         = 10 * time.Minute
@@ -326,27 +330,48 @@ func (p *kubernetesKeyProvider) verificationKeys() []*keyMaterialPublic {
 	return keys
 }
 
-// ready reports whether this instance can sign tokens: a signing key is available,
-// the key set is up to date and the token lifetime is recorded on the key.
+// ready reports whether this instance can serve a correct JWKS: it knows at least
+// one key and the key set was confirmed against the API server within
+// maxReadyStaleness.
+//
+// Readiness deliberately does not require that this instance can sign: the JWKS
+// endpoint is served by the same pods, so taking all of them out of the Service
+// while e.g. the token lifetime is not yet recorded (or the control plane is briefly
+// unreachable) would take the JWKS offline for every relying party. Logins fail with
+// 503 in that case instead, see signingKey.
 func (p *kubernetesKeyProvider) ready() error {
-	_, err := p.signingKey()
-	return err
+	if len(*p.ring.Load()) == 0 {
+		return fmt.Errorf("no signing key known yet")
+	}
+	age := p.cacheAge()
+	if age > p.maxReadyStaleness() {
+		return fmt.Errorf("signing key cache not confirmed against the API server for %s (max %s)", age.Round(time.Second), p.maxReadyStaleness())
+	}
+	return nil
 }
 
 // maxStaleness is how long the key cache may go without being confirmed against the
-// API server before this instance stops signing and reports not ready.
+// API server before this instance stops signing.
 //
 // A new key is published prePublish before it is activated. An instance that is
 // confirmed fresh within maxStaleness (< prePublish) therefore always knows a key
-// before any instance signs with it, i.e. a ready instance never serves a JWKS that
-// lacks the current signing key and never signs with a key others already removed.
+// before any instance signs with it, so it never signs with a key others already
+// removed or that is missing from the JWKS of other ready instances.
 // It is a fraction of prePublish rather than a short timeout, so that a brief control
 // plane outage (during which no keys can change anyway) does not take down logins.
 func (p *kubernetesKeyProvider) maxStaleness() time.Duration {
 	return p.cfg.prePublish / 4
 }
 
-// stale returns an error if the key cache has not been confirmed recently.
+// maxReadyStaleness is how long the key cache may go unconfirmed before this
+// instance reports not ready. It is larger than maxStaleness, so an instance keeps
+// serving the JWKS for a while after it stopped signing, but still < prePublish, so
+// a ready instance always publishes a key before any instance signs with it.
+func (p *kubernetesKeyProvider) maxReadyStaleness() time.Duration {
+	return p.cfg.prePublish / 2
+}
+
+// stale returns an error if the key cache has not been confirmed recently enough to sign.
 func (p *kubernetesKeyProvider) stale() error {
 	age := p.cacheAge()
 	if age > p.maxStaleness() {
@@ -464,25 +489,50 @@ func (p *kubernetesKeyProvider) maintain(ctx context.Context) {
 		if err == nil {
 			continue
 		}
-		if staleErr := p.stale(); staleErr != nil {
-			log.Errorf("%s, not signing tokens and reporting not ready: %s", staleErr, err)
+		if readyErr := p.ready(); readyErr != nil {
+			log.Errorf("%s, not signing tokens and reporting not ready: %s", readyErr, err)
+		} else if staleErr := p.stale(); staleErr != nil {
+			log.Errorf("%s, not signing tokens: %s", staleErr, err)
 		} else {
 			log.Warnf("Could not confirm signing key cache: %s", err)
 		}
 	}
 }
 
-// Run starts the informer and the leader election. It blocks until ctx is cancelled.
+// Run starts the informer and the leader election. It blocks until ctx is cancelled,
+// the lease is released and all goroutines it started have returned.
 func (p *kubernetesKeyProvider) Run(ctx context.Context) error {
 	p.factory.Start(ctx.Done())
+	defer p.factory.Shutdown()
 	if !cache.WaitForCacheSync(ctx.Done(), p.synced) {
 		return fmt.Errorf("failed to sync signing key secrets informer")
 	}
 	p.rebuild()
 	// the initial sync is a fresh list from the API server
 	p.lastConfirmed.Store(p.now().UnixNano())
-	go p.maintain(ctx)
-	log.Infof("Watching signing key secrets in namespace %s with selector %s", p.cfg.namespace, keySecretSelector(p.cfg.secretPrefix))
+
+	// The elector runs OnStartedLeading in a goroutine it does not wait for, so track
+	// it here. Once stopped is set no new goroutine is added, so Wait cannot miss one.
+	var wg sync.WaitGroup
+	var wgMu sync.Mutex
+	stopped := false
+	defer func() {
+		wgMu.Lock()
+		stopped = true
+		wgMu.Unlock()
+		wg.Wait()
+	}()
+	lead := func(ctx context.Context) {
+		wgMu.Lock()
+		if stopped {
+			wgMu.Unlock()
+			return
+		}
+		wg.Add(1)
+		wgMu.Unlock()
+		defer wg.Done()
+		p.lead(ctx)
+	}
 
 	lock := &resourcelock.LeaseLock{
 		LeaseMeta:  metav1.ObjectMeta{Name: p.cfg.leaseName, Namespace: p.cfg.namespace},
@@ -497,7 +547,7 @@ func (p *kubernetesKeyProvider) Run(ctx context.Context) error {
 		ReleaseOnCancel: true,
 		Name:            p.cfg.leaseName,
 		Callbacks: leaderelection.LeaderCallbacks{
-			OnStartedLeading: p.lead,
+			OnStartedLeading: lead,
 			OnStoppedLeading: func() {
 				isLeaderGauge.Set(0)
 				log.Info("Stopped managing signing keys")
@@ -508,11 +558,17 @@ func (p *kubernetesKeyProvider) Run(ctx context.Context) error {
 		return err
 	}
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		p.maintain(ctx)
+	}()
+	log.Infof("Watching signing key secrets in namespace %s with selector %s", p.cfg.namespace, keySecretSelector(p.cfg.secretPrefix))
+
 	// Run returns when leadership is lost; keep competing until shutdown.
 	for ctx.Err() == nil {
 		elector.Run(ctx)
 	}
-	p.factory.Shutdown()
 	return nil
 }
 
@@ -520,6 +576,10 @@ func (p *kubernetesKeyProvider) Run(ctx context.Context) error {
 func (p *kubernetesKeyProvider) lead(ctx context.Context) {
 	isLeaderGauge.Set(1)
 	log.Infof("Instance %s is now managing signing keys", p.cfg.identity)
+
+	if !p.awaitFreshCache(ctx) {
+		return
+	}
 
 	ticker := time.NewTicker(reconcileInterval)
 	defer ticker.Stop()
@@ -551,9 +611,10 @@ func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 
 	if plan.create {
 		var private, public []byte
+		var imported bool
 		var err error
 		if len(p.planningRing()) == 0 {
-			private, public, err = p.initialKeyPair(ctx)
+			private, public, imported, err = p.initialKeyPair(ctx)
 		} else {
 			private, public, err = getPrivateKeysGenerated()
 		}
@@ -574,6 +635,9 @@ func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 				p.mu.Lock()
 				p.created[key.name] = key
 				p.mu.Unlock()
+			}
+			if imported {
+				p.recordLegacyImport(ctx, created.Name)
 			}
 		}
 	}
@@ -603,40 +667,123 @@ func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 //  1. the secret configured via KEY_ROTATION_IMPORT_SECRET
 //  2. the files configured via PRIVATE_KEY_FILE / PUBLIC_KEY_FILE
 //
+// The import only runs once: not if the Lease records an earlier import, and not if
+// the namespace holds any managed key secret (of any key set). Otherwise importing
+// again would bring back a key that was rotated out (e.g. after all managed keys were
+// deleted, or for a second key set in the same namespace); a fresh key is generated
+// instead.
+//
 // A configured import source must succeed: if it is missing, unreadable or invalid,
 // an error is returned and the bootstrap retried, rather than silently persisting a
 // different key that pre-upgrade tokens cannot be verified with. To start with a fresh
 // key instead, remove the import configuration. A fresh key pair is only generated if
 // no import source is configured at all.
-func (p *kubernetesKeyProvider) initialKeyPair(ctx context.Context) ([]byte, []byte, error) {
+//
+// imported reports whether the returned key pair was imported.
+func (p *kubernetesKeyProvider) initialKeyPair(ctx context.Context) (private, public []byte, imported bool, err error) {
 	const hint = "remove the import configuration to start with a newly generated key instead"
+
+	importFiles := p.cfg.importPrivateKeyFile != "" && p.cfg.importPublicKeyFile != ""
+	if p.cfg.importSecret == "" && !importFiles {
+		private, public, err = getPrivateKeysGenerated()
+		return private, public, false, err
+	}
+
+	if previous, err := p.legacyImportRecord(ctx); err != nil {
+		return nil, nil, false, err
+	} else if previous != "" {
+		log.Warnf("Not importing the legacy key pair: it was already imported as %s (recorded on Lease %s), generating a new key instead; remove the import configuration to silence this warning", previous, p.cfg.leaseName)
+		private, public, err = getPrivateKeysGenerated()
+		return private, public, false, err
+	}
+
+	existing, err := p.managedKeySecretNames(ctx)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if len(existing) > 0 {
+		log.Warnf("Not importing the legacy key pair: namespace %s already contains managed signing key secrets (%v), generating a new key instead; remove the import configuration to silence this warning", p.cfg.namespace, existing)
+		private, public, err = getPrivateKeysGenerated()
+		return private, public, false, err
+	}
 
 	if name := p.cfg.importSecret; name != "" {
 		secret, err := p.client.CoreV1().Secrets(p.cfg.namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return nil, nil, fmt.Errorf("could not read import secret %s (%s): %w", name, hint, err)
+			return nil, nil, false, fmt.Errorf("could not read import secret %s (%s): %w", name, hint, err)
 		}
 		private, public := secret.Data[p.cfg.importPrivateKey], secret.Data[p.cfg.importPublicKey]
-		if _, err := getKeyMaterialFromKeys(private, public); err != nil {
-			return nil, nil, fmt.Errorf("import secret %s (keys %s, %s) is invalid (%s): %w", name, p.cfg.importPrivateKey, p.cfg.importPublicKey, hint, err)
-		}
-		log.Infof("Importing existing key pair from secret %s as initial signing key", name)
-		return private, public, nil
-	}
-
-	if p.cfg.importPrivateKeyFile != "" && p.cfg.importPublicKeyFile != "" {
-		private, public, err := getPrivateKeysFromFile(p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile)
+		material, err := getKeyMaterialFromKeys(private, public)
 		if err != nil {
-			return nil, nil, fmt.Errorf("could not read key files for import (%s): %w", hint, err)
+			return nil, nil, false, fmt.Errorf("import secret %s (keys %s, %s) is invalid (%s): %w", name, p.cfg.importPrivateKey, p.cfg.importPublicKey, hint, err)
 		}
-		if _, err := getKeyMaterialFromKeys(private, public); err != nil {
-			return nil, nil, fmt.Errorf("key files %s, %s are invalid (%s): %w", p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile, hint, err)
-		}
-		log.Infof("Importing existing key pair from %s as initial signing key", p.cfg.importPrivateKeyFile)
-		return private, public, nil
+		log.Infof("Importing existing key pair from secret %s as initial signing key, kid %s", name, material.public.keyID)
+		return private, public, true, nil
 	}
 
-	return getPrivateKeysGenerated()
+	private, public, err = getPrivateKeysFromFile(p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("could not read key files for import (%s): %w", hint, err)
+	}
+	material, err := getKeyMaterialFromKeys(private, public)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("key files %s, %s are invalid (%s): %w", p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile, hint, err)
+	}
+	log.Infof("Importing existing key pair from %s as initial signing key, kid %s", p.cfg.importPrivateKeyFile, material.public.keyID)
+	return private, public, true, nil
+}
+
+// legacyImportRecord returns the key secret the legacy key pair was imported as,
+// according to the leader election Lease, or "" if it was never imported.
+func (p *kubernetesKeyProvider) legacyImportRecord(ctx context.Context) (string, error) {
+	lease, err := p.client.CoordinationV1().Leases(p.cfg.namespace).Get(ctx, p.cfg.leaseName, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("could not read Lease %s to check for an earlier key import: %w", p.cfg.leaseName, err)
+	}
+	return lease.Annotations[leaseAnnotationLegacyImported], nil
+}
+
+// recordLegacyImport marks the legacy key pair as imported on the leader election
+// Lease. The Lease outlives all key secrets, so the import never runs again. Failures
+// are only logged: the key secret exists, which also prevents another import.
+func (p *kubernetesKeyProvider) recordLegacyImport(ctx context.Context, secretName string) {
+	leases := p.client.CoordinationV1().Leases(p.cfg.namespace)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		lease, err := leases.Get(ctx, p.cfg.leaseName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if lease.Annotations == nil {
+			lease.Annotations = map[string]string{}
+		}
+		lease.Annotations[leaseAnnotationLegacyImported] = secretName
+		_, err = leases.Update(ctx, lease, metav1.UpdateOptions{})
+		return err
+	})
+	if err != nil {
+		log.Warnf("Could not record the key import on Lease %s: %s", p.cfg.leaseName, err)
+	}
+}
+
+// managedKeySecretNames lists the names of all managed key secrets in the namespace,
+// of any key set, directly from the API server. The import secret itself is never
+// counted, even if it happens to carry the managed-by label.
+func (p *kubernetesKeyProvider) managedKeySecretNames(ctx context.Context) ([]string, error) {
+	selector := labels.SelectorFromSet(labels.Set{keySecretLabelManagedBy: keySecretManagedByValue})
+	list, err := p.client.CoreV1().Secrets(p.cfg.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil {
+		return nil, fmt.Errorf("could not list managed signing key secrets: %w", err)
+	}
+	names := make([]string, 0, len(list.Items))
+	for _, s := range list.Items {
+		if s.Name != p.cfg.importSecret {
+			names = append(names, s.Name)
+		}
+	}
+	return names, nil
 }
 
 // planningRing returns the keys known from the informer cache plus keys this instance
@@ -713,4 +860,28 @@ func keyIDs(ring keyRing) string {
 		s += key.material.public.keyID + " (" + key.name + ", active at " + strconv.FormatInt(key.activeAt.Unix(), 10) + ")"
 	}
 	return s
+}
+
+// awaitFreshCache blocks until the informer cache is confirmed against the API server
+// and the key ring is rebuilt from it. It returns false if ctx ends first.
+//
+// The previous leader may have created or deleted keys right before it lost the lease.
+// Planning must only start once the cache is confirmed to reflect them, otherwise a key
+// it just created, but whose watch event has not arrived yet, would be created again.
+// The informer updates its store before the event handler (onChange) rebuilds the
+// ring, so a confirmed cache doesn't imply a current ring: rebuild it here.
+func (p *kubernetesKeyProvider) awaitFreshCache(ctx context.Context) bool {
+	for {
+		err := p.checkFreshness(ctx)
+		if err == nil {
+			p.rebuild()
+			return true
+		}
+		log.Warnf("Waiting for the signing key cache to catch up before managing keys: %s", err)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(p.timings.retryPeriod):
+		}
+	}
 }

@@ -17,4 +17,5 @@ RUN apk add -U --no-cache ca-certificates
 FROM scratch
 COPY --from=build /app/aws_auth_jwt /aws_auth_jwt
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+USER 65532:65532
 CMD ["/aws_auth_jwt"]

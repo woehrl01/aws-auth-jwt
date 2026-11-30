@@ -26,17 +26,19 @@ serviceAccount:
 podAnnotations: {}
 
 podSecurityContext:
-  {}
-  # fsGroup: 2000
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
-  {}
-  # capabilities:
-  #   drop:
-  #   - ALL
-  # readOnlyRootFilesystem: true
-  # runAsNonRoot: true
-  # runAsUser: 1000
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
 
 service:
   type: ClusterIP
@@ -76,20 +78,35 @@ additionalVolumeMounts: []
 
 revisionHistoryLimit: 10
 
+# On SIGTERM the pod reports not ready and keeps serving for shutdownDelay (Go duration),
+# so it is removed from the Service endpoints before it stops accepting connections.
+shutdownDelay: 5s
+
+# must be greater than shutdownDelay + 10s
+terminationGracePeriodSeconds: 30
+
 pdb:
   enabled: false
-  minAvailable: 1
-  maxUnavailable: ""
+  # Set either minAvailable or maxUnavailable (minAvailable takes precedence, 0 is allowed).
+  # Defaults to maxUnavailable: 1. minAvailable >= 1 requires more than one replica.
+  # minAvailable: 1
+  maxUnavailable: 1
 
 jwt:
   # name of the issuer used in the JWT token
   issuer: aws-auth-jwt
+  # If set, logins must carry this value in the signed X-Vault-AWS-IAM-Server-ID header
+  # (client: --iam-server-id), which prevents replaying signed requests made for another service.
+  iamServerId: ""
   # DEPRECATED: only used when keyRotation.enabled is false, or to derive the key names
   # of the secret imported during migration (see keyRotation.importSecret).
   # path to the public key file. If empty, the key pair is generated
   publicKeyFile: ""
   privateKeyFile: ""
+  # token lifetime as a Go duration
   tokenExpirationDuration: 1h
+  # DEPRECATED: token lifetime in hours. If set, it is used instead of tokenExpirationDuration.
+  # tokenExpirationHours: 1
 
 # Automatic rotation of the signing keys. Keys are stored as secrets named
 # <fullname>-signing-key-<timestamp> and read via an informer (nothing is mounted).
@@ -99,9 +116,9 @@ keyRotation:
   # how long a key is used for signing before it is replaced
   interval: 720h
   # how long a new key is published in the JWKS before it is used for signing (minimum 1h).
-  # JWKS consumers should cache the key set for less than 3/4 of it. A pod whose key cache
-  # could not be confirmed against the API server for prePublish/4 stops signing and
-  # reports not ready.
+  # JWKS consumers should cache the key set for less than 1/2 of it. A pod whose key cache
+  # could not be confirmed against the API server for prePublish/4 stops signing, and after
+  # prePublish/2 it reports not ready.
   prePublish: 24h
   # how long a retired key stays published after the last token signed with it expired
   retentionGrace: 1h
@@ -116,15 +133,32 @@ keyRotation:
   importPublicKey: ""
 
 rbac:
-  # create a Role/RoleBinding allowing to manage the signing key secrets and the leader election lease
+  # create a Role/RoleBinding allowing to manage the signing key secrets and the leader election lease.
+  # The Role grants get/list/watch/create/update/delete on ALL secrets in the release namespace,
+  # because Kubernetes RBAC can't be scoped by label. Install the chart into a dedicated namespace.
+  # Requires serviceAccount.create=true or serviceAccount.name to be set.
   create: true
 
 opa:
-  # content of the policy file, will be mounted as a volume at /policy/policy.rego
+  # content of the policy file, will be mounted as a volume at /policy/policy.rego.
+  # The default denies every login. Replace it with your own rules, see the README.
   policyInline: |
     package awsauthjwt.authz
-    default allow := true
-    default claims := {}
+
+    # Deny unless a rule below allows the request.
+    default allow := false
+
+    # Example: issue tokens for "my-api" to identities of one AWS account,
+    # and add a claim for one role.
+    #
+    # allow if {
+    #     input.sts.account_id == "123456789012"
+    #     input.audience == "my-api"
+    # }
+    #
+    # claims["team"] := "payments" if {
+    #     input.sts.arn == "arn:aws:iam::123456789012:role/payments-service"
+    # }
 
   additionalFiles: {}
 

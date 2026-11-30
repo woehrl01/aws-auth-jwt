@@ -5,16 +5,15 @@ package e2e
 import (
 	"bytes"
 	"crypto/rsa"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/big"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws/credentials"
+	jose "github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-secure-stdlib/awsutil"
@@ -103,22 +102,72 @@ func (tg target) tryIssueToken(t *testing.T, creds *credentials.Credentials) (st
 
 func (tg target) jwks(t *testing.T) jwks {
 	t.Helper()
-	resp := tg.do(t, http.MethodGet, "/.well-known/jwks.json", "", nil)
-	if resp.status != http.StatusOK {
-		t.Fatalf("jwks: status %d: %s", resp.status, resp.body)
-	}
-	var set jwks
-	if err := json.Unmarshal(resp.body, &set); err != nil {
-		t.Fatalf("decode jwks: %v", err)
+	set, err := tg.tryJWKS(t)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return set
+}
+
+// tryJWKS fetches and strictly parses the JWKS like a relying party using
+// go-jose would: a single malformed key (e.g. an invalid x5c) fails the whole set.
+func (tg target) tryJWKS(t *testing.T) (jwks, error) {
+	return tg.fetchJWKS(t, false)
+}
+
+// tryLegacyJWKS is like tryJWKS, but ignores x5c, which releases up to v0.10.3
+// filled with base64 PEM instead of DER and go-jose therefore rejects.
+func (tg target) tryLegacyJWKS(t *testing.T) (jwks, error) {
+	return tg.fetchJWKS(t, true)
+}
+
+func (tg target) fetchJWKS(t *testing.T, dropX5c bool) (jwks, error) {
+	resp, err := tg.request(t, http.MethodGet, "/.well-known/jwks.json", "", nil)
+	if err != nil {
+		return jwks{}, err
+	}
+	if resp.status != http.StatusOK {
+		return jwks{}, fmt.Errorf("jwks: status %d: %s", resp.status, resp.body)
+	}
+	body := resp.body
+	if dropX5c {
+		var raw struct {
+			Keys []map[string]any `json:"keys"`
+		}
+		if err := json.Unmarshal(body, &raw); err != nil {
+			return jwks{}, fmt.Errorf("decode jwks: %w", err)
+		}
+		for _, key := range raw.Keys {
+			delete(key, "x5c")
+		}
+		if body, err = json.Marshal(raw); err != nil {
+			return jwks{}, err
+		}
+	}
+	var set jwks
+	if err := json.Unmarshal(body, &set.JSONWebKeySet); err != nil {
+		return jwks{}, fmt.Errorf("decode jwks with go-jose: %w: %s", err, resp.body)
+	}
+	for _, key := range set.Keys {
+		if _, ok := key.Key.(*rsa.PublicKey); !ok || !key.Valid() || key.Algorithm != "RS256" || key.Use != "sig" || key.KeyID == "" {
+			return jwks{}, fmt.Errorf("unexpected key in jwks: kid %q alg %q use %q type %T", key.KeyID, key.Algorithm, key.Use, key.Key)
+		}
+	}
+	return set, nil
 }
 
 // loginRequest builds a signed sts:GetCallerIdentity login payload, the same
 // way the Vault AWS auth client does, merged with additional fields.
 func loginRequest(t *testing.T, creds *credentials.Credentials, extra map[string]any) map[string]any {
 	t.Helper()
-	data, err := awsutil.GenerateLoginData(creds, "", awsRegion, hclog.NewNullLogger())
+	return loginRequestWithServerID(t, creds, "", extra)
+}
+
+// loginRequestWithServerID is like loginRequest, but also signs the
+// X-Vault-AWS-IAM-Server-ID header with the given value, if not empty.
+func loginRequestWithServerID(t *testing.T, creds *credentials.Credentials, serverID string, extra map[string]any) map[string]any {
+	t.Helper()
+	data, err := awsutil.GenerateLoginData(creds, serverID, awsRegion, hclog.NewNullLogger())
 	if err != nil {
 		t.Fatalf("generate login data: %v", err)
 	}
@@ -140,61 +189,35 @@ func clientToken(t *testing.T, resp response) string {
 	return secret.Auth.ClientToken
 }
 
-type jwk struct {
-	Kty string   `json:"kty"`
-	Kid string   `json:"kid"`
-	Alg string   `json:"alg"`
-	Use string   `json:"use"`
-	N   string   `json:"n"`
-	E   string   `json:"e"`
-	X5c []string `json:"x5c"`
-}
-
+// jwks is a key set as parsed by go-jose.
 type jwks struct {
-	Keys []jwk `json:"keys"`
+	jose.JSONWebKeySet
 }
 
 func (s jwks) kids() []string {
 	var kids []string
 	for _, k := range s.Keys {
-		kids = append(kids, k.Kid)
+		kids = append(kids, k.KeyID)
 	}
 	return kids
 }
 
 func (s jwks) has(kid string) bool {
-	for _, k := range s.Keys {
-		if k.Kid == kid {
-			return true
-		}
-	}
-	return false
+	return len(s.Key(kid)) > 0
 }
 
 // verify validates the JWT signature against the key set and returns its claims and key id.
 func (s jwks) verify(token string) (jwt.MapClaims, string, error) {
-	keys := map[string]*rsa.PublicKey{}
-	for _, k := range s.Keys {
-		n, err := base64.RawURLEncoding.DecodeString(k.N)
-		if err != nil {
-			return nil, "", fmt.Errorf("decode n: %w", err)
-		}
-		e, err := base64.RawURLEncoding.DecodeString(k.E)
-		if err != nil {
-			return nil, "", fmt.Errorf("decode e: %w", err)
-		}
-		keys[k.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(new(big.Int).SetBytes(e).Int64())}
-	}
-
 	claims := jwt.MapClaims{}
 	var kid string
 	_, err := jwt.ParseWithClaims(token, claims, func(tok *jwt.Token) (any, error) {
 		kid, _ = tok.Header["kid"].(string)
-		if key, ok := keys[kid]; ok {
-			return key, nil
+		keys := s.Key(kid)
+		if len(keys) != 1 {
+			return nil, fmt.Errorf("kid %q found %d times in JWKS %v", kid, len(keys), s.kids())
 		}
-		return nil, fmt.Errorf("kid %q not in JWKS %v", kid, s.kids())
-	}, jwt.WithValidMethods([]string{"RS256"}), jwt.WithIssuer(issuer), jwt.WithExpirationRequired())
+		return keys[0].Key, nil
+	}, jwt.WithValidMethods([]string{"RS256"}), jwt.WithIssuer(issuer), jwt.WithExpirationRequired(), jwt.WithIssuedAt())
 	return claims, kid, err
 }
 

@@ -107,3 +107,37 @@ paths (jwt.privateKeyFile / jwt.publicKeyFile or env), then to the cert-manager 
 {{- else if $file }}{{ base $file }}
 {{- else }}tls.crt{{ end }}
 {{- end }}
+
+{{/*
+Name of the leader election Lease, derived the way the server does it:
+KEY_ROTATION_LEASE_NAME if set via env, otherwise <secret prefix>-key-rotation, where
+the secret prefix is KEY_ROTATION_SECRET_PREFIX if set via env, otherwise the fullname.
+Entries in .Values.env are rendered last and override the chart's own values.
+*/}}
+{{- define "aws-auth-jwt.keyRotationLeaseName" -}}
+{{- $env := .Values.env | default dict }}
+{{- $prefix := get $env "KEY_ROTATION_SECRET_PREFIX" | default (include "aws-auth-jwt.fullname" .) }}
+{{- get $env "KEY_ROTATION_LEASE_NAME" | default (printf "%s-key-rotation" $prefix) }}
+{{- end }}
+
+{{/*
+The effective shutdown delay: SHUTDOWN_DELAY from .Values.env (rendered last, so it
+wins), otherwise shutdownDelay, otherwise the server default of 5s.
+*/}}
+{{- define "aws-auth-jwt.shutdownDelay" -}}
+{{- get (.Values.env | default dict) "SHUTDOWN_DELAY" | default .Values.shutdownDelay | default "5s" | toString }}
+{{- end }}
+
+{{/*
+Seconds of a Go duration string such as "5s", "1m30s" or "500ms" (as a float string).
+Only used to validate terminationGracePeriodSeconds against shutdownDelay.
+*/}}
+{{- define "aws-auth-jwt.durationSeconds" -}}
+{{- $factors := dict "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "µs" 0.000001 "ns" 0.000000001 }}
+{{- $total := 0.0 }}
+{{- range regexFindAll "[0-9.]+(ns|us|µs|ms|s|m|h)" . -1 }}
+{{- $num := regexFind "^[0-9.]+" . }}
+{{- $total = addf $total (mulf ($num | float64) (get $factors (trimPrefix $num .))) }}
+{{- end }}
+{{- $total }}
+{{- end }}

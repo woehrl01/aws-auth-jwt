@@ -293,14 +293,6 @@ func provisionIdentities(flociURL string) error {
 	return nil
 }
 
-// resetNamespaces deletes everything a previous run left in a reused cluster:
-// the releases with their signing key secrets, and floci with its IAM state
-// and the proxy certificate of the previous CA. cert-manager stays installed.
-func resetNamespaces(ctx context.Context) error {
-	return k.run(ctx, "kubectl", "delete", "namespace", "--ignore-not-found", "--wait", "--timeout=180s",
-		flociNamespace, appNamespace, rotationNamespace, migrationNamespace)
-}
-
 // prepareNamespace creates a namespace for a release, including the CA bundle
 // that makes the pods trust the STS proxy.
 func prepareNamespace(ctx context.Context, ns string) error {
@@ -319,15 +311,24 @@ func prepareNamespace(ctx context.Context, ns string) error {
 	return k.apply(ctx, nsYAML+"\n---\n"+cmYAML)
 }
 
+// image is the server image a release runs.
+type image struct {
+	repository, tag, pullPolicy string
+}
+
+// localImage is the image built from the working tree and loaded into kind.
+var localImage = image{repository: serverImageRepo, tag: serverImageTag, pullPolicy: "Never"}
+
 // releaseValues returns the Helm values shared by every release. They work
 // with the current chart as well as with the legacy chart of the migration test.
-func releaseValues(imageTag string, replicas int) map[string]any {
+func releaseValues(img image, replicas int) map[string]any {
 	return map[string]any{
-		"replicaCount": replicas,
-		"image":        map[string]any{"repository": serverImageRepo, "tag": imageTag, "pullPolicy": "Never"},
-		"jwt":          map[string]any{"issuer": issuer, "tokenExpirationDuration": tokenTTL.String()},
-		"logLevel":     "debug",
-		"env":          map[string]any{"SSL_CERT_FILE": "/etc/sts-ca/ca.crt"},
+		"replicaCount":   replicas,
+		"image":          map[string]any{"repository": img.repository, "tag": img.tag, "pullPolicy": img.pullPolicy},
+		"podAnnotations": map[string]any{runIDAnnotation: runID},
+		"jwt":            map[string]any{"issuer": issuer, "tokenExpirationDuration": tokenTTL.String()},
+		"logLevel":       "debug",
+		"env":            map[string]any{"SSL_CERT_FILE": "/etc/sts-ca/ca.crt"},
 		"additionalVolumes": []any{
 			map[string]any{"name": "sts-ca", "configMap": map[string]any{"name": "sts-ca"}},
 		},

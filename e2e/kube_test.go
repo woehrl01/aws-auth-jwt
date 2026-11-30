@@ -100,16 +100,33 @@ func (k *kube) portForward(ctx context.Context, ns, resource string, port int) (
 
 // diagnostics prints cluster state and logs to help debugging failures.
 func (k *kube) diagnostics(namespaces ...string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	for _, ns := range namespaces {
 		logf("---- diagnostics for namespace %s ----", ns)
-		_ = k.run(ctx, "kubectl", "-n", ns, "get", "all,secrets,leases", "-o", "wide")
-		_ = k.run(ctx, "kubectl", "-n", ns, "logs", "-l", "app.kubernetes.io/instance="+releaseName, "--prefix", "--tail", "100", "--all-containers")
-		if ns == flociNamespace {
-			_ = k.run(ctx, "kubectl", "-n", ns, "logs", "deployment/floci", "--all-containers", "--prefix", "--tail", "100")
+		_ = k.run(ctx, "kubectl", "-n", ns, "get", "all,secrets,leases,configmaps", "-o", "wide")
+		_ = k.run(ctx, "kubectl", "-n", ns, "get", "events", "--sort-by=.lastTimestamp")
+		selector := "app.kubernetes.io/instance=" + releaseName
+		switch ns {
+		case flociNamespace:
+			selector = "app=floci"
+		case "kube-system":
+			// CoreDNS serves the sts.amazonaws.com rewrite
+			selector = "k8s-app=kube-dns"
+			_ = k.run(ctx, "kubectl", "-n", ns, "get", "configmap", "coredns", "-o", "yaml")
+		case "cert-manager":
+			selector = "app.kubernetes.io/instance=cert-manager"
 		}
+		_ = k.run(ctx, "kubectl", "-n", ns, "logs", "-l", selector, "--prefix", "--tail", "200", "--all-containers", "--max-log-requests", "10")
+		_ = k.run(ctx, "kubectl", "-n", ns, "logs", "-l", selector, "--prefix", "--tail", "50", "--all-containers", "--previous", "--max-log-requests", "10")
 	}
+}
+
+// deleteNamespaces deletes the namespaces and waits until they are gone.
+func deleteNamespaces(ctx context.Context, namespaces ...string) error {
+	logf("deleting namespaces %v", namespaces)
+	args := append([]string{"delete", "namespace", "--ignore-not-found", "--wait", "--timeout=300s"}, namespaces...)
+	return k.run(ctx, "kubectl", args...)
 }
 
 // readyPods returns the names of the ready, not terminating aws-auth-jwt pods in ns.
@@ -170,7 +187,7 @@ func forwardPods(t *testing.T, ns string, want int) map[string]target {
 
 func forward(t *testing.T, ns, resource string, port int) target {
 	t.Helper()
-	addr, stop, err := k.portForward(context.Background(), ns, resource, port)
+	addr, stop, err := k.portForward(suiteCtx, ns, resource, port)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,11 +256,11 @@ func keyID(publicPEM []byte) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-// eventually retries f until it succeeds or the timeout is reached. f gets a
-// context that ends at the deadline, so stalled kubectl calls are cancelled too.
+// eventually retries f until it succeeds or the timeout is reached. f must not
+// fail the test itself: use the try* helpers, which return errors.
 func eventually(t *testing.T, timeout time.Duration, what string, f func(ctx context.Context) error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(suiteCtx, timeout)
 	defer cancel()
 	for {
 		err := f(ctx)
@@ -252,16 +269,38 @@ func eventually(t *testing.T, timeout time.Duration, what string, f func(ctx con
 		}
 		select {
 		case <-ctx.Done():
+			if suiteCtx.Err() != nil {
+				t.Fatalf("aborted waiting for %s (%v): %v", what, context.Cause(suiteCtx), err)
+			}
 			t.Fatalf("timed out after %s waiting for %s: %v", timeout, what, err)
 		case <-time.After(2 * time.Second):
 		}
 	}
 }
 
-func setupCluster(ctx context.Context, kubeconfig string) error {
+// consistently checks f until duration has passed and fails as soon as it returns an error.
+func consistently(t *testing.T, duration time.Duration, what string, f func() error) {
+	t.Helper()
+	deadline := time.Now().Add(duration)
+	for time.Now().Before(deadline) {
+		if err := f(); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		select {
+		case <-suiteCtx.Done():
+			t.Fatalf("aborted checking %s: %v", what, context.Cause(suiteCtx))
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+// setupCluster creates the kind cluster, or reuses an existing one if
+// E2E_REUSE_CLUSTER is set, and writes its kubeconfig. created reports whether
+// the cluster was created by this run, i.e. whether it may be deleted.
+func setupCluster(ctx context.Context, kubeconfig string) (created bool, err error) {
 	out, err := exec.CommandContext(ctx, "kind", "get", "clusters").Output()
 	if err != nil {
-		return fmt.Errorf("kind get clusters: %w", err)
+		return false, fmt.Errorf("kind get clusters: %w", err)
 	}
 	exists := false
 	for _, c := range strings.Fields(string(out)) {
@@ -272,14 +311,16 @@ func setupCluster(ctx context.Context, kubeconfig string) error {
 	case exists && os.Getenv("E2E_REUSE_CLUSTER") == "true":
 		logf("reusing kind cluster %s", cluster)
 	case exists:
-		return fmt.Errorf("kind cluster %q already exists; delete it or set E2E_REUSE_CLUSTER=true", cluster)
+		return false, fmt.Errorf("kind cluster %q already exists; delete it or set E2E_REUSE_CLUSTER=true", cluster)
 	default:
 		logf("creating kind cluster %s", cluster)
+		// kind removes a partially created cluster itself
 		if err := execCmd(ctx, "", nil, nil, "kind", "create", "cluster", "--name", cluster, "--kubeconfig", kubeconfig, "--wait", "120s"); err != nil {
-			return err
+			return false, err
 		}
+		created = true
 	}
-	return execCmd(ctx, "", nil, nil, "kind", "export", "kubeconfig", "--name", cluster, "--kubeconfig", kubeconfig)
+	return created, execCmd(ctx, "", nil, nil, "kind", "export", "kubeconfig", "--name", cluster, "--kubeconfig", kubeconfig)
 }
 
 // loadImage loads a locally built docker image into the kind nodes.

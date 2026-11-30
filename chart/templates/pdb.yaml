@@ -1,17 +1,44 @@
 {{- if .Values.pdb.enabled -}}
+{{- $replicas := ternary .Values.autoscaling.minReplicas .Values.replicaCount .Values.autoscaling.enabled | int }}
+{{- $hasMin := and (hasKey .Values.pdb "minAvailable") (ne (toString .Values.pdb.minAvailable) "") }}
+{{- $hasMax := and (hasKey .Values.pdb "maxUnavailable") (ne (toString .Values.pdb.maxUnavailable) "") }}
+{{- /* Reject budgets that block every voluntary eviction (e.g. node drains) at the
+       lowest replica count. Kubernetes rounds percentages up for both fields. */}}
+{{- $hint := "Increase replicaCount / autoscaling.minReplicas, or lower the budget." }}
+{{- if and $hasMin (gt $replicas 0) }}
+{{- $min := toString .Values.pdb.minAvailable }}
+{{- $required := 0 }}
+{{- if hasSuffix "%" $min }}
+{{- $required = ceil (divf (mulf $replicas (trimSuffix "%" $min | float64)) 100) | int }}
+{{- else }}
+{{- $required = atoi $min }}
+{{- end }}
+{{- if ge $required $replicas }}
+{{- fail (printf "pdb.minAvailable=%s requires %d of %d replicas to stay available, which blocks every voluntary eviction (e.g. node drains). %s" $min $required $replicas $hint) }}
+{{- end }}
+{{- else if $hasMax }}
+{{- $max := toString .Values.pdb.maxUnavailable }}
+{{- if eq (trimSuffix "%" $max | atoi) 0 }}
+{{- fail (printf "pdb.maxUnavailable=%s blocks every voluntary eviction (e.g. node drains). %s" $max $hint) }}
+{{- end }}
+{{- end }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: {{ include "aws-auth-jwt.fullname" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "aws-auth-jwt.labels" . | nindent 4 }}
 spec:
-  {{- if .Values.pdb.minAvailable }}
+  {{- if $hasMin }}
   minAvailable: {{ .Values.pdb.minAvailable }}
-  {{- else }}
+  {{- else if and (hasKey .Values.pdb "maxUnavailable") (ne (toString .Values.pdb.maxUnavailable) "") }}
   maxUnavailable: {{ .Values.pdb.maxUnavailable }}
+  {{- else }}
+  maxUnavailable: 1
   {{- end }}
-  selector: 
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
     matchLabels:
       {{- include "aws-auth-jwt.selectorLabels" . | nindent 6 }}
 {{- end -}}

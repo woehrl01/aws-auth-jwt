@@ -26,20 +26,22 @@ const (
 //
 //  1. Install cert-manager and issue the certificate as described in the
 //     README of the last release.
-//  2. Install the last release (chart and image built from E2E_LEGACY_REF)
-//     and obtain a token from it.
+//  2. Install the last release (chart from git at E2E_LEGACY_REF, the
+//     released image from ghcr.io) and obtain a token from it.
 //  3. helm upgrade to the current chart and image, with the same values.
 //     The key pair must be imported byte for byte, so the key id stays the
 //     same and the legacy token stays valid. The source secret must not be
 //     modified and must no longer be mounted.
 //  4. Remove the cert-manager Certificate and its secret, as the migration
 //     guide allows, and restart: the imported key must still be used.
+//  5. The other import path: a fresh install that only gets the same key pair
+//     as files (mounted via additionalVolumes, no import secret) imports it.
 func TestMigration(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := suiteCtx
 	const ns = migrationNamespace
 
-	legacyChart, legacyTag := buildLegacyRelease(t)
+	legacyChart, legacyImage := legacyRelease(t)
 	installCertManager(t)
 	setupReleaseNamespace(t, ns)
 
@@ -81,8 +83,8 @@ spec:
 	certBefore := getSecret(t, ns, certSecretName)
 	legacyKid := keyID(certBefore.data["tls.crt"])
 
-	values := func(imageTag string) map[string]any {
-		v := releaseValues(imageTag, 2)
+	values := func(img image) map[string]any {
+		v := releaseValues(img, 2)
 		jwt := v["jwt"].(map[string]any)
 		jwt["publicKeyFile"] = "/certs/tls.crt"
 		jwt["privateKeyFile"] = "/certs/tls.key"
@@ -91,13 +93,16 @@ spec:
 	}
 
 	// 2. The last release signs with the mounted key.
-	t.Logf("installing legacy release %s", legacyTag)
-	if err := installRelease(ctx, ns, legacyChart, values(legacyTag)); err != nil {
+	t.Logf("installing legacy release %s:%s", legacyImage.repository, legacyImage.tag)
+	if err := installRelease(ctx, ns, legacyChart, values(legacyImage)); err != nil {
 		t.Fatal(err)
 	}
 	var legacyToken string
 	for pod, tg := range forwardPods(t, ns, 2) {
-		set := tg.jwks(t)
+		set, err := tg.tryLegacyJWKS(t)
+		if err != nil {
+			t.Fatalf("%s: %v", pod, err)
+		}
 		if got := set.kids(); len(got) != 1 || got[0] != legacyKid {
 			t.Fatalf("%s: legacy jwks kids = %v, want [%s]", pod, got, legacyKid)
 		}
@@ -113,7 +118,7 @@ spec:
 
 	// 3. Upgrade with unchanged values (apart from the locally built image).
 	t.Log("upgrading to the current chart")
-	if err := installRelease(ctx, ns, filepath.Join(repoRoot, "chart"), values(serverImageTag)); err != nil {
+	if err := installRelease(ctx, ns, filepath.Join(repoRoot, "chart"), values(localImage)); err != nil {
 		t.Fatal(err)
 	}
 	keys := waitForKeys(t, ns, 1, time.Minute)
@@ -137,7 +142,7 @@ spec:
 	if strings.Contains(volumes, certSecretName) {
 		t.Errorf("source secret is still mounted: %q", volumes)
 	}
-	assertMigrated(t, ns, legacyKid, legacyToken)
+	assertMigrated(t, ns, 2, legacyKid, legacyToken)
 
 	// 4. The cert-manager resources can be removed after the migration.
 	t.Log("removing the cert-manager Certificate and its secret")
@@ -154,57 +159,101 @@ spec:
 	if keys := waitForKeys(t, ns, 1, time.Minute); keys[0].kid != legacyKid {
 		t.Errorf("key id after removing the source secret = %q, want %q", keys[0].kid, legacyKid)
 	}
-	assertMigrated(t, ns, legacyKid, legacyToken)
+	assertMigrated(t, ns, 2, legacyKid, legacyToken)
+
+	// 5. Import from key files.
+	t.Run("import from key files", func(t *testing.T) {
+		testFileImport(t, certBefore, legacyKid, legacyToken)
+	})
+}
+
+// testFileImport installs a fresh release that gets the legacy key pair only
+// as files, the way setups without certificateSecretName mounted their keys.
+func testFileImport(t *testing.T, keyPair secret, legacyKid, legacyToken string) {
+	const ns = fileImportNamespace
+	setupReleaseNamespace(t, ns)
+
+	dir := t.TempDir()
+	for _, name := range []string{"tls.crt", "tls.key"} {
+		if err := os.WriteFile(filepath.Join(dir, name), keyPair.data[name], 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const keyFilesSecret = "legacy-key-files"
+	if err := k.run(suiteCtx, "kubectl", "-n", ns, "create", "secret", "generic", keyFilesSecret,
+		"--from-file=tls.crt="+filepath.Join(dir, "tls.crt"), "--from-file=tls.key="+filepath.Join(dir, "tls.key")); err != nil {
+		t.Fatal(err)
+	}
+
+	values := releaseValues(localImage, 1)
+	jwt := values["jwt"].(map[string]any)
+	jwt["publicKeyFile"] = "/legacy-keys/tls.crt"
+	jwt["privateKeyFile"] = "/legacy-keys/tls.key"
+	values["additionalVolumes"] = append(values["additionalVolumes"].([]any),
+		map[string]any{"name": "legacy-keys", "secret": map[string]any{"secretName": keyFilesSecret}})
+	values["additionalVolumeMounts"] = append(values["additionalVolumeMounts"].([]any),
+		map[string]any{"name": "legacy-keys", "mountPath": "/legacy-keys", "readOnly": true})
+	if err := installRelease(suiteCtx, ns, filepath.Join(repoRoot, "chart"), values); err != nil {
+		t.Fatal(err)
+	}
+
+	keys := waitForKeys(t, ns, 1, time.Minute)
+	if keys[0].kid != legacyKid {
+		t.Errorf("key id imported from files = %q, want %q", keys[0].kid, legacyKid)
+	}
+	imported := getSecret(t, ns, keys[0].name)
+	if !bytes.Equal(imported.data["public.pem"], keyPair.data["tls.crt"]) || !bytes.Equal(imported.data["private.pem"], keyPair.data["tls.key"]) {
+		t.Error("key pair imported from files differs from the mounted files")
+	}
+	assertMigrated(t, ns, 1, legacyKid, legacyToken)
 }
 
 // assertMigrated checks that every pod publishes and signs with the legacy
 // key only, and still accepts the token issued by the legacy release.
-func assertMigrated(t *testing.T, ns, legacyKid, legacyToken string) {
+func assertMigrated(t *testing.T, ns string, replicas int, legacyKid, legacyToken string) {
 	t.Helper()
-	pods := forwardPods(t, ns, 2)
+	pods := forwardPods(t, ns, replicas)
 	assertAllPods(t, pods, []string{legacyKid}, legacyKid)
 	for pod, tg := range pods {
-		if _, _, err := tg.jwks(t).verify(legacyToken); err != nil {
+		set := tg.jwks(t)
+		if _, _, err := set.verify(legacyToken); err != nil {
 			t.Errorf("%s: token issued by the legacy release is not valid anymore: %v", pod, err)
+		}
+		// the imported public key is the cert-manager certificate, published as x5c
+		if certs := set.Keys[0].Certificates; len(certs) != 1 {
+			t.Errorf("%s: imported key has x5c with %d certificates, want 1", pod, len(certs))
 		}
 	}
 }
 
-// buildLegacyRelease builds the image and extracts the chart of
-// E2E_LEGACY_REF from git, so the migration starts from exactly what was
-// released, on any architecture.
-func buildLegacyRelease(t *testing.T) (chartDir, imageTag string) {
+// legacyRelease returns the chart of E2E_LEGACY_REF, extracted from git, and
+// the image published for it by the release workflow. The image is pulled by
+// the cluster as released (multi-arch), not rebuilt.
+func legacyRelease(t *testing.T) (chartDir string, img image) {
 	t.Helper()
-	ctx := context.Background()
 	ref := envOr("E2E_LEGACY_REF", defaultLegacyRef)
-	archive, err := exec.CommandContext(ctx, "git", "-C", repoRoot, "archive", "--format=tar", ref).Output()
+	archive, err := exec.CommandContext(suiteCtx, "git", "-C", repoRoot, "archive", "--format=tar", ref, "chart").Output()
 	if err != nil {
 		t.Fatalf("git archive %s: %v (are tags fetched? try: git fetch --tags)", ref, err)
 	}
-
-	imageTag = "e2e-legacy"
-	image := serverImageRepo + ":" + imageTag
-	t.Logf("building legacy image %s from %s", image, ref)
-	if err := execCmd(ctx, "", nil, bytes.NewReader(archive), "docker", "build", "-t", image, "-"); err != nil {
-		t.Fatal(err)
-	}
-	if err := loadImage(ctx, image); err != nil {
-		t.Fatal(err)
-	}
-
 	dir := filepath.Join(workDir, "legacy")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := execCmd(ctx, "", nil, bytes.NewReader(archive), "tar", "-x", "-C", dir, "chart"); err != nil {
+	if err := execCmd(suiteCtx, "", nil, bytes.NewReader(archive), "tar", "-x", "-C", dir, "chart"); err != nil {
 		t.Fatal(err)
 	}
-	return filepath.Join(dir, "chart"), imageTag
+
+	img = image{repository: legacyImageRepo, tag: ref, pullPolicy: "IfNotPresent"}
+	if ref == defaultLegacyRef {
+		img.tag += "@" + legacyImageDigest
+	}
+	return filepath.Join(dir, "chart"), img
 }
 
 func installCertManager(t *testing.T) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := suiteCtx
 	t.Logf("installing cert-manager %s", certManagerVersion)
 	url := fmt.Sprintf("https://github.com/cert-manager/cert-manager/releases/download/%s/cert-manager.yaml", certManagerVersion)
 	if err := k.run(ctx, "kubectl", "apply", "--server-side", "-f", url); err != nil {
@@ -228,7 +277,7 @@ func getSecret(t *testing.T, ns, name string) secret {
 		} `json:"metadata"`
 		Data map[string]string `json:"data"`
 	}
-	if err := k.getJSON(context.Background(), &s, "-n", ns, "get", "secret", name); err != nil {
+	if err := k.getJSON(suiteCtx, &s, "-n", ns, "get", "secret", name); err != nil {
 		t.Fatal(err)
 	}
 	out := secret{resourceVersion: s.Metadata.ResourceVersion, data: map[string][]byte{}}
