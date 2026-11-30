@@ -2,6 +2,8 @@ module github.com/woehrl01/aws-auth-jwt
 
 go 1.27
 
+toolchain go1.27.4
+
 require (
 	github.com/aws/aws-sdk-go-v2 v1.48.2
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.5
