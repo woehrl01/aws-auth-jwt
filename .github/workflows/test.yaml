@@ -162,5 +162,8 @@ jobs:
       - name: Test
         run: dotnet test -c Release
 
+      - name: Test the netstandard2.0 build
+        run: dotnet test -c Release -p:LibraryTargetFramework=netstandard2.0
+
       - name: Pack
         run: dotnet pack -c Release -o "$RUNNER_TEMP/nupkg"

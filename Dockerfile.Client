@@ -1,5 +1,5 @@
 # Build stage
-FROM golang:1.27.4-alpine AS build
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 WORKDIR /app
 
 # download dependencies
@@ -9,7 +9,7 @@ RUN go mod download
 
 # build
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -a -ldflags="-w -s" -o aws_auth_jwt_client ./client
+RUN CGO_ENABLED=0 GOOS=linux go build -a -trimpath -ldflags="-w -s" -o aws_auth_jwt_client ./client
 
 # Download ca-certificates
 RUN apk add -U --no-cache ca-certificates

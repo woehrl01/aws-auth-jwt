@@ -1,16 +1,12 @@
-.PHONY: all server client jwks test e2e
+.PHONY: server client jwks format test deps e2e
 
 server:
 	@echo "Starting server..."
 	@docker-compose up server --build
 
-server_config:
-	@echo "Starting server with config..."
-	@docker-compose up server_config --build
-
 client:
 	@echo "Execute client..."
-	@go run client/main.go
+	@go run ./client --addr http://localhost:8081 --role my-api
 
 jwks:
 	@echo "Fetch JWKS..."

@@ -87,7 +87,7 @@ spec:
             - name: SHUTDOWN_DELAY
               value: {{ . | quote }}
           {{- end }}
-          {{- if .Values.opa.policyInline }}
+          {{- if or .Values.opa.policyInline .Values.opa.additionalFiles }}
             - name: OPA_POLICY_FOLDER
               value: /policy/
           {{- end }}

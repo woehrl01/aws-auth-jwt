@@ -3,14 +3,30 @@ kind: Pod
 metadata:
   name: "{{ include "aws-auth-jwt.fullname" . }}-test-connection"
   namespace: {{ .Release.Namespace }}
+  # not the selector labels, so the Service and the PodDisruptionBudget don't select this pod
   labels:
-    {{- include "aws-auth-jwt.labels" . | nindent 4 }}
+    helm.sh/chart: {{ include "aws-auth-jwt.chart" . }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/component: test
   annotations:
     "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
   containers:
     - name: wget
-      image: busybox
+      image: busybox:1.37
       command: ['wget']
       args: ['-qO-', 'http://{{ include "aws-auth-jwt.fullname" . }}:{{ .Values.service.port }}/healthz']
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
   restartPolicy: Never

@@ -2,6 +2,9 @@ name: Publish client SDKs
 
 # Each SDK is released on its own tag: sdks/js/vX.Y.Z publishes to npm, sdks/dotnet/vX.Y.Z to
 # NuGet. The PHP SDK needs no workflow: Packagist reads the repository's vX.Y.Z tags.
+#
+# Install, test and build run in jobs without id-token, so dependency or test code can't mint the
+# publishing token. The publish jobs only run the registry client on the built artifact.
 on:
   push:
     tags:
@@ -11,13 +14,11 @@ on:
 permissions: {}
 
 jobs:
-  npm:
+  npm-build:
     if: startsWith(github.ref_name, 'sdks/js/v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      # npm trusted publishing and provenance
-      id-token: write
     defaults:
       run:
         working-directory: sdks/js
@@ -35,32 +36,60 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: lts/*
-          registry-url: https://registry.npmjs.org
 
-      - name: Test and build
+      - name: Test, build and pack
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           bun install --frozen-lockfile
           bun run typecheck
           bun test
           bun run build
-
-      - name: Publish
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          npm install -g npm@latest
           # npm only packs a LICENSE from the package directory
           cp ../../LICENSE .
           npm version --no-git-tag-version "${TAG#sdks/js/v}"
-          npm publish --access public --provenance
+          mkdir -p "$RUNNER_TEMP/npm"
+          npm pack --pack-destination "$RUNNER_TEMP/npm"
 
-  nuget:
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  npm-publish:
+    needs: npm-build
+    runs-on: ubuntu-latest
+    permissions:
+      # npm trusted publishing and provenance
+      id-token: write
+
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: lts/*
+          registry-url: https://registry.npmjs.org
+
+      - name: Publish
+        run: |
+          # trusted publishing needs npm 11.5.1 or newer
+          npm install -g npm@11
+          npm publish "$RUNNER_TEMP"/npm/*.tgz --access public --provenance
+
+  nuget-build:
     if: startsWith(github.ref_name, 'sdks/dotnet/v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      # NuGet trusted publishing
-      id-token: write
     defaults:
       run:
         working-directory: sdks/dotnet
@@ -81,7 +110,35 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           dotnet test -c Release
+          dotnet test -c Release -p:LibraryTargetFramework=netstandard2.0
           dotnet pack -c Release -o "$RUNNER_TEMP/nupkg" -p:Version="${TAG#sdks/dotnet/v}"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-packages
+          path: ${{ runner.temp }}/nupkg/*
+          if-no-files-found: error
+          retention-days: 1
+
+  nuget-publish:
+    needs: nuget-build
+    runs-on: ubuntu-latest
+    permissions:
+      # NuGet trusted publishing
+      id-token: write
+
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nuget-packages
+          path: ${{ runner.temp }}/nupkg
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
 
       - name: Log in to NuGet
         id: nuget
