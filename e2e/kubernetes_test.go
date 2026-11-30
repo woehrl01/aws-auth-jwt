@@ -75,9 +75,14 @@ default precheck := false
 
 precheck if {
 	input.auth_method == "aws"
-	input.aws.account_id in {"` + accountID + `", "notset"}
+	aws_account_trusted
 	input.audience in {"generic", "my-api"}
 }
+
+aws_account_trusted if input.aws.account_id == "` + accountID + `"
+
+# floci's random access key ids mostly encode no account
+aws_account_trusted if not input.aws.account_id_known
 
 precheck if {
 	input.auth_method == "kubernetes"

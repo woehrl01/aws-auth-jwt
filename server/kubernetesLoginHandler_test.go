@@ -33,13 +33,17 @@ audiences := {"payments-api"}
 # with the unverified request
 default precheck := false
 
-# input.aws.account_id is decoded from the unverified access key id, "notset" for
-# old access keys
+# input.aws.account_id is decoded from the unverified access key id, which
+# doesn't contain it for old access keys
 precheck if {
 	input.auth_method == "aws"
-	input.aws.account_id in {"123456789012", "notset"}
+	aws_account_trusted
 	input.audience in audiences
 }
+
+aws_account_trusted if input.aws.account_id in {"123456789012"}
+
+aws_account_trusted if not input.aws.account_id_known
 
 precheck if {
 	input.auth_method == "kubernetes"
@@ -367,8 +371,12 @@ func TestAWSLoginPrecheck(t *testing.T) {
 		v := &capturingValidator{}
 		h := &loginHandler{keys: &staticKeyProvider{keys: newTestKeys(t)}, upstream: upstream, validator: v}
 		doLoginRequest(h, awsLoginBody(testKeyID123456789012, "payments-api"))
-		if aws, _ := v.precheckInput["aws"].(map[string]interface{}); aws["account_id"] != "123456789012" || v.precheckInput["auth_method"] != "aws" {
+		if aws, _ := v.precheckInput["aws"].(map[string]interface{}); aws["account_id"] != "123456789012" || aws["account_id_known"] != true || v.precheckInput["auth_method"] != "aws" {
 			t.Errorf("unexpected precheck input: %v", v.precheckInput)
+		}
+		doLoginRequest(h, awsLoginBody("AKIAIOSFODNN7EXAMPLE", "payments-api"))
+		if aws, _ := v.precheckInput["aws"].(map[string]interface{}); aws["account_id"] != "" || aws["account_id_known"] != false {
+			t.Errorf("unexpected precheck input for an old key: %v", v.precheckInput)
 		}
 		if _, ok := v.input["aws"]; ok {
 			t.Errorf("the unverified account must not be in the allow input: %v", v.input)

@@ -178,10 +178,15 @@ opa:
     #
     # precheck if {
     #     input.auth_method == "aws"
-    #     # decoded from the unverified access key id, "notset" for old access keys
-    #     input.aws.account_id in {"123456789012", "notset"}
+    #     aws_account_trusted
     #     input.audience == "my-api"
     # }
+    #
+    # # decoded from the unverified access key id
+    # aws_account_trusted if input.aws.account_id in {"123456789012"}
+    #
+    # # access keys created before 2019 don't contain the account
+    # aws_account_trusted if not input.aws.account_id_known
     #
     # allow if {
     #     input.auth_method == "aws"

@@ -241,7 +241,7 @@ The package name must be `awsauthjwt.authz`. Policies are compiled as Rego v1 (O
 - `audience`: the audience the token is issued for, i.e. the value its `aud` claim will have: the requested `audience`, otherwise the requested `role`, otherwise `generic`. **Write audience checks against `input.audience`**, not `input.requested.role`; a request that sets `audience` and `role` to different values is rejected before the policy runs.
 - `requested`: everything the client sent (`role`, `audience`, custom claims), unverified.
 - `sts`: the identity verified by STS (AWS logins only).
-- `aws`: `precheck` only, `account_id` decoded from the unverified access key id (or `"notset"`), see [Precheck](#precheck).
+- `aws`: `precheck` only. `account_id` is decoded from the unverified access key id (`""` if it contains none), and `account_id_known` says whether it could be decoded. See [Precheck](#precheck).
 - `kubernetes`: the verified service account (Kubernetes logins only), see [below](#policy-input-and-token).
 
 ### Output
@@ -284,15 +284,20 @@ claims["someclaim"] := input.requested.someclaim
 
 `precheck` is evaluated before the credential is verified, with the same input **except** the verified parts: there is no `input.sts`, and `input.kubernetes` only holds `issuer`, `namespace` and `service_account` **as claimed by the unverified token**. AWS logins get `input.aws.account_id` instead, decoded from the access key id of the signed request. It is a gate against useless work, not an authorization decision: base `allow` only on verified data.
 
-**AWS account in the precheck.** AWS encodes the account in access key ids (`AKIA…`, `ASIA…`) created since 2019, and the server decodes it without contacting AWS. For older keys and key ids without an account, `input.aws.account_id` is `"notset"`. List it if such keys must keep working, or leave it out to deny them. After STS has verified the request, the server checks that the decoded account (unless `notset`) is the account STS returned, and denies the login otherwise. Still check `input.sts.account_id` in `allow`: the precheck only filters, and a forged request can claim any account's key id. STS emulators with random key ids may produce key ids that decode to another account; those logins are denied.
+**AWS account in the precheck.** AWS encodes the account in access key ids (`AKIA…`, `ASIA…`) created since 2019, and the server decodes it without contacting AWS. For older keys and key ids without an account, `input.aws.account_id_known` is `false` and `account_id` is `""`. Allow `not input.aws.account_id_known` if such keys must keep working, or leave it out to deny them. After STS has verified the request, the server checks that a decoded account is the account STS returned, and denies the login otherwise. Still check `input.sts.account_id` in `allow`: the precheck only filters, and a forged request can claim any account's key id. STS emulators with random key ids may produce key ids that decode to another account; those logins are denied.
 
 ```rego
 # don't call STS for other accounts, or audiences nobody may get
 precheck if {
     input.auth_method == "aws"
-    input.aws.account_id in {"123456789012", "notset"}  # notset: old access keys
+    aws_account_trusted
     input.audience in {"payments-api", "orders-api"}
 }
+
+aws_account_trusted if input.aws.account_id in {"123456789012"}
+
+# access keys created before 2019 don't contain the account
+aws_account_trusted if not input.aws.account_id_known
 
 # only fetch the keys of trusted clusters
 precheck if {
