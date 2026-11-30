@@ -1,9 +1,15 @@
 package sdk
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 )
+
+// ErrCredentials wraps errors that occur while resolving the caller's AWS credentials,
+// before the server is contacted. Retrying these rarely helps: the AWS credential chain
+// already retries transient failures itself.
+var ErrCredentials = errors.New("aws-auth-jwt: no usable AWS credentials")
 
 // LoginError is returned when the server rejects a login (a non-2xx response).
 type LoginError struct {

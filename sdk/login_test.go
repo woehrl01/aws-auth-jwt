@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
 )
 
 func TestLoginRequest(t *testing.T) {
@@ -154,6 +156,24 @@ func TestLoginNoSecretsInError(t *testing.T) {
 	}
 	if msg := err.Error(); strings.Contains(msg, testSecretKey) || strings.Contains(msg, testSessionToken) {
 		t.Errorf("error leaks credentials: %s", msg)
+	}
+}
+
+func TestLoginCredentialsError(t *testing.T) {
+	srv := newFakeServer(t, issue(time.Now, time.Hour))
+	failing := aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+		return aws.Credentials{}, errors.New("no identity")
+	})
+	_, err := Login(context.Background(), srv.URL, WithCredentials(failing))
+	if !errors.Is(err, ErrCredentials) || !strings.Contains(err.Error(), "no identity") {
+		t.Errorf("want ErrCredentials wrapping the cause, got %v", err)
+	}
+	_, err = Login(context.Background(), srv.URL, WithAWSConfig(aws.Config{}))
+	if !errors.Is(err, ErrCredentials) {
+		t.Errorf("want ErrCredentials for a config without credentials, got %v", err)
+	}
+	if n := srv.logins.Load(); n != 0 {
+		t.Errorf("%d requests sent, want 0", n)
 	}
 }
 

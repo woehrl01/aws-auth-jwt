@@ -2,7 +2,6 @@ package sdk
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -111,7 +110,7 @@ func (s *settings) credentials(ctx context.Context) (aws.Credentials, error) {
 	}
 	creds, err := p.Retrieve(ctx)
 	if err != nil {
-		return aws.Credentials{}, fmt.Errorf("aws-auth-jwt: retrieve AWS credentials: %w", err)
+		return aws.Credentials{}, fmt.Errorf("%w: %w", ErrCredentials, err)
 	}
 	return creds, nil
 }
@@ -130,12 +129,12 @@ func (s *settings) credentialsProvider(ctx context.Context) (aws.CredentialsProv
 	default:
 		cfg, err := config.LoadDefaultConfig(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("aws-auth-jwt: load AWS config: %w", err)
+			return nil, fmt.Errorf("%w: load AWS config: %w", ErrCredentials, err)
 		}
 		s.provider = cfg.Credentials
 	}
 	if s.provider == nil {
-		return nil, errors.New("aws-auth-jwt: no AWS credentials provider configured")
+		return nil, fmt.Errorf("%w: no credentials provider configured", ErrCredentials)
 	}
 	return s.provider, nil
 }
