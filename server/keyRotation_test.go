@@ -1040,3 +1040,32 @@ func TestKubernetesKeyProviderRunWithLeaderElection(t *testing.T) {
 		t.Fatalf("unexpected jwks: %+v", jwks)
 	}
 }
+
+// A new leader must plan from the confirmed keys even if the informer's event handler
+// hasn't rebuilt the ring yet: the store is updated before handlers run.
+func TestAwaitFreshCacheRebuildsRing(t *testing.T) {
+	ctx := context.Background()
+	private, public, err := getPrivateKeysGenerated()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := newKeySecret(testRotationSettings.secretPrefix, time.Now(), time.Now(), testTokenTTL, private, public)
+	secret.Namespace = testNamespace
+	client := fake.NewSimpleClientset(secret)
+	p := newKubernetesKeyProvider(client, testRotationSettings, testTokenTTL) // informer not started
+
+	// the key is in the store, but no event handler ran
+	if err := p.factory.Core().V1().Secrets().Informer().GetIndexer().Add(secret); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(p.planningRing()); n != 0 {
+		t.Fatalf("precondition: ring has %d keys, want 0", n)
+	}
+
+	if !p.awaitFreshCache(ctx) {
+		t.Fatal("awaitFreshCache returned false")
+	}
+	if n := len(p.planningRing()); n != 1 {
+		t.Fatalf("ring has %d keys after the cache was confirmed, want 1", n)
+	}
+}

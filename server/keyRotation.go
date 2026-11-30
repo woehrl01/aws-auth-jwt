@@ -573,20 +573,8 @@ func (p *kubernetesKeyProvider) lead(ctx context.Context) {
 	isLeaderGauge.Set(1)
 	log.Infof("Instance %s is now managing signing keys", p.cfg.identity)
 
-	// The previous leader may have created or deleted keys right before it lost the
-	// lease. Plan only once the cache is confirmed to reflect them, otherwise a key it
-	// just created, but whose watch event has not arrived yet, would be created again.
-	for {
-		err := p.checkFreshness(ctx)
-		if err == nil {
-			break
-		}
-		log.Warnf("Waiting for the signing key cache to catch up before managing keys: %s", err)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(p.timings.retryPeriod):
-		}
+	if !p.awaitFreshCache(ctx) {
+		return
 	}
 
 	ticker := time.NewTicker(reconcileInterval)
@@ -816,4 +804,28 @@ func keyIDs(ring keyRing) string {
 		s += key.material.public.keyID + " (" + key.name + ", active at " + strconv.FormatInt(key.activeAt.Unix(), 10) + ")"
 	}
 	return s
+}
+
+// awaitFreshCache blocks until the informer cache is confirmed against the API server
+// and the key ring is rebuilt from it. It returns false if ctx ends first.
+//
+// The previous leader may have created or deleted keys right before it lost the lease.
+// Planning must only start once the cache is confirmed to reflect them, otherwise a key
+// it just created, but whose watch event has not arrived yet, would be created again.
+// The informer updates its store before the event handler (onChange) rebuilds the
+// ring, so a confirmed cache doesn't imply a current ring: rebuild it here.
+func (p *kubernetesKeyProvider) awaitFreshCache(ctx context.Context) bool {
+	for {
+		err := p.checkFreshness(ctx)
+		if err == nil {
+			p.rebuild()
+			return true
+		}
+		log.Warnf("Waiting for the signing key cache to catch up before managing keys: %s", err)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(p.timings.retryPeriod):
+		}
+	}
 }
