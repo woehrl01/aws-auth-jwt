@@ -2,7 +2,13 @@
 
 ## Upgrading to 1.1.0
 
-No changes are needed:
+Check your consumers for `azp`, and your policies for `client_id` and `jti` claims:
+
+- **`azp` is no longer issued.** It held the audience, which isn't what `azp` means (in OIDC, the party the token was issued to). Consumers that read or check `azp` must use `aud` instead.
+- **New claims `jti` and `client_id`** (equal to `sub`), and the header `"typ": "at+jwt"`, following [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068). Policies can no longer set `jti` or `client_id`: such a claim is skipped and a warning is logged. Consumers that require `"typ": "JWT"` must accept `at+jwt`; the SDKs and the libraries in [Consuming tokens](consuming-tokens.md#verifying) don't check `typ`.
+- **New: [Scopes](policies.md#scopes)** shows how a policy issues a standard `scope` claim.
+
+Apart from that, no changes are needed:
 
 - **Existing keys keep working.** This includes keys imported from versions before 1.0.0 (cert-manager secrets, key files) and the managed keys of 1.0.x. They keep their key id and keep signing with `RS256`, and the JWKS and discovery document are unchanged.
 - **New RSA keys have 3072 bits** instead of 2048. Consumers see no difference: the algorithm is still `RS256`. Managed keys switch to 3072 bits at the next rotation.

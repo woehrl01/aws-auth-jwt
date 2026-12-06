@@ -370,3 +370,55 @@ allow if {
 		t.Errorf("evaluation took %v", elapsed)
 	}
 }
+
+// The scopes example of docs/policies.md: the requested scopes intersected
+// with the scopes allowed for the identity and audience.
+func TestScopesPolicyExample(t *testing.T) {
+	v := NewAccessValidatorInternal(rego.Module("policy.rego", `package awsauthjwt.authz
+
+allow if input.sts.account_id == "123456789012"
+
+allowed_scopes := {
+    "arn:aws:iam::123456789012:role/role-name": {
+        "payments-api": {"payments.read", "payments.write"},
+    },
+}
+
+requested_scopes := {s | some s in split(input.requested.scope, " "); s != ""}
+
+granted_scopes := allowed_scopes[input.sts.arn][input.audience] & requested_scopes
+
+claims["scope"] := concat(" ", sort(granted_scopes)) if {
+    input.auth_method == "aws"
+    count(granted_scopes) > 0
+}
+`))
+	// the upstream reports assumed role sessions as their canonical role ARN
+	id := awsIdentity(&UpstreamResponseSuccess{
+		RoleArn:   "arn:aws:iam::123456789012:role/role-name",
+		AccountId: "123456789012",
+		UserId:    "AROAEXAMPLE",
+	})
+	cases := []struct {
+		name, audience string
+		request        map[string]interface{}
+		want           interface{}
+	}{
+		{"allowed subset", "payments-api", map[string]interface{}{"scope": "payments.write admin payments.read"}, "payments.read payments.write"},
+		{"nothing allowed requested", "payments-api", map[string]interface{}{"scope": "admin"}, nil},
+		{"no scope requested", "payments-api", map[string]interface{}{}, nil},
+		{"other audience", "orders-api", map[string]interface{}{"scope": "payments.read"}, nil},
+		{"scope not a string", "payments-api", map[string]interface{}{"scope": 1}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := v.HasAccess(tc.request, tc.audience, id)
+			if !result.Allowed {
+				t.Fatalf("login denied")
+			}
+			if got := result.AdditionalClaims["scope"]; got != tc.want {
+				t.Errorf("scope = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}

@@ -38,7 +38,7 @@ The package name must be `awsauthjwt.authz`. Logins are **denied by default**: w
 
 - `precheck` (boolean, optional): whether the login may proceed to verification, see [Precheck](#precheck).
 - `allow` (boolean): whether a token is issued. If `false`, undefined or not a boolean, the request is denied.
-- `claims` (object, optional): additional claims added to the token. If undefined, no claims are added. Built-in claims (`sub`, `iss`, `aud`, `account_id`, `kubernetes`, …) can't be overridden: a policy claim with the same name is skipped and a warning is logged.
+- `claims` (object, optional): additional claims added to the token. If undefined, no claims are added. Built-in claims (`sub`, `client_id`, `iss`, `aud`, `jti`, `account_id`, `kubernetes`, …) can't be overridden: a policy claim with the same name is skipped and a warning is logged.
 
 Claims whose value comes from `input.requested` ("pass-through" claims) are chosen by the caller. Consumers must not use them for authorization decisions unless the policy restricts the allowed values (see [Consuming tokens](consuming-tokens.md#pass-through-claims)).
 
@@ -70,6 +70,31 @@ claims["customerid"] := 1234 if {
 # Pass through a claim from the request: the caller chooses its value
 claims["someclaim"] := input.requested.someclaim
 ```
+
+## Scopes
+
+Use `aud` for *which* API a token is for, and a `scope` claim for *what* the caller may do there. `scope` is a space-separated string ([RFC 9068](https://www.rfc-editor.org/rfc/rfc9068#section-2.2.3)), which API gateways and frameworks such as Envoy, Spring Security and ASP.NET Core understand without custom code. The server doesn't set it; the policy does.
+
+To issue the scopes the caller asks for, but only those it is allowed, intersect the requested scopes with an allowlist per identity and audience:
+
+```rego
+allowed_scopes := {
+    "arn:aws:iam::123456789012:role/payments-service": {
+        "payments-api": {"payments.read", "payments.write"},
+    },
+}
+
+requested_scopes := {s | some s in split(input.requested.scope, " "); s != ""}
+
+granted_scopes := allowed_scopes[input.sts.arn][input.audience] & requested_scopes
+
+claims["scope"] := concat(" ", sort(granted_scopes)) if {
+    input.auth_method == "aws"
+    count(granted_scopes) > 0
+}
+```
+
+The client sends `"scope": "payments.read"` in the login request. `input.requested.scope` is chosen by the caller, but the intersection with `allowed_scopes` makes the issued value safe to authorize on. Consumers then check `aud` and the scope they need. For Kubernetes logins, key the allowlist by `input.kubernetes.issuer`, `namespace` and `service_account` instead.
 
 ## Precheck
 
