@@ -1,6 +1,6 @@
 # Signing keys and key rotation
 
-Tokens are signed with RS256. The server has two ways of getting its signing keys:
+Tokens are signed with the algorithm of the signing key: `RS256` for RSA keys (the default, 3072 bits for generated keys) or `ES256` for ECDSA P-256 keys. The server has two ways of getting its signing keys:
 
 | Mode | Enabled by | Keys | For |
 | --- | --- | --- | --- |
@@ -48,6 +48,18 @@ Because a ready pod may serve a JWKS that lags by up to `prePublish / 2`, consum
 The chart creates the required permissions (`rbac.create`): `secrets` get/list/watch/create/update/delete, `leases` create, and get/update on the Lease `<fullname>-key-rotation` only. Kubernetes RBAC can't restrict access by label, so the secret permissions cover **every** secret in the namespace. **Install the chart into a dedicated namespace** that holds nothing else. With `serviceAccount.create=false`, `serviceAccount.name` must be set; the chart refuses to bind the Role to the namespace's `default` ServiceAccount.
 
 Key secrets are not removed by `helm uninstall`; delete them via the label above if needed.
+
+### Changing the signing algorithm
+
+`SIGNING_ALGORITHM` (chart: `jwt.signingAlgorithm`, `RS256` or `ES256`) only decides the type of **newly generated** keys. The algorithm of every key follows from its type, so existing keys keep signing as before. After a change, the next rotation creates a key of the new type. Like every new key it is pre-published for `prePublish` before it signs, and the old key stays published until its tokens have expired. The JWKS holds keys of both types in between.
+
+1. **Make sure every consumer accepts the new algorithm** before the new key becomes active (see [Verifying](consuming-tokens.md#verifying)). A consumer that only accepts `RS256` rejects every token from then on.
+2. **Upgrade every replica** to a version that supports the algorithm (1.1.0 or later for `ES256`) and finish the rollout first.
+3. **Change the setting.**
+
+Don't roll back to 1.0.x once an `ES256` key exists: 1.0.x can't read it, ignores it with a warning and keeps signing with the RSA key, and as soon as that key is retired and deleted its tokens no longer verify. Switching the setting back to `RS256` is safe.
+
+With static keys, the algorithm follows the key files and `SIGNING_ALGORITHM` only applies to keys generated at startup.
 
 ### Importing an existing key
 

@@ -32,7 +32,7 @@
 
 Your workloads on AWS already have an identity: the IAM role of the EC2 instance, the EKS pod (IRSA / Pod Identity), the Lambda function, or the ECS task. **AWS Auth JWT lets every service you run trust that identity**, including services that aren't AWS APIs at all, instead of minting long-lived API keys, rotating them by hand, or running a full HashiCorp Vault deployment just for its AWS auth method.
 
-A workload proves who it is using its existing AWS credentials (or, in any Kubernetes cluster, its service account) and gets back a short-lived, RS256-signed JWT. Anything that can validate a JWT against a JWKS endpoint can then authorize it: API gateways, service meshes, OPA, Envoy, NGINX, and nearly every web framework.
+A workload proves who it is using its existing AWS credentials (or, in any Kubernetes cluster, its service account) and gets back a short-lived, signed JWT (RS256 by default, ES256 optional). Anything that can validate a JWT against a JWKS endpoint can then authorize it: API gateways, service meshes, OPA, Envoy, NGINX, and nearly every web framework.
 
 ### ✨ Highlights
 
@@ -41,7 +41,7 @@ A workload proves who it is using its existing AWS credentials (or, in any Kuber
 | 🪪  | **Zero secrets.** Workloads authenticate with the IAM credentials they already have, verified by AWS STS itself, so there is nothing to distribute or rotate. See [AWS identities](docs/aws.md). |
 | 🌐  | **Kubernetes workloads too, across clusters.** Pods of any cluster (EKS, GKE, AKS, on-prem, kind) exchange an audience-bound service account token for the same kind of JWT, verified offline. See [Kubernetes workloads](docs/kubernetes.md). |
 | 📜  | **Policy as code.** [Open Policy Agent](https://www.openpolicyagent.org/) policies decide *who* may get a token and *which claims* it carries. Deny by default. See [Policies](docs/policies.md). |
-| 🔏  | **Standard JWTs + JWKS.** RS256 tokens, a `/.well-known/jwks.json` endpoint and OIDC discovery let any consumer verify them offline. See [Consuming tokens](docs/consuming-tokens.md). |
+| 🔏  | **Standard JWTs + JWKS.** RS256 (or ES256) tokens, a `/.well-known/jwks.json` endpoint and OIDC discovery let any consumer verify them offline. See [Consuming tokens](docs/consuming-tokens.md). |
 | 🧩  | **Client SDKs.** First-party clients for [Go, JavaScript/TypeScript, PHP and .NET](docs/clients.md) with cached, self-refreshing tokens, plus a CLI. |
 | ☸️  | **Kubernetes native.** A Helm chart, [automatic key rotation](docs/key-rotation.md) with zero downtime, Prometheus metrics and health probes. See [Deployment](docs/deployment.md). |
 | 🛡️  | **Secure defaults.** Deny-by-default policies, a startup check against allow-all policies, audience binding, optional replay protection and a non-root, read-only `scratch` container. See [Security](docs/security.md). |

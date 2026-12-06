@@ -45,6 +45,7 @@ The most important values; [`values.yaml`](../chart/values.yaml) documents all o
 | --- | --- | --- |
 | `jwt.issuer` | `aws-auth-jwt` | `ISSUER`. Use the https URL the server is reachable at to enable [OIDC discovery](consuming-tokens.md#oidc-discovery). |
 | `jwt.iamServerId` | `""` | `IAM_SERVER_ID`, see [Replay protection](aws.md#replay-protection-with-an-iam-server-id). |
+| `jwt.signingAlgorithm` | `RS256` | `SIGNING_ALGORITHM`: `RS256` or `ES256` for newly generated keys, see [Changing the signing algorithm](key-rotation.md#changing-the-signing-algorithm). |
 | `jwt.tokenExpirationDuration` | `1h` | `TOKEN_EXPIRATION_DURATION`, see [Token lifetime](#token-lifetime). |
 | `jwt.tokenExpirationHours` | unset | `TOKEN_EXPIRATION_HOURS` (deprecated). |
 | `jwt.privateKeyFile`, `jwt.publicKeyFile` | `""` | `PRIVATE_KEY_FILE` / `PUBLIC_KEY_FILE`. Deprecated: only used with `keyRotation.enabled=false`, or to derive the import of a [migrated key](upgrading.md#migrating-from-a-mounted-secret-eg-cert-manager). |

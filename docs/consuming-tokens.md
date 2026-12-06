@@ -1,10 +1,10 @@
 # Consuming tokens
 
-Services that receive tokens verify them offline against the server's public keys. Nothing has to be called per request, and any library that verifies RS256 JWTs against a JWKS works.
+Services that receive tokens verify them offline against the server's public keys. Nothing has to be called per request, and any library that verifies JWTs against a JWKS works.
 
 ## Claims
 
-Both login methods issue the same kind of token. The header carries `alg: RS256` and the `kid` of the signing key.
+Both login methods issue the same kind of token. The header carries the `alg` and the `kid` of the signing key. The algorithm is `RS256` by default, or `ES256` if the server is configured for it (see [Changing the signing algorithm](key-rotation.md#changing-the-signing-algorithm)).
 
 | Claim | Value |
 | --- | --- |
@@ -53,19 +53,20 @@ A policy can copy values from the login request into the token, e.g. `claims["so
 
 Check:
 
-- the **signature**, against the key in the JWKS with the token's `kid`, and only accept `RS256`,
+- the **signature**, against the key in the JWKS with the token's `kid`. Accept the token's `alg` only if it equals that key's `alg` and is on your allowlist. Allow `RS256` and `ES256`, so that changing the server's algorithm needs no change on your side. Never accept `none` or an HMAC algorithm such as `HS256`,
 - **`iss`**, equal to the server's `ISSUER`,
 - **`aud`**, equal to your service's audience. Without this check, a token issued for any other service is accepted too,
 - **`exp`** and **`nbf`**, with a small clock skew allowance.
 
 Then authorize on `sub`, `account_id`, `kubernetes.*` or the policy's claims. Login methods share one issuer, so if a service only expects one of them, tell them apart by the presence of `account_id` or `kubernetes`.
 
-The JWKS is standard RFC 7517 (`kty`, `kid`, `alg`, `use`, `n`, `e`). `x5c` is only present for keys imported from a certificate, so libraries such as go-jose, go-oidc, `jose` (JavaScript), firebase/php-jwt and Microsoft.IdentityModel can parse it.
+The JWKS is standard RFC 7517 (`kty`, `kid`, `alg`, `use`, plus `n`, `e` for RSA or `crv`, `x`, `y` for EC keys). `x5c` is only present for keys imported from a certificate, so libraries such as go-jose, go-oidc, `jose` (JavaScript), firebase/php-jwt and Microsoft.IdentityModel can parse it.
 
 ```go
 // Go, with github.com/coreos/go-oidc/v3 (needs an https ISSUER for discovery)
 provider, err := oidc.NewProvider(ctx, "https://auth.example.com")
-verifier := provider.Verifier(&oidc.Config{ClientID: "my-api"}) // checks aud
+// checks aud; the accepted algorithms come from the discovery document
+verifier := provider.Verifier(&oidc.Config{ClientID: "my-api"})
 token, err := verifier.Verify(ctx, rawJWT)
 ```
 
@@ -92,6 +93,8 @@ If `ISSUER` is an https URL without query or fragment (e.g. `https://auth.exampl
   "id_token_signing_alg_values_supported": ["RS256"]
 }
 ```
+
+With `SIGNING_ALGORITHM=ES256`, `id_token_signing_alg_values_supported` is `["ES256", "RS256"]`: RSA keys imported or created before the switch can still be signing.
 
 It is for consumers that only take an issuer URL, such as AWS IAM OIDC providers, GCP workload identity federation, Azure federated credentials, Kubernetes structured authentication and Vault JWT auth, and for libraries like go-oidc. There are no OAuth2 endpoints. For any other `ISSUER`, the path answers `404`.
 

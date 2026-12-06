@@ -9,6 +9,7 @@ The server is configured with environment variables only. The [Helm chart](deplo
 | `ISSUER`                        | `aws-auth-jwt` | Value of the `iss` claim. Set it to the https URL the server is reachable at to enable [OIDC discovery](consuming-tokens.md#oidc-discovery). |
 | `PRIVATE_KEY_FILE`              | *(generated)*  | Path to the PEM private key used to sign tokens. See [Key files](#key-files). |
 | `PUBLIC_KEY_FILE`               | *(generated)*  | Path to the matching PEM public key or certificate, published via the JWKS. See [Key files](#key-files). |
+| `SIGNING_ALGORITHM`             | `RS256`        | Algorithm of newly generated signing keys: `RS256` (RSA-3072) or `ES256` (ECDSA P-256). Existing and imported keys keep the algorithm of their key type. See [Changing the signing algorithm](key-rotation.md#changing-the-signing-algorithm). |
 | `TOKEN_EXPIRATION_DURATION`     | `1h`           | Token lifetime as a Go duration (e.g. `15m`, `1h`, `12h`). |
 | `TOKEN_EXPIRATION_HOURS`        | -              | Legacy: token lifetime in hours. Ignored when `TOKEN_EXPIRATION_DURATION` is set. |
 | `OPA_POLICY_FOLDER`             | -              | Folder with the [policy](policies.md) files. Only its top level is loaded. If unset, the built-in policy denies every login. |
@@ -49,6 +50,7 @@ The server exits at startup instead of running with a configuration it can't hon
 
 - **Durations.** All duration variables use Go duration syntax (`90s`, `15m`, `1h30m`). A value that can't be parsed stops the server. This applies to `SHUTDOWN_DELAY`, `KUBERNETES_AUTH_MAX_TOKEN_TTL` and the `KEY_ROTATION_*` durations even if the feature they belong to is disabled.
 - **Token lifetime.** `TOKEN_EXPIRATION_DURATION` (or `TOKEN_EXPIRATION_HOURS`) must be positive.
+- **`SIGNING_ALGORITHM`** must be `RS256` or `ES256` (exact spelling).
 - **`SHUTDOWN_DELAY`** must be `>= 0`.
 - **`METRICS_PORT`** must be a port number other than 8081.
 - **Kubernetes login** (only if enabled): `KUBERNETES_AUTH_MAX_TOKEN_TTL` must be `> 0`. `KUBERNETES_AUTH_AUDIENCE` must not be empty, must not contain `://` and must not be a default API server audience (`https://kubernetes.default.svc`, `https://kubernetes.default.svc.cluster.local`, `kubernetes`, `api`). `KUBERNETES_AUTH_CA_FILE`, if set, must be readable and contain at least one certificate.
@@ -60,10 +62,10 @@ The server exits at startup instead of running with a configuration it can't hon
 
 Without key rotation, the server signs with one static key pair:
 
-- If **both** `PRIVATE_KEY_FILE` and `PUBLIC_KEY_FILE` are set, the pair is read from these files. If a file can't be read, isn't a PEM RSA key, or the keys don't belong together, the server exits. A generated key is never used as a fallback.
-- If **either** of them is unset, a fresh 2048-bit RSA key pair is generated at every start, and a variable that is set is ignored with a warning. This is meant for trying things out: every restart invalidates all issued tokens, and every replica has its own key (see [Static keys](key-rotation.md#static-keys)).
+- If **both** `PRIVATE_KEY_FILE` and `PUBLIC_KEY_FILE` are set, the pair is read from these files. If a file can't be read, isn't a PEM RSA or ECDSA P-256 key, or the keys don't belong together, the server exits. A generated key is never used as a fallback.
+- If **either** of them is unset, a fresh key pair of `SIGNING_ALGORITHM` (RSA-3072 or P-256) is generated at every start, and a variable that is set is ignored with a warning. This is meant for trying things out: every restart invalidates all issued tokens, and every replica has its own key (see [Static keys](key-rotation.md#static-keys)).
 
-`PUBLIC_KEY_FILE` may hold a bare `PUBLIC KEY` or an X.509 certificate chain whose first certificate holds the key (e.g. a cert-manager `tls.crt`); a chain is published as `x5c` in the JWKS. The key id (`kid`) is derived from the public key file's content.
+`PUBLIC_KEY_FILE` may hold a bare `PUBLIC KEY` or an X.509 certificate chain whose first certificate holds the key (e.g. a cert-manager `tls.crt`); a chain is published as `x5c` in the JWKS. The key id (`kid`) is derived from the public key file's content. The algorithm follows the key: RSA keys sign with `RS256`, P-256 keys with `ES256`; `SIGNING_ALGORITHM` doesn't apply to key files. RSA keys below 3072 bits keep working but log a warning at startup: NIST deprecates them after 2030.
 
 ## Network
 

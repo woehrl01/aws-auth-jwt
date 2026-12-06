@@ -1,5 +1,14 @@
 # Upgrading
 
+## Upgrading to 1.1.0
+
+No changes are needed:
+
+- **Existing keys keep working.** This includes keys imported from versions before 1.0.0 (cert-manager secrets, key files) and the managed keys of 1.0.x. They keep their key id and keep signing with `RS256`, and the JWKS and discovery document are unchanged.
+- **New RSA keys have 3072 bits** instead of 2048. Consumers see no difference: the algorithm is still `RS256`. Managed keys switch to 3072 bits at the next rotation.
+- **Static or imported RSA keys below 3072 bits log a warning** at startup. They keep working. Replace them before 2030, when NIST deprecates them.
+- **New: `SIGNING_ALGORITHM`** (chart: `jwt.signingAlgorithm`) can switch newly generated keys to `ES256`. Read [Changing the signing algorithm](key-rotation.md#changing-the-signing-algorithm) before you use it: finish this upgrade first, and update your consumers if they only accept `RS256`.
+
 ## Upgrading to 1.0.0
 
 This release contains breaking changes:
