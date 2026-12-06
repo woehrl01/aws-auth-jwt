@@ -422,3 +422,37 @@ claims["scope"] := concat(" ", sort(granted_scopes)) if {
 		})
 	}
 }
+
+// The role pattern example of docs/policies.md.
+func TestRolePatternPolicyExample(t *testing.T) {
+	v := NewAccessValidatorInternal(rego.Module("policy.rego", `package awsauthjwt.authz
+
+allow if {
+    input.auth_method == "aws"
+    regex.match(`+"`^arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_[0-9a-f]{16}$`"+`, input.sts.arn)
+    input.audience == "admin-api"
+}
+`))
+	cases := []struct {
+		arn, account string
+		want         bool
+	}{
+		{"arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b", "123456789012", true},
+		{"arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_ffffffffffffffff", "123456789012", true},
+		{"arn:aws:iam::123456789012:role/AWSReservedSSO_ReadOnlyAccess_1a2b3c4d5e6f7a8b", "123456789012", false},
+		{"arn:aws:iam::123456789012:role/NotAWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b", "123456789012", false},
+		{"arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b-x", "123456789012", false},
+		{"arn:aws:iam::999999999999:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b", "999999999999", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.arn, func(t *testing.T) {
+			id := awsIdentity(&UpstreamResponseSuccess{RoleArn: tc.arn, AccountId: tc.account, UserId: "AROAEXAMPLE"})
+			if got := v.HasAccess(map[string]interface{}{}, "admin-api", id).Allowed; got != tc.want {
+				t.Errorf("allowed = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if got := v.permissiveFor([]string{"aws"}); len(got) != 0 {
+		t.Errorf("example is flagged as permissive: %v", got)
+	}
+}

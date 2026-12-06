@@ -71,6 +71,24 @@ claims["customerid"] := 1234 if {
 claims["someclaim"] := input.requested.someclaim
 ```
 
+## Matching roles by pattern
+
+Some roles have generated names. AWS IAM Identity Center (SSO) creates a role per permission set and account, named `AWSReservedSSO_<permission set>_<random suffix>`. The suffix differs per account and changes when the permission set is provisioned again. Match such roles with `regex.match` instead of a fixed ARN:
+
+```rego
+# SSO users with the permission set "AdministratorAccess" in our account
+allow if {
+    input.auth_method == "aws"
+    regex.match(`^arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_[0-9a-f]{16}$`, input.sts.arn)
+    input.audience == "admin-api"
+}
+```
+
+- `input.sts.arn` is the [canonical ARN](aws.md#the-verified-identity). An SSO session `arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b/jane@example.com` arrives as `arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b`, without the `aws-reserved/sso.amazonaws.com/` path and without the session name, so the pattern needs neither.
+- **Anchor the pattern** with `^` and `$`. Without them, it also matches a role named `NotAWSReservedSSO_AdministratorAccess_…`.
+- **Pin the account** in the pattern, or check `input.sts.account_id` in the same rule. The [allow-all check](#the-allow-all-check) only tries the literal strings of the policy, not strings matching its patterns, so it can't detect a pattern that matches roles in any account.
+- The SSO user (the session name) isn't available to the policy, so all users of the permission set get the same decision. Consumers see the session in the `display_name` claim.
+
 ## Scopes
 
 Use `aud` for *which* API a token is for, and a `scope` claim for *what* the caller may do there. `scope` is a space-separated string ([RFC 9068](https://www.rfc-editor.org/rfc/rfc9068#section-2.2.3)), which API gateways and frameworks such as Envoy, Spring Security and ASP.NET Core understand without custom code. The server doesn't set it; the policy does.
