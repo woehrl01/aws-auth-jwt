@@ -71,7 +71,7 @@ func parseIssuedToken(t *testing.T, w *httptest.ResponseRecorder, keys *keyMater
 	claims := jwt.MapClaims{}
 	token, err := jwt.ParseWithClaims(resp.Auth.ClientToken, claims, func(token *jwt.Token) (interface{}, error) {
 		return keys.public.key, nil
-	}, jwt.WithValidMethods([]string{"RS256"}))
+	}, jwt.WithValidMethods([]string{keys.public.algorithm}))
 	if err != nil {
 		t.Fatalf("issued token is invalid: %v", err)
 	}
@@ -289,6 +289,32 @@ func TestLoginHandlerSigningFailure(t *testing.T) {
 	w := doLoginRequest(h, `{}`)
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("Unexpected status code: %d", w.Code)
+	}
+}
+
+// Tokens are signed with the algorithm of the signing key, here ES256.
+func TestLoginHandlerSignsWithKeyAlgorithm(t *testing.T) {
+	captureLogs(t)
+	private, public, err := generateKeyPair(algES256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := getKeyMaterialFromKeys(private, public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &loginHandler{
+		upstream:  &mockUpstream{response: testUpstreamSuccess},
+		validator: &mockValidator{},
+		keys:      &staticKeyProvider{keys: keys},
+	}
+	w := doLoginRequest(h, `{}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	token, _ := parseIssuedToken(t, w, keys)
+	if token.Header["alg"] != "ES256" || token.Header["kid"] != keys.public.keyID {
+		t.Errorf("header = %v, want alg ES256 and kid %s", token.Header, keys.public.keyID)
 	}
 }
 

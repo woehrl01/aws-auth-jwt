@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -164,5 +165,39 @@ func TestCertificateChainRejectsMalformedCertificate(t *testing.T) {
 	}
 	if _, err := getKeyMaterialFromKeys(keyPEM, broken); err == nil {
 		t.Fatal("expected a chain with a malformed certificate to be rejected")
+	}
+}
+
+type fixedKeys []*keyMaterialPublic
+
+func (k fixedKeys) signingKey() (*keyMaterialPrivate, error) { return nil, nil }
+func (k fixedKeys) verificationKeys() []*keyMaterialPublic   { return k }
+
+// During an algorithm switch the JWKS holds keys of both types.
+func TestWellKnownHandlerMixedKeyTypes(t *testing.T) {
+	var keys fixedKeys
+	for _, alg := range []string{algRS256, algES256} {
+		private, public, err := generateKeyPair(alg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := getKeyMaterialFromKeys(private, public)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, &m.public)
+	}
+	set := serveJWKS(t, keys)
+	if len(set.Keys) != 2 {
+		t.Fatalf("expected 2 keys, got %d", len(set.Keys))
+	}
+	for i, want := range []string{algRS256, algES256} {
+		key := set.Keys[i]
+		if !key.Valid() || key.Algorithm != want || key.Use != "sig" || key.KeyID != keys[i].keyID {
+			t.Errorf("key %d: alg %q use %q kid %q valid %v", i, key.Algorithm, key.Use, key.KeyID, key.Valid())
+		}
+	}
+	if _, ok := set.Keys[1].Key.(*ecdsa.PublicKey); !ok {
+		t.Errorf("ES256 key has type %T, want *ecdsa.PublicKey", set.Keys[1].Key)
 	}
 }

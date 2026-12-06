@@ -18,7 +18,8 @@ type discoveryHandler struct {
 	document []byte
 }
 
-func newDiscoveryHandler(issuer string) *discoveryHandler {
+// algorithms is the list for id_token_signing_alg_values_supported, see advertisedAlgorithms.
+func newDiscoveryHandler(issuer string, algorithms []string) *discoveryHandler {
 	if !isDiscoverableIssuer(issuer) {
 		return &discoveryHandler{}
 	}
@@ -29,12 +30,22 @@ func newDiscoveryHandler(issuer string) *discoveryHandler {
 		"jwks_uri":                              strings.TrimRight(issuer, "/") + "/.well-known/jwks.json",
 		"response_types_supported":              []string{"id_token"},
 		"subject_types_supported":               []string{"public"},
-		"id_token_signing_alg_values_supported": []string{"RS256"},
+		"id_token_signing_alg_values_supported": algorithms,
 	})
 	if err != nil {
 		panic(err)
 	}
 	return &discoveryHandler{document: document}
+}
+
+// advertisedAlgorithms returns the algorithms tokens may be signed with: the
+// configured one, plus RS256 because imported and static RSA keys keep signing
+// with it until they are replaced.
+func advertisedAlgorithms(configured string) []string {
+	if configured == algRS256 {
+		return []string{algRS256}
+	}
+	return []string{configured, algRS256}
 }
 
 // isDiscoverableIssuer reports whether issuer is a valid OpenID Connect issuer

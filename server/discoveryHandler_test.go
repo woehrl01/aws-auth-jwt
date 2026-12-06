@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 )
 
@@ -19,7 +20,7 @@ func TestDiscoveryHandler(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.issuer, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			newDiscoveryHandler(tt.issuer).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
+			newDiscoveryHandler(tt.issuer, advertisedAlgorithms("RS256")).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
 			if w.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200", w.Code)
 			}
@@ -61,7 +62,7 @@ func TestDiscoveryHandlerNotFound(t *testing.T) {
 	} {
 		t.Run(issuer, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			newDiscoveryHandler(issuer).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
+			newDiscoveryHandler(issuer, advertisedAlgorithms("RS256")).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
 			if w.Code != http.StatusNotFound {
 				t.Errorf("status = %d, want 404", w.Code)
 			}
@@ -69,8 +70,18 @@ func TestDiscoveryHandlerNotFound(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	newDiscoveryHandler("https://auth.example.com").ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/.well-known/openid-configuration", nil))
+	newDiscoveryHandler("https://auth.example.com", advertisedAlgorithms("RS256")).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/.well-known/openid-configuration", nil))
 	if w.Code != http.StatusNotFound {
 		t.Errorf("POST status = %d, want 404", w.Code)
+	}
+}
+
+func TestAdvertisedAlgorithms(t *testing.T) {
+	if got := advertisedAlgorithms("RS256"); !slices.Equal(got, []string{"RS256"}) {
+		t.Errorf("RS256: got %v", got)
+	}
+	// imported and static RSA keys can still sign after switching to ES256
+	if got := advertisedAlgorithms("ES256"); !slices.Equal(got, []string{"ES256", "RS256"}) {
+		t.Errorf("ES256: got %v", got)
 	}
 }
