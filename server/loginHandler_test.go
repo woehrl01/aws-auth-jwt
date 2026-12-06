@@ -38,7 +38,7 @@ var testUpstreamSuccess = UpstreamResponse{
 
 func newTestKeys(t *testing.T) *keyMaterial {
 	t.Helper()
-	private, public, err := getPrivateKeysGenerated()
+	private, public, err := generateKeyPair(algRS256)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -17,6 +17,9 @@ type Settings struct {
 	publicKeyFile           string
 	issuer                  string
 	tokenExpirationDuration time.Duration
+	// signingAlgorithm is the algorithm of newly generated signing keys (RS256 or
+	// ES256). Existing keys keep the algorithm of their key type.
+	signingAlgorithm string
 	// iamServerID, if set, must be sent by clients as signed X-Vault-AWS-IAM-Server-ID
 	// header, binding the signed STS request to this server.
 	iamServerID string
@@ -69,6 +72,8 @@ type keyRotationSettings struct {
 	// configured (PRIVATE_KEY_FILE / PUBLIC_KEY_FILE of the former setup).
 	importPrivateKeyFile string
 	importPublicKeyFile  string
+	// algorithm of newly generated keys, see Settings.signingAlgorithm. Empty means RS256.
+	algorithm string
 }
 
 var settings Settings
@@ -129,6 +134,11 @@ func initSettings() {
 		settings.tokenExpirationDuration = tokenExpiration
 	}
 
+	settings.signingAlgorithm, err = parseSigningAlgorithm(os.Getenv("SIGNING_ALGORITHM"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	settings.iamServerID = os.Getenv("IAM_SERVER_ID")
 	settings.allowPermissivePolicy = os.Getenv("ALLOW_PERMISSIVE_POLICY") == "true"
 	settings.kubernetesAuth = kubernetesAuthSettings{
@@ -158,6 +168,7 @@ func initSettings() {
 
 	settings.keyRotation.importPrivateKeyFile = settings.privateKeyFile
 	settings.keyRotation.importPublicKeyFile = settings.publicKeyFile
+	settings.keyRotation.algorithm = settings.signingAlgorithm
 	initKeyRotationSettings(&settings.keyRotation)
 }
 
@@ -281,5 +292,17 @@ func (s *Settings) getLogLevel() log.Level {
 		return log.PanicLevel
 	default:
 		return log.InfoLevel
+	}
+}
+
+// parseSigningAlgorithm validates SIGNING_ALGORITHM; empty means RS256.
+func parseSigningAlgorithm(v string) (string, error) {
+	switch v {
+	case "":
+		return algRS256, nil
+	case algRS256, algES256:
+		return v, nil
+	default:
+		return "", fmt.Errorf("SIGNING_ALGORITHM must be RS256 or ES256, got %q", v)
 	}
 }

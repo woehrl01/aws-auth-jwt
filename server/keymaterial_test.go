@@ -175,3 +175,34 @@ func TestWarnIfWeakKey(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateKeyPair(t *testing.T) {
+	for _, tt := range []struct {
+		algorithm, want string
+		rsaBits         int
+	}{
+		{algRS256, algRS256, 3072},
+		{"", algRS256, 3072},
+		{algES256, algES256, 0},
+	} {
+		t.Run(tt.algorithm, func(t *testing.T) {
+			private, public, err := generateKeyPair(tt.algorithm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := getKeyMaterialFromKeys(private, public)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.public.algorithm != tt.want {
+				t.Errorf("algorithm = %q, want %q", m.public.algorithm, tt.want)
+			}
+			if k, ok := m.public.key.(*rsa.PublicKey); ok && k.N.BitLen() != tt.rsaBits {
+				t.Errorf("RSA key has %d bits, want %d", k.N.BitLen(), tt.rsaBits)
+			}
+		})
+	}
+	if _, _, err := generateKeyPair("PS256"); err == nil {
+		t.Error("expected an error for an unsupported algorithm")
+	}
+}

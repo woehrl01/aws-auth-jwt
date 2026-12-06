@@ -79,7 +79,7 @@ func serveJWKS(t *testing.T, keys keyProvider) jose.JSONWebKeySet {
 }
 
 func TestWellKnownHandlerJWKSIsValid(t *testing.T) {
-	generatedPrivate, generatedPublic, err := getPrivateKeysGenerated()
+	generatedPrivate, generatedPublic, err := generateKeyPair(algRS256)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestWellKnownHandlerJWKSIsValid(t *testing.T) {
 }
 
 func TestWellKnownHandlerOmitsX5cForPublicKey(t *testing.T) {
-	private, public, err := getPrivateKeysGenerated()
+	private, public, err := generateKeyPair(algRS256)
 	if err != nil {
 		t.Fatal(err)
 	}

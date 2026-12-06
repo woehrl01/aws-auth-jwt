@@ -17,7 +17,8 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const rsaKeySize = 2048
+// rsaKeySize is the size of newly generated RSA keys.
+const rsaKeySize = 3072
 
 // Signing algorithms. The algorithm of a key is derived from its type, so keys
 // stored by earlier versions need no migration.
@@ -50,34 +51,46 @@ func getPrivateKeys() ([]byte, []byte, error) {
 	if settings.hasCustomKeys() {
 		return getPrivateKeysFromFile(settings.privateKeyFile, settings.publicKeyFile)
 	}
-	return getPrivateKeysGenerated()
+	return generateKeyPair(settings.signingAlgorithm)
 }
 
-// getPrivateKeysGenerated generates a fresh RSA key pair and returns it PEM encoded.
-func getPrivateKeysGenerated() ([]byte, []byte, error) {
-	key, err := rsa.GenerateKey(rand.Reader, rsaKeySize)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to generate private key: %w", err)
+// generateKeyPair generates a fresh key pair for algorithm and returns it PEM
+// encoded: RSA-3072 (PKCS#1 private key) for RS256 or an empty algorithm, P-256
+// (PKCS#8 private key) for ES256. The public key is PKIX encoded.
+func generateKeyPair(algorithm string) ([]byte, []byte, error) {
+	var key crypto.Signer
+	var privateBlock *pem.Block
+	switch algorithm {
+	case "", algRS256:
+		rsaKey, err := rsa.GenerateKey(rand.Reader, rsaKeySize)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to generate private key: %w", err)
+		}
+		key = rsaKey
+		privateBlock = &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)}
+	case algES256:
+		ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to generate private key: %w", err)
+		}
+		der, err := x509.MarshalPKCS8PrivateKey(ecKey)
+		if err != nil {
+			return nil, nil, fmt.Errorf("unable to marshal private key: %w", err)
+		}
+		key = ecKey
+		privateBlock = &pem.Block{Type: "PRIVATE KEY", Bytes: der}
+	default:
+		return nil, nil, fmt.Errorf("unsupported signing algorithm %q", algorithm)
 	}
 
-	pemDataPrivate := pem.EncodeToMemory(&pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(key),
-	})
-
-	asn1Bytes, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	asn1Bytes, err := x509.MarshalPKIXPublicKey(key.Public())
 	if err != nil {
 		return nil, nil, fmt.Errorf("unable to marshal public key: %w", err)
 	}
+	pemDataPublic := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: asn1Bytes})
 
-	pemDataPublic := pem.EncodeToMemory(&pem.Block{
-		Type:  "PUBLIC KEY",
-		Bytes: asn1Bytes,
-	})
-
-	log.Debug("generated private and public key")
-
-	return pemDataPrivate, pemDataPublic, nil
+	log.Debugf("generated %s key pair", algorithm)
+	return pem.EncodeToMemory(privateBlock), pemDataPublic, nil
 }
 
 type keyMaterial struct {

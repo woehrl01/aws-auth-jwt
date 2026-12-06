@@ -66,6 +66,9 @@ func setupKeyProvider(ctx context.Context) (keyProvider, healthcheck.CheckerFunc
 			log.Fatalf("Could not get key material: %s", err)
 		}
 		log.Warn("Key rotation is disabled, using a static signing key")
+		if settings.hasCustomKeys() {
+			warnIfWeakKey(keyMaterial, settings.privateKeyFile)
+		}
 		close(stopped)
 		return &staticKeyProvider{keys: keyMaterial}, func(context.Context) error { return nil }, stopped
 	}
