@@ -114,6 +114,57 @@ claims["scope"] := concat(" ", sort(granted_scopes)) if {
 
 The client sends `"scope": "payments.read"` in the login request. `input.requested.scope` is chosen by the caller, but the intersection with `allowed_scopes` makes the issued value safe to authorize on. Consumers then check `aud` and the scope they need. For Kubernetes logins, key the allowlist by `input.kubernetes.issuer`, `namespace` and `service_account` instead.
 
+### Services and scopes by role pattern
+
+With generated role names such as [SSO roles](#matching-roles-by-pattern), key the map by a pattern instead of an ARN. One table then decides both which services a role may get a token for and which scopes it carries:
+
+```rego
+package awsauthjwt.authz
+
+# role pattern -> service (audience) -> scopes
+role_grants := [
+    {
+        "pattern": `^arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_[0-9a-f]{16}$`,
+        "services": {
+            "admin-api": {"admin.read", "admin.write"},
+            "payments-api": {"payments.read", "payments.write"},
+        },
+    },
+    {
+        "pattern": `^arn:aws:iam::123456789012:role/AWSReservedSSO_ReadOnlyAccess_[0-9a-f]{16}$`,
+        "services": {
+            "admin-api": {"admin.read"},
+            "payments-api": {"payments.read"},
+        },
+    },
+    {
+        "pattern": `^arn:aws:iam::123456789012:role/payments-service$`,
+        "services": {"orders-api": {"orders.read"}},
+    },
+]
+
+# the scopes of the requested service, from every pattern the caller matches
+allowed_scopes contains scope if {
+    input.auth_method == "aws"
+    some grant in role_grants
+    regex.match(grant.pattern, input.sts.arn)
+    some scope in grant.services[input.audience]
+}
+
+# a token only for services the caller has at least one scope for
+allow if count(allowed_scopes) > 0
+
+requested_scopes := {s | some s in split(input.requested.scope, " "); s != ""}
+
+granted_scopes := allowed_scopes & requested_scopes
+
+claims["scope"] := concat(" ", sort(granted_scopes)) if count(granted_scopes) > 0
+```
+
+- A caller matching several patterns gets the union of their scopes for the service.
+- A service missing from all matching entries gets no token at all, so the table is also the audience allowlist.
+- As in [Matching roles by pattern](#matching-roles-by-pattern), anchor each pattern and pin the account in it: `allow` relies on the patterns alone.
+
 ## Precheck
 
 `precheck` is evaluated before the credential is verified, with the same input **except** the verified parts: there is no `input.sts`, and `input.kubernetes` only holds `issuer`, `namespace` and `service_account` **as claimed by the unverified token**. AWS logins get `input.aws` instead, decoded from the access key id of the signed request. It is a gate against useless work, not an authorization decision: base `allow` only on verified data.

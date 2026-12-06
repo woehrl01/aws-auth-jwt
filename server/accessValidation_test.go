@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -449,6 +450,65 @@ allow if {
 			id := awsIdentity(&UpstreamResponseSuccess{RoleArn: tc.arn, AccountId: tc.account, UserId: "AROAEXAMPLE"})
 			if got := v.HasAccess(map[string]interface{}{}, "admin-api", id).Allowed; got != tc.want {
 				t.Errorf("allowed = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if got := v.permissiveFor([]string{"aws"}); len(got) != 0 {
+		t.Errorf("example is flagged as permissive: %v", got)
+	}
+}
+
+// docsRegoBlock returns the first rego code block after the heading in docs/policies.md.
+func docsRegoBlock(t *testing.T, heading string) string {
+	t.Helper()
+	doc, err := os.ReadFile("../docs/policies.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(string(doc), "\n"+heading+"\n")
+	if !ok {
+		t.Fatalf("heading %q not found", heading)
+	}
+	_, block, ok := strings.Cut(section, "```rego\n")
+	if !ok {
+		t.Fatalf("no rego block after %q", heading)
+	}
+	block, _, _ = strings.Cut(block, "```")
+	return block
+}
+
+// The service map example of docs/policies.md, read from the docs.
+func TestServiceMapPolicyExample(t *testing.T) {
+	v := NewAccessValidatorInternal(rego.Module("policy.rego", docsRegoBlock(t, "### Services and scopes by role pattern")))
+	const (
+		admin    = "arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b"
+		readOnly = "arn:aws:iam::123456789012:role/AWSReservedSSO_ReadOnlyAccess_0f0f0f0f0f0f0f0f"
+		service  = "arn:aws:iam::123456789012:role/payments-service"
+		foreign  = "arn:aws:iam::999999999999:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b"
+	)
+	cases := []struct {
+		name, arn, audience, scope string
+		allowed                    bool
+		want                       interface{}
+	}{
+		{"admin gets requested scopes", admin, "admin-api", "admin.read admin.write", true, "admin.read admin.write"},
+		{"admin on second service", admin, "payments-api", "payments.write", true, "payments.write"},
+		{"read only can't get write", readOnly, "admin-api", "admin.read admin.write", true, "admin.read"},
+		{"no scope requested", readOnly, "admin-api", "", true, nil},
+		{"service not in the map", readOnly, "orders-api", "orders.read", false, nil},
+		{"exact role", service, "orders-api", "orders.read", true, "orders.read"},
+		{"exact role, other service", service, "admin-api", "admin.read", false, nil},
+		{"other account", foreign, "admin-api", "admin.read", false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := awsIdentity(&UpstreamResponseSuccess{RoleArn: tc.arn, AccountId: strings.Split(tc.arn, ":")[4], UserId: "AROAEXAMPLE"})
+			result := v.HasAccess(map[string]interface{}{"scope": tc.scope}, tc.audience, id)
+			if result.Allowed != tc.allowed {
+				t.Fatalf("allowed = %v, want %v", result.Allowed, tc.allowed)
+			}
+			if got := result.AdditionalClaims["scope"]; tc.allowed && got != tc.want {
+				t.Errorf("scope = %#v, want %#v", got, tc.want)
 			}
 		})
 	}
