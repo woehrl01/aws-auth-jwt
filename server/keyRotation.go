@@ -616,7 +616,7 @@ func (p *kubernetesKeyProvider) reconcile(ctx context.Context) error {
 		if len(p.planningRing()) == 0 {
 			private, public, imported, err = p.initialKeyPair(ctx)
 		} else {
-			private, public, err = getPrivateKeysGenerated()
+			private, public, err = generateKeyPair(p.cfg.algorithm)
 		}
 		if err != nil {
 			return err
@@ -685,7 +685,7 @@ func (p *kubernetesKeyProvider) initialKeyPair(ctx context.Context) (private, pu
 
 	importFiles := p.cfg.importPrivateKeyFile != "" && p.cfg.importPublicKeyFile != ""
 	if p.cfg.importSecret == "" && !importFiles {
-		private, public, err = getPrivateKeysGenerated()
+		private, public, err = generateKeyPair(p.cfg.algorithm)
 		return private, public, false, err
 	}
 
@@ -693,7 +693,7 @@ func (p *kubernetesKeyProvider) initialKeyPair(ctx context.Context) (private, pu
 		return nil, nil, false, err
 	} else if previous != "" {
 		log.Warnf("Not importing the legacy key pair: it was already imported as %s (recorded on Lease %s), generating a new key instead; remove the import configuration to silence this warning", previous, p.cfg.leaseName)
-		private, public, err = getPrivateKeysGenerated()
+		private, public, err = generateKeyPair(p.cfg.algorithm)
 		return private, public, false, err
 	}
 
@@ -703,7 +703,7 @@ func (p *kubernetesKeyProvider) initialKeyPair(ctx context.Context) (private, pu
 	}
 	if len(existing) > 0 {
 		log.Warnf("Not importing the legacy key pair: namespace %s already contains managed signing key secrets (%v), generating a new key instead; remove the import configuration to silence this warning", p.cfg.namespace, existing)
-		private, public, err = getPrivateKeysGenerated()
+		private, public, err = generateKeyPair(p.cfg.algorithm)
 		return private, public, false, err
 	}
 
@@ -718,6 +718,7 @@ func (p *kubernetesKeyProvider) initialKeyPair(ctx context.Context) (private, pu
 			return nil, nil, false, fmt.Errorf("import secret %s (keys %s, %s) is invalid (%s): %w", name, p.cfg.importPrivateKey, p.cfg.importPublicKey, hint, err)
 		}
 		log.Infof("Importing existing key pair from secret %s as initial signing key, kid %s", name, material.public.keyID)
+		warnIfWeakKey(material, "secret "+name)
 		return private, public, true, nil
 	}
 
@@ -730,6 +731,7 @@ func (p *kubernetesKeyProvider) initialKeyPair(ctx context.Context) (private, pu
 		return nil, nil, false, fmt.Errorf("key files %s, %s are invalid (%s): %w", p.cfg.importPrivateKeyFile, p.cfg.importPublicKeyFile, hint, err)
 	}
 	log.Infof("Importing existing key pair from %s as initial signing key, kid %s", p.cfg.importPrivateKeyFile, material.public.keyID)
+	warnIfWeakKey(material, p.cfg.importPrivateKeyFile)
 	return private, public, true, nil
 }
 

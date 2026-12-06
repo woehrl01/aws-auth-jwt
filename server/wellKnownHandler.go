@@ -1,11 +1,10 @@
 package main
 
 import (
-	"encoding/base64"
 	"encoding/json"
-	"math/big"
 	"net/http"
 
+	jose "github.com/go-jose/go-jose/v4"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -24,33 +23,29 @@ func (h *wellKnownHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// All published keys: the current signing key, keys that are about to become
-	// active and retired keys whose tokens may still be valid.
+	// active and retired keys whose tokens may still be valid. Each key carries
+	// the algorithm of its key type, so RSA and EC keys can be published side by
+	// side while switching algorithms. Certificates of the key are published in
+	// x5c (base64 DER, RFC 7517 4.7); a bare public key has none.
 	publicKeys := h.keys.verificationKeys()
-	keys := make([]map[string]interface{}, 0, len(publicKeys))
+	set := jose.JSONWebKeySet{Keys: make([]jose.JSONWebKey, 0, len(publicKeys))}
 	for _, key := range publicKeys {
-		jwk := map[string]interface{}{
-			"kty": "RSA",
-			"kid": key.keyID,
-			"alg": "RS256",
-			"use": "sig",
-			"n":   base64.RawURLEncoding.EncodeToString(key.key.N.Bytes()),
-			"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.key.E)).Bytes()),
-		}
-		// RFC 7517 4.7: x5c holds base64 (not base64url) DER certificates. A bare
-		// public key has no certificate, so the member is left out.
-		if len(key.certificates) > 0 {
-			x5c := make([]string, 0, len(key.certificates))
-			for _, der := range key.certificates {
-				x5c = append(x5c, base64.StdEncoding.EncodeToString(der))
-			}
-			jwk["x5c"] = x5c
-		}
-		keys = append(keys, jwk)
+		set.Keys = append(set.Keys, jose.JSONWebKey{
+			Key:          key.key,
+			KeyID:        key.keyID,
+			Algorithm:    key.algorithm,
+			Use:          "sig",
+			Certificates: key.certificates,
+		})
 	}
 
+	body, err := json.Marshal(set)
+	if err != nil {
+		log.Errorf("Cannot encode JWKS: %s", err)
+		http.Error(w, "JWKS could not be encoded", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"keys": keys,
-	})
+	w.Write(body)
 }

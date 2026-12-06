@@ -159,6 +159,8 @@ ones that .Values.env sets, so overrides don't create duplicate entries.
 - name: PRIVATE_KEY_FILE
   value: {{ . | quote }}
 {{- end }}
+- name: SIGNING_ALGORITHM
+  value: {{ .Values.jwt.signingAlgorithm | default "RS256" | quote }}
 {{- if .Values.jwt.tokenExpirationHours }}
 - name: TOKEN_EXPIRATION_HOURS
   value: {{ .Values.jwt.tokenExpirationHours | quote }}

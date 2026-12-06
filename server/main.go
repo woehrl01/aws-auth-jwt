@@ -66,6 +66,9 @@ func setupKeyProvider(ctx context.Context) (keyProvider, healthcheck.CheckerFunc
 			log.Fatalf("Could not get key material: %s", err)
 		}
 		log.Warn("Key rotation is disabled, using a static signing key")
+		if settings.hasCustomKeys() {
+			warnIfWeakKey(keyMaterial, settings.privateKeyFile)
+		}
 		close(stopped)
 		return &staticKeyProvider{keys: keyMaterial}, func(context.Context) error { return nil }, stopped
 	}
@@ -131,7 +134,7 @@ func startServer(ctx context.Context) {
 		mux.Handle("/v1/auth/kubernetes/login", kubernetesLogin)
 	}
 	mux.Handle("/.well-known/jwks.json", wellKnownHandler)
-	mux.Handle("/.well-known/openid-configuration", newDiscoveryHandler(settings.issuer))
+	mux.Handle("/.well-known/openid-configuration", newDiscoveryHandler(settings.issuer, settings.signingAlgorithm, keys))
 	mux.Handle("/healthz", healthcheck.Handler(healthcheck.WithTimeout(5*time.Second)))
 	mux.Handle("/readyz", healthcheck.Handler(
 		healthcheck.WithTimeout(5*time.Second),

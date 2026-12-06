@@ -58,7 +58,7 @@ func TestInitSettingsServerOptions(t *testing.T) {
 }
 
 func TestInitSettingsDefaults(t *testing.T) {
-	for _, env := range []string{"IAM_SERVER_ID", "SHUTDOWN_DELAY", "TOKEN_EXPIRATION_HOURS", "TOKEN_EXPIRATION_DURATION", "METRICS_PORT"} {
+	for _, env := range []string{"IAM_SERVER_ID", "SHUTDOWN_DELAY", "TOKEN_EXPIRATION_HOURS", "TOKEN_EXPIRATION_DURATION", "METRICS_PORT", "SIGNING_ALGORITHM"} {
 		t.Setenv(env, "")
 	}
 	initSettings()
@@ -67,5 +67,22 @@ func TestInitSettingsDefaults(t *testing.T) {
 	}
 	if settings.iamServerID != "" || settings.shutdownDelay != 5*time.Second || settings.tokenExpirationDuration != time.Hour {
 		t.Errorf("unexpected defaults: %q %s %s", settings.iamServerID, settings.shutdownDelay, settings.tokenExpirationDuration)
+	}
+	if settings.signingAlgorithm != "RS256" || settings.keyRotation.algorithm != "RS256" {
+		t.Errorf("unexpected default signing algorithm: %q / %q", settings.signingAlgorithm, settings.keyRotation.algorithm)
+	}
+}
+
+func TestParseSigningAlgorithm(t *testing.T) {
+	for in, want := range map[string]string{"": "RS256", "RS256": "RS256", "ES256": "ES256"} {
+		if got, err := parseSigningAlgorithm(in); err != nil || got != want {
+			t.Errorf("parseSigningAlgorithm(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"rs256", "ML-DSA-44", "PS256"} {
+		_, err := parseSigningAlgorithm(in)
+		if want := `SIGNING_ALGORITHM must be RS256 or ES256, got "` + in + `"`; err == nil || err.Error() != want {
+			t.Errorf("parseSigningAlgorithm(%q) error = %v, want %s", in, err, want)
+		}
 	}
 }

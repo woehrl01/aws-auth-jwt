@@ -47,7 +47,7 @@ var testTokenTTL = 1 * time.Hour
 
 func testKey(t *testing.T, name string, activeAt time.Time) *managedKey {
 	t.Helper()
-	private, public, err := getPrivateKeysGenerated()
+	private, public, err := generateKeyPair(algRS256)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,7 +427,7 @@ func TestKubernetesKeyProviderLifecycle(t *testing.T) {
 
 func TestKubernetesKeyProviderImportsLegacySecret(t *testing.T) {
 	ctx := context.Background()
-	private, public, err := getPrivateKeysGenerated()
+	private, public, err := generateKeyPair(algRS256)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +466,7 @@ func TestKubernetesKeyProviderImportsLegacySecret(t *testing.T) {
 // secret is lost while the import configuration is still in place.
 func TestKubernetesKeyProviderImportsLegacyKeyOnlyOnce(t *testing.T) {
 	ctx := context.Background()
-	private, public, err := getPrivateKeysGenerated()
+	private, public, err := generateKeyPair(algRS256)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +559,7 @@ func (b *syncBuffer) String() string {
 }
 
 func TestKubernetesKeyProviderLogsImportedKeyID(t *testing.T) {
-	private, public, err := getPrivateKeysGenerated()
+	private, public, err := generateKeyPair(algRS256)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +604,7 @@ func TestKubernetesKeyProviderLogsImportedKeyID(t *testing.T) {
 // Once the namespace holds any managed key secret, the legacy key pair must not be
 // imported (again): it may have been rotated out long ago.
 func TestKubernetesKeyProviderDoesNotReimportLegacyKey(t *testing.T) {
-	private, public, err := getPrivateKeysGenerated()
+	private, public, err := generateKeyPair(algRS256)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -615,7 +615,7 @@ func TestKubernetesKeyProviderDoesNotReimportLegacyKey(t *testing.T) {
 			Data:       map[string][]byte{"tls.key": private, "tls.crt": public},
 		}
 	}
-	otherPrivate, otherPublic, err := getPrivateKeysGenerated()
+	otherPrivate, otherPublic, err := generateKeyPair(algRS256)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -804,7 +804,7 @@ func TestCheckFreshnessDetectsMissedKey(t *testing.T) {
 	}
 	confirmed := p.lastConfirmed.Load()
 
-	private, public, _ := getPrivateKeysGenerated()
+	private, public, _ := generateKeyPair(algRS256)
 	secret := newKeySecret(testRotationSettings.secretPrefix, time.Now(), time.Now().Add(time.Hour), testTokenTTL, private, public)
 	if _, err := client.CoreV1().Secrets(testNamespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -840,7 +840,7 @@ func TestKeyRotationSettingsValidate(t *testing.T) {
 // lifetime to be recorded on the key.
 func TestKubernetesKeyProviderReadyWithoutRecordedTTL(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-	private, public, err := getPrivateKeysGenerated()
+	private, public, err := generateKeyPair(algRS256)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -946,7 +946,7 @@ func TestKubernetesKeyProviderLeaseLossDuringReconcile(t *testing.T) {
 	k0TTL := t0.Sub(k1Active) - cfg.retentionGrace
 
 	seed := func(activeAt time.Time, ttl time.Duration) *corev1.Secret {
-		private, public, err := getPrivateKeysGenerated()
+		private, public, err := generateKeyPair(algRS256)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1110,7 +1110,7 @@ func TestKubernetesKeyProviderRunWithLeaderElection(t *testing.T) {
 // hasn't rebuilt the ring yet: the store is updated before handlers run.
 func TestAwaitFreshCacheRebuildsRing(t *testing.T) {
 	ctx := context.Background()
-	private, public, err := getPrivateKeysGenerated()
+	private, public, err := generateKeyPair(algRS256)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1132,5 +1132,59 @@ func TestAwaitFreshCacheRebuildsRing(t *testing.T) {
 	}
 	if n := len(p.planningRing()); n != 1 {
 		t.Fatalf("ring has %d keys after the cache was confirmed, want 1", n)
+	}
+}
+
+// A key secret written by 1.0.x (RSA-2048, PKCS#1, no algorithm stored) keeps working.
+func TestParseKeySecretLegacyRSA2048(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+	now := time.Now()
+	parsed, err := parseKeySecret(newKeySecret("aws-auth-jwt", now, now, time.Hour, private, public))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.material.private.algorithm != algRS256 || parsed.material.public.algorithm != algRS256 {
+		t.Errorf("algorithm = %q, want RS256", parsed.material.public.algorithm)
+	}
+}
+
+// Rotation generates keys of the configured algorithm, next to an existing RSA key.
+func TestReconcileGeneratesConfiguredAlgorithm(t *testing.T) {
+	ctx := context.Background()
+	cfg := testRotationSettings
+	cfg.algorithm = algES256
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	private, public, err := generateKeyPair(algRS256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing := newKeySecret(cfg.secretPrefix, clock.now, clock.now, testTokenTTL, private, public)
+	existing.Namespace = testNamespace
+	client := fake.NewSimpleClientset(existing)
+	p := startTestProvider(t, client, clock, cfg)
+
+	advance(t, p, clock, cfg.interval-cfg.prePublish)
+	if err := p.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "pre-published key", func() bool { return len(p.verificationKeys()) == 2 })
+	algorithms := map[string]bool{}
+	for _, k := range p.verificationKeys() {
+		algorithms[k.algorithm] = true
+	}
+	if !algorithms[algRS256] || !algorithms[algES256] {
+		t.Fatalf("expected the RSA key and a new ES256 key, got %v", algorithms)
+	}
+	if current, _ := p.signingKey(); current.algorithm != algRS256 {
+		t.Fatalf("the pre-published ES256 key must not sign yet, got %s", current.algorithm)
 	}
 }

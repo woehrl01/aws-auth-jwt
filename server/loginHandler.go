@@ -307,8 +307,14 @@ func handleSuccessfulLogin(r *http.Request, id *identity, w http.ResponseWriter,
 		jwtClaims[key] = value
 	}
 
-	// Create the JWT token with the claims
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwtClaims)
+	// Create the JWT token with the claims, signed with the algorithm of the key
+	method := jwt.GetSigningMethod(keyMaterial.algorithm)
+	if method == nil {
+		log.Errorf("Cannot sign token: unsupported signing algorithm %q of key %s", keyMaterial.algorithm, keyMaterial.keyID)
+		http.Error(w, "token could not be signed", http.StatusInternalServerError)
+		return
+	}
+	token := jwt.NewWithClaims(method, jwtClaims)
 
 	token.Header["kid"] = keyMaterial.keyID
 

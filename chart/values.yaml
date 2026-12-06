@@ -119,6 +119,10 @@ jwt:
   # If set, logins must carry this value in the signed X-Vault-AWS-IAM-Server-ID header
   # (client: --iam-server-id), which prevents replaying signed requests made for another service.
   iamServerId: ""
+  # Algorithm of newly generated signing keys: RS256 (RSA-3072) or ES256 (ECDSA P-256).
+  # Existing keys keep signing with the algorithm of their key type. Before changing it,
+  # see docs/key-rotation.md#changing-the-signing-algorithm.
+  signingAlgorithm: RS256
   # DEPRECATED: only used when keyRotation.enabled is false, or to derive the key names
   # of the secret imported during migration (see keyRotation.importSecret).
   # path to the public key file. If empty, the key pair is generated

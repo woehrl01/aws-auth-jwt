@@ -150,7 +150,7 @@ const jwks = createRemoteJWKSet(new URL("https://auth.example.com/.well-known/jw
 const { payload } = await jwtVerify(token, jwks, {
   issuer: "https://auth.example.com", // the server's ISSUER
   audience: "my-api",
-  algorithms: ["RS256"],
+  algorithms: ["RS256", "ES256"],
 });
 ```
 
