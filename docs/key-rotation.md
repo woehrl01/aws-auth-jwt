@@ -53,11 +53,11 @@ Key secrets are not removed by `helm uninstall`; delete them via the label above
 
 `SIGNING_ALGORITHM` (chart: `jwt.signingAlgorithm`, `RS256` or `ES256`) only decides the type of **newly generated** keys. The algorithm of every key follows from its type, so existing keys keep signing as before. After a change, the next rotation creates a key of the new type. Like every new key it is pre-published for `prePublish` before it signs, and the old key stays published until its tokens have expired. The JWKS holds keys of both types in between.
 
-1. **Make sure every consumer accepts the new algorithm** before the new key becomes active (see [Verifying](consuming-tokens.md#verifying)). A consumer that only accepts `RS256` rejects every token from then on.
+1. **Make sure every consumer accepts the new algorithm** before the new key becomes active (see [Verifying](consuming-tokens.md#verifying)). A consumer that only accepts `RS256` rejects every token from then on. Consumers that take the accepted algorithms from the discovery document (e.g. go-oidc without `SupportedSigningAlgs`) usually read it once at startup: configure the algorithms explicitly, or restart them after the change and before the new key becomes active.
 2. **Upgrade every replica** to a version that supports the algorithm (1.1.0 or later for `ES256`) and finish the rollout first.
 3. **Change the setting.**
 
-Don't roll back to 1.0.x once an `ES256` key exists: 1.0.x can't read it, ignores it with a warning and keeps signing with the RSA key, and as soon as that key is retired and deleted its tokens no longer verify. Switching the setting back to `RS256` is safe.
+Don't roll back to 1.0.x once an `ES256` key exists. 1.0.x can't read EC keys: it ignores them with a warning, doesn't publish them in its JWKS and keeps signing with RSA keys. ES256 tokens issued before the rollback then fail for every consumer that fetched the JWKS from a 1.0.x pod, and 1.0.x never deletes the EC key secrets. The same happens intermittently while 1.0.x and newer pods run side by side, which is why the rollout must be finished first. Switching the setting back to `RS256` is safe: the ES256 key keeps signing until the next rotation, and the discovery document lists `ES256` as long as such a key is published.
 
 With static keys, the algorithm follows the key files and `SIGNING_ALGORITHM` only applies to keys generated at startup.
 

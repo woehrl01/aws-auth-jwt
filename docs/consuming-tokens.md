@@ -65,8 +65,9 @@ The JWKS is standard RFC 7517 (`kty`, `kid`, `alg`, `use`, plus `n`, `e` for RSA
 ```go
 // Go, with github.com/coreos/go-oidc/v3 (needs an https ISSUER for discovery)
 provider, err := oidc.NewProvider(ctx, "https://auth.example.com")
-// checks aud; the accepted algorithms come from the discovery document
-verifier := provider.Verifier(&oidc.Config{ClientID: "my-api"})
+// checks aud. Set the algorithms explicitly: without SupportedSigningAlgs they are
+// taken from the discovery document, which NewProvider only reads once.
+verifier := provider.Verifier(&oidc.Config{ClientID: "my-api", SupportedSigningAlgs: []string{"RS256", "ES256"}})
 token, err := verifier.Verify(ctx, rawJWT)
 ```
 
@@ -94,7 +95,7 @@ If `ISSUER` is an https URL without query or fragment (e.g. `https://auth.exampl
 }
 ```
 
-With `SIGNING_ALGORITHM=ES256`, `id_token_signing_alg_values_supported` is `["ES256", "RS256"]`: RSA keys imported or created before the switch can still be signing.
+`id_token_signing_alg_values_supported` lists the configured `SIGNING_ALGORITHM`, `RS256`, and the algorithm of every published key. With `SIGNING_ALGORITHM=ES256` it is `["ES256", "RS256"]`, because RSA keys imported or created before the switch can still be signing. A static or imported EC key adds `ES256` under the default setting.
 
 It is for consumers that only take an issuer URL, such as AWS IAM OIDC providers, GCP workload identity federation, Azure federated credentials, Kubernetes structured authentication and Vault JWT auth, and for libraries like go-oidc. There are no OAuth2 endpoints. For any other `ISSUER`, the path answers `404`.
 

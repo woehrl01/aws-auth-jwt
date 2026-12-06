@@ -134,7 +134,7 @@ func startServer(ctx context.Context) {
 		mux.Handle("/v1/auth/kubernetes/login", kubernetesLogin)
 	}
 	mux.Handle("/.well-known/jwks.json", wellKnownHandler)
-	mux.Handle("/.well-known/openid-configuration", newDiscoveryHandler(settings.issuer, advertisedAlgorithms(settings.signingAlgorithm)))
+	mux.Handle("/.well-known/openid-configuration", newDiscoveryHandler(settings.issuer, settings.signingAlgorithm, keys))
 	mux.Handle("/healthz", healthcheck.Handler(healthcheck.WithTimeout(5*time.Second)))
 	mux.Handle("/readyz", healthcheck.Handler(
 		healthcheck.WithTimeout(5*time.Second),
