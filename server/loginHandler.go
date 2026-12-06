@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -284,15 +285,18 @@ func handleSuccessfulLogin(r *http.Request, id *identity, w http.ResponseWriter,
 		}, w)
 		return
 	}
+	// The claims follow the JWT profile for OAuth 2.0 access tokens (RFC 9068).
+	// The workload is its own client, so client_id equals sub.
 	jwtClaims := jwt.MapClaims{
-		"sub": id.subject,
-		"iss": settings.issuer,
-		"aud": audience,
-		"azp": audience,
-		"kid": keyMaterial.keyID,
-		"iat": now.Unix(),
-		"exp": expiry.Unix(),
-		"nbf": now.Unix(),
+		"sub":       id.subject,
+		"client_id": id.subject,
+		"iss":       settings.issuer,
+		"aud":       audience,
+		"kid":       keyMaterial.keyID,
+		"jti":       rand.Text(),
+		"iat":       now.Unix(),
+		"exp":       expiry.Unix(),
+		"nbf":       now.Unix(),
 	}
 	for key, value := range id.claims {
 		jwtClaims[key] = value
@@ -317,6 +321,9 @@ func handleSuccessfulLogin(r *http.Request, id *identity, w http.ResponseWriter,
 	token := jwt.NewWithClaims(method, jwtClaims)
 
 	token.Header["kid"] = keyMaterial.keyID
+	// explicit typing (RFC 9068 section 2.1, RFC 8725 section 3.11), so the token
+	// can't be mistaken for another kind of JWT
+	token.Header["typ"] = "at+jwt"
 
 	signedToken, err := token.SignedString(keyMaterial.key)
 	if err != nil {

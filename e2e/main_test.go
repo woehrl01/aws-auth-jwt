@@ -133,7 +133,7 @@ claims["someclaim"] := val if {
 }
 
 # tries to override claims set by the server, which must be ignored
-reserved := {"sub", "iss", "aud", "azp", "kid", "iat", "nbf"}
+reserved := {"sub", "iss", "aud", "kid", "iat", "nbf", "jti", "client_id"}
 
 claims[name] := "injected" if {
 	input.requested.inject_reserved == true

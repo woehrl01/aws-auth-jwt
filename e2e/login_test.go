@@ -36,11 +36,11 @@ func TestLogin(t *testing.T) {
 				"sub":        adminArn,
 				"iss":        issuer,
 				"aud":        "generic",
-				"azp":        "generic",
+				"client_id":  adminArn,
 				"account_id": accountID,
 				"admin":      true,
 			},
-			absentClaims: []string{"customerid", "audience_customerid", "someclaim"},
+			absentClaims: []string{"azp", "customerid", "audience_customerid", "someclaim"},
 		},
 		{
 			name:       "IAM user with role uses role as audience",
@@ -50,7 +50,6 @@ func TestLogin(t *testing.T) {
 			wantClaims: map[string]any{
 				"sub":                 developerArn,
 				"aud":                 "awesome-role",
-				"azp":                 "awesome-role",
 				"account_id":          accountID,
 				"customerid":          float64(1234),
 				"audience_customerid": float64(5678),
@@ -64,7 +63,7 @@ func TestLogin(t *testing.T) {
 			creds:        func() aws.Credentials { return developerCreds },
 			extra:        map[string]any{"audience": "awesome-role"},
 			wantStatus:   http.StatusOK,
-			wantClaims:   map[string]any{"aud": "awesome-role", "azp": "awesome-role", "audience_customerid": float64(5678)},
+			wantClaims:   map[string]any{"aud": "awesome-role", "audience_customerid": float64(5678)},
 			absentClaims: []string{"customerid"},
 		},
 		{
@@ -107,7 +106,7 @@ func TestLogin(t *testing.T) {
 			wantClaims: map[string]any{"someclaim": "ABC", "aud": "generic"},
 		},
 		{
-			// the policy returns sub, iss, aud, azp, kid, iat, nbf and exp claims; exp is checked below
+			// the policy returns sub, iss, aud, kid, iat, nbf, jti, client_id and exp claims; exp is checked below
 			name:       "policy cannot override reserved claims",
 			creds:      func() aws.Credentials { return developerCreds },
 			extra:      map[string]any{"inject_reserved": true},
@@ -116,10 +115,10 @@ func TestLogin(t *testing.T) {
 				"sub":        developerArn,
 				"iss":        issuer,
 				"aud":        "generic",
-				"azp":        "generic",
+				"client_id":  developerArn,
 				"account_id": accountID,
 			},
-			rejectedClaims: map[string]any{"kid": "injected", "iat": "injected", "nbf": "injected"},
+			rejectedClaims: map[string]any{"kid": "injected", "iat": "injected", "nbf": "injected", "jti": "injected"},
 		},
 		{
 			name:       "identity rejected by policy",

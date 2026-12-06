@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -368,5 +369,150 @@ allow if {
 	}
 	if elapsed := time.Since(start); elapsed > policyEvaluationTimeout+2*time.Second {
 		t.Errorf("evaluation took %v", elapsed)
+	}
+}
+
+// The scopes example of docs/policies.md: the requested scopes intersected
+// with the scopes allowed for the identity and audience.
+func TestScopesPolicyExample(t *testing.T) {
+	v := NewAccessValidatorInternal(rego.Module("policy.rego", `package awsauthjwt.authz
+
+allow if input.sts.account_id == "123456789012"
+
+allowed_scopes := {
+    "arn:aws:iam::123456789012:role/role-name": {
+        "payments-api": {"payments.read", "payments.write"},
+    },
+}
+
+requested_scopes := {s | some s in split(input.requested.scope, " "); s != ""}
+
+granted_scopes := allowed_scopes[input.sts.arn][input.audience] & requested_scopes
+
+claims["scope"] := concat(" ", sort(granted_scopes)) if {
+    input.auth_method == "aws"
+    count(granted_scopes) > 0
+}
+`))
+	// the upstream reports assumed role sessions as their canonical role ARN
+	id := awsIdentity(&UpstreamResponseSuccess{
+		RoleArn:   "arn:aws:iam::123456789012:role/role-name",
+		AccountId: "123456789012",
+		UserId:    "AROAEXAMPLE",
+	})
+	cases := []struct {
+		name, audience string
+		request        map[string]interface{}
+		want           interface{}
+	}{
+		{"allowed subset", "payments-api", map[string]interface{}{"scope": "payments.write admin payments.read"}, "payments.read payments.write"},
+		{"nothing allowed requested", "payments-api", map[string]interface{}{"scope": "admin"}, nil},
+		{"no scope requested", "payments-api", map[string]interface{}{}, nil},
+		{"other audience", "orders-api", map[string]interface{}{"scope": "payments.read"}, nil},
+		{"scope not a string", "payments-api", map[string]interface{}{"scope": 1}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := v.HasAccess(tc.request, tc.audience, id)
+			if !result.Allowed {
+				t.Fatalf("login denied")
+			}
+			if got := result.AdditionalClaims["scope"]; got != tc.want {
+				t.Errorf("scope = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The role pattern example of docs/policies.md.
+func TestRolePatternPolicyExample(t *testing.T) {
+	v := NewAccessValidatorInternal(rego.Module("policy.rego", `package awsauthjwt.authz
+
+allow if {
+    input.auth_method == "aws"
+    regex.match(`+"`^arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_[0-9a-f]{16}$`"+`, input.sts.arn)
+    input.audience == "admin-api"
+}
+`))
+	cases := []struct {
+		arn, account string
+		want         bool
+	}{
+		{"arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b", "123456789012", true},
+		{"arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_ffffffffffffffff", "123456789012", true},
+		{"arn:aws:iam::123456789012:role/AWSReservedSSO_ReadOnlyAccess_1a2b3c4d5e6f7a8b", "123456789012", false},
+		{"arn:aws:iam::123456789012:role/NotAWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b", "123456789012", false},
+		{"arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b-x", "123456789012", false},
+		{"arn:aws:iam::999999999999:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b", "999999999999", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.arn, func(t *testing.T) {
+			id := awsIdentity(&UpstreamResponseSuccess{RoleArn: tc.arn, AccountId: tc.account, UserId: "AROAEXAMPLE"})
+			if got := v.HasAccess(map[string]interface{}{}, "admin-api", id).Allowed; got != tc.want {
+				t.Errorf("allowed = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if got := v.permissiveFor([]string{"aws"}); len(got) != 0 {
+		t.Errorf("example is flagged as permissive: %v", got)
+	}
+}
+
+// docsRegoBlock returns the first rego code block after the heading in docs/policies.md.
+func docsRegoBlock(t *testing.T, heading string) string {
+	t.Helper()
+	doc, err := os.ReadFile("../docs/policies.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(string(doc), "\n"+heading+"\n")
+	if !ok {
+		t.Fatalf("heading %q not found", heading)
+	}
+	_, block, ok := strings.Cut(section, "```rego\n")
+	if !ok {
+		t.Fatalf("no rego block after %q", heading)
+	}
+	block, _, _ = strings.Cut(block, "```")
+	return block
+}
+
+// The service map example of docs/policies.md, read from the docs.
+func TestServiceMapPolicyExample(t *testing.T) {
+	v := NewAccessValidatorInternal(rego.Module("policy.rego", docsRegoBlock(t, "### Services and scopes by role pattern")))
+	const (
+		admin    = "arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b"
+		readOnly = "arn:aws:iam::123456789012:role/AWSReservedSSO_ReadOnlyAccess_0f0f0f0f0f0f0f0f"
+		service  = "arn:aws:iam::123456789012:role/payments-service"
+		foreign  = "arn:aws:iam::999999999999:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b"
+	)
+	cases := []struct {
+		name, arn, audience, scope string
+		allowed                    bool
+		want                       interface{}
+	}{
+		{"admin gets requested scopes", admin, "admin-api", "admin.read admin.write", true, "admin.read admin.write"},
+		{"admin on second service", admin, "payments-api", "payments.write", true, "payments.write"},
+		{"read only can't get write", readOnly, "admin-api", "admin.read admin.write", true, "admin.read"},
+		{"no scope requested", readOnly, "admin-api", "", true, nil},
+		{"service not in the map", readOnly, "orders-api", "orders.read", false, nil},
+		{"exact role", service, "orders-api", "orders.read", true, "orders.read"},
+		{"exact role, other service", service, "admin-api", "admin.read", false, nil},
+		{"other account", foreign, "admin-api", "admin.read", false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := awsIdentity(&UpstreamResponseSuccess{RoleArn: tc.arn, AccountId: strings.Split(tc.arn, ":")[4], UserId: "AROAEXAMPLE"})
+			result := v.HasAccess(map[string]interface{}{"scope": tc.scope}, tc.audience, id)
+			if result.Allowed != tc.allowed {
+				t.Fatalf("allowed = %v, want %v", result.Allowed, tc.allowed)
+			}
+			if got := result.AdditionalClaims["scope"]; tc.allowed && got != tc.want {
+				t.Errorf("scope = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+	if got := v.permissiveFor([]string{"aws"}); len(got) != 0 {
+		t.Errorf("example is flagged as permissive: %v", got)
 	}
 }

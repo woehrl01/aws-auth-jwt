@@ -38,7 +38,7 @@ The package name must be `awsauthjwt.authz`. Logins are **denied by default**: w
 
 - `precheck` (boolean, optional): whether the login may proceed to verification, see [Precheck](#precheck).
 - `allow` (boolean): whether a token is issued. If `false`, undefined or not a boolean, the request is denied.
-- `claims` (object, optional): additional claims added to the token. If undefined, no claims are added. Built-in claims (`sub`, `iss`, `aud`, `account_id`, `kubernetes`, …) can't be overridden: a policy claim with the same name is skipped and a warning is logged.
+- `claims` (object, optional): additional claims added to the token. If undefined, no claims are added. Built-in claims (`sub`, `client_id`, `iss`, `aud`, `jti`, `account_id`, `kubernetes`, …) can't be overridden: a policy claim with the same name is skipped and a warning is logged.
 
 Claims whose value comes from `input.requested` ("pass-through" claims) are chosen by the caller. Consumers must not use them for authorization decisions unless the policy restricts the allowed values (see [Consuming tokens](consuming-tokens.md#pass-through-claims)).
 
@@ -70,6 +70,100 @@ claims["customerid"] := 1234 if {
 # Pass through a claim from the request: the caller chooses its value
 claims["someclaim"] := input.requested.someclaim
 ```
+
+## Matching roles by pattern
+
+Some roles have generated names. AWS IAM Identity Center (SSO) creates a role per permission set and account, named `AWSReservedSSO_<permission set>_<random suffix>`. The suffix differs per account and changes when the permission set is provisioned again. Match such roles with `regex.match` instead of a fixed ARN:
+
+```rego
+# SSO users with the permission set "AdministratorAccess" in our account
+allow if {
+    input.auth_method == "aws"
+    regex.match(`^arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_[0-9a-f]{16}$`, input.sts.arn)
+    input.audience == "admin-api"
+}
+```
+
+- `input.sts.arn` is the [canonical ARN](aws.md#the-verified-identity). An SSO session `arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b/jane@example.com` arrives as `arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_1a2b3c4d5e6f7a8b`, without the `aws-reserved/sso.amazonaws.com/` path and without the session name, so the pattern needs neither.
+- **Anchor the pattern** with `^` and `$`. Without them, it also matches a role named `NotAWSReservedSSO_AdministratorAccess_…`.
+- **Pin the account** in the pattern, or check `input.sts.account_id` in the same rule. The [allow-all check](#the-allow-all-check) only tries the literal strings of the policy, not strings matching its patterns, so it can't detect a pattern that matches roles in any account.
+- The SSO user (the session name) isn't available to the policy, so all users of the permission set get the same decision. Consumers see the session in the `display_name` claim.
+
+## Scopes
+
+Use `aud` for *which* API a token is for, and a `scope` claim for *what* the caller may do there. `scope` is a space-separated string ([RFC 9068](https://www.rfc-editor.org/rfc/rfc9068#section-2.2.3)), which API gateways and frameworks such as Envoy, Spring Security and ASP.NET Core understand without custom code. The server doesn't set it; the policy does.
+
+To issue the scopes the caller asks for, but only those it is allowed, intersect the requested scopes with an allowlist per identity and audience:
+
+```rego
+allowed_scopes := {
+    "arn:aws:iam::123456789012:role/payments-service": {
+        "payments-api": {"payments.read", "payments.write"},
+    },
+}
+
+requested_scopes := {s | some s in split(input.requested.scope, " "); s != ""}
+
+granted_scopes := allowed_scopes[input.sts.arn][input.audience] & requested_scopes
+
+claims["scope"] := concat(" ", sort(granted_scopes)) if {
+    input.auth_method == "aws"
+    count(granted_scopes) > 0
+}
+```
+
+The client sends `"scope": "payments.read"` in the login request. `input.requested.scope` is chosen by the caller, but the intersection with `allowed_scopes` makes the issued value safe to authorize on. Consumers then check `aud` and the scope they need. For Kubernetes logins, key the allowlist by `input.kubernetes.issuer`, `namespace` and `service_account` instead.
+
+### Services and scopes by role pattern
+
+With generated role names such as [SSO roles](#matching-roles-by-pattern), key the map by a pattern instead of an ARN. One table then decides both which services a role may get a token for and which scopes it carries:
+
+```rego
+package awsauthjwt.authz
+
+# role pattern -> service (audience) -> scopes
+role_grants := [
+    {
+        "pattern": `^arn:aws:iam::123456789012:role/AWSReservedSSO_AdministratorAccess_[0-9a-f]{16}$`,
+        "services": {
+            "admin-api": {"admin.read", "admin.write"},
+            "payments-api": {"payments.read", "payments.write"},
+        },
+    },
+    {
+        "pattern": `^arn:aws:iam::123456789012:role/AWSReservedSSO_ReadOnlyAccess_[0-9a-f]{16}$`,
+        "services": {
+            "admin-api": {"admin.read"},
+            "payments-api": {"payments.read"},
+        },
+    },
+    {
+        "pattern": `^arn:aws:iam::123456789012:role/payments-service$`,
+        "services": {"orders-api": {"orders.read"}},
+    },
+]
+
+# the scopes of the requested service, from every pattern the caller matches
+allowed_scopes contains scope if {
+    input.auth_method == "aws"
+    some grant in role_grants
+    regex.match(grant.pattern, input.sts.arn)
+    some scope in grant.services[input.audience]
+}
+
+# a token only for services the caller has at least one scope for
+allow if count(allowed_scopes) > 0
+
+requested_scopes := {s | some s in split(input.requested.scope, " "); s != ""}
+
+granted_scopes := allowed_scopes & requested_scopes
+
+claims["scope"] := concat(" ", sort(granted_scopes)) if count(granted_scopes) > 0
+```
+
+- A caller matching several patterns gets the union of their scopes for the service.
+- A service missing from all matching entries gets no token at all, so the table is also the audience allowlist.
+- As in [Matching roles by pattern](#matching-roles-by-pattern), anchor each pattern and pin the account in it: `allow` relies on the patterns alone.
 
 ## Precheck
 

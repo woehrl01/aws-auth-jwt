@@ -159,8 +159,8 @@ func TestLoginHandlerIssuedToken(t *testing.T) {
 
 		allow if { input.audience == "my-audience" }
 		claims := {
-			"sub": "evil", "iss": "evil", "aud": "evil", "azp": "evil", "exp": 1, "iat": 1, "nbf": 1, "kid": "evil",
-			"account_id": "evil", "custom": "value",
+			"sub": "evil", "iss": "evil", "aud": "evil", "exp": 1, "iat": 1, "nbf": 1, "kid": "evil",
+			"jti": "evil", "client_id": "evil", "account_id": "evil", "custom": "value",
 		}
 	`))
 
@@ -190,11 +190,20 @@ func TestLoginHandlerIssuedToken(t *testing.T) {
 			if token.Header["kid"] != keys.private.keyID {
 				t.Errorf("unexpected kid header: %v", token.Header["kid"])
 			}
+			if token.Header["typ"] != "at+jwt" {
+				t.Errorf("unexpected typ header: %v", token.Header["typ"])
+			}
+			if _, ok := claims["azp"]; ok {
+				t.Errorf("azp unexpectedly present: %v", claims["azp"])
+			}
+			if jti, _ := claims["jti"].(string); jti == "" || jti == "evil" {
+				t.Errorf("unexpected jti: %v", claims["jti"])
+			}
 			want := map[string]interface{}{
 				"sub":          testUpstreamSuccess.Success.RoleArn,
 				"iss":          "test-issuer",
 				"aud":          "my-audience",
-				"azp":          "my-audience",
+				"client_id":    testUpstreamSuccess.Success.RoleArn,
 				"kid":          keys.private.keyID,
 				"account_id":   testUpstreamSuccess.Success.AccountId,
 				"user_id":      testUpstreamSuccess.Success.UserId,
@@ -236,10 +245,33 @@ func TestLoginHandlerIssuedToken(t *testing.T) {
 			t.Fatalf("Unexpected status code: %d", w.Code)
 		}
 		_, claims := parseIssuedToken(t, w, keys)
-		if claims["aud"] != "generic" || claims["azp"] != "generic" {
-			t.Errorf("unexpected aud/azp: %v/%v", claims["aud"], claims["azp"])
+		if claims["aud"] != "generic" {
+			t.Errorf("unexpected aud: %v", claims["aud"])
 		}
 	})
+}
+
+func TestLoginHandlerUniqueJti(t *testing.T) {
+	captureLogs(t)
+	keys := newTestKeys(t)
+	h := &loginHandler{
+		upstream:  &mockUpstream{response: testUpstreamSuccess},
+		validator: &mockValidator{},
+		keys:      &staticKeyProvider{keys: keys},
+	}
+	seen := map[string]bool{}
+	for i := 0; i < 20; i++ {
+		w := doLoginRequest(h, `{}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("Unexpected status code: %d", w.Code)
+		}
+		_, claims := parseIssuedToken(t, w, keys)
+		jti, _ := claims["jti"].(string)
+		if jti == "" || seen[jti] {
+			t.Fatalf("jti %q is empty or repeated", jti)
+		}
+		seen[jti] = true
+	}
 }
 
 func TestLoginHandlerBadRequests(t *testing.T) {

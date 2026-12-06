@@ -4,16 +4,19 @@ Services that receive tokens verify them offline against the server's public key
 
 ## Claims
 
-Both login methods issue the same kind of token. The header carries the `alg` and the `kid` of the signing key. The algorithm is `RS256` by default, or `ES256` if the server is configured for it (see [Changing the signing algorithm](key-rotation.md#changing-the-signing-algorithm)).
+Both login methods issue the same kind of token, following the JWT profile for OAuth 2.0 access tokens ([RFC 9068](https://www.rfc-editor.org/rfc/rfc9068)). The header carries the `alg`, the `kid` of the signing key and `"typ": "at+jwt"`. The algorithm is `RS256` by default, or `ES256` if the server is configured for it (see [Changing the signing algorithm](key-rotation.md#changing-the-signing-algorithm)).
 
 | Claim | Value |
 | --- | --- |
 | `iss` | The server's `ISSUER` (default `aws-auth-jwt`). |
-| `aud`, `azp` | The requested audience (default `generic`), see [Audience and role](api.md#audience-and-role). A single string. |
+| `aud` | The requested audience (default `generic`), see [Audience and role](api.md#audience-and-role). A single string. |
 | `sub` | AWS: the canonical ARN of the caller. Kubernetes: `<issuer>#system:serviceaccount:<namespace>:<service account>`. |
+| `client_id` | Same as `sub`: the workload is its own OAuth client. |
+| `jti` | A random, unique token id. Use it to detect replayed tokens. |
 | `iat`, `nbf` | The time of issue. |
 | `exp` | `iat` + `TOKEN_EXPIRATION_DURATION` (default 1 hour). For Kubernetes logins, at most the expiry of the presented service account token. |
 | `kid` | The key id, also in the payload. |
+| `scope` | Only if the policy sets it, see [Scopes](policies.md#scopes). |
 | any other | Claims added by the [policy](policies.md#output). |
 
 AWS logins add:
@@ -29,11 +32,12 @@ AWS logins add:
   "sub": "arn:aws:iam::123456789012:role/payments-service",
   "iss": "aws-auth-jwt",
   "aud": "payments-api",
-  "azp": "payments-api",
+  "client_id": "arn:aws:iam::123456789012:role/payments-service",
   "account_id": "123456789012",
   "user_id": "AROAW6U6EEXAMPLE",
   "display_name": "payments-service/i-0abc123",
   "kid": "...",
+  "jti": "4ZQKXN7VJ3HB2YTW5MRC6DFGLP",
   "iat": 1735689600,
   "nbf": 1735689600,
   "exp": 1735693200,

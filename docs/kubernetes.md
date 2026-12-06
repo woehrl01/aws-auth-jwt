@@ -103,7 +103,7 @@ A token is accepted if:
   "sub": "https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE#system:serviceaccount:payments:payments-api",
   "iss": "aws-auth-jwt",
   "aud": "payments-api",
-  "azp": "payments-api",
+  "client_id": "https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE#system:serviceaccount:payments:payments-api",
   "kubernetes": {
     "issuer": "https://oidc.eks.eu-central-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE",
     "namespace": "payments",
