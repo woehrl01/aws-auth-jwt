@@ -1,10 +1,10 @@
 # Deployment
 
-The server is a single static binary in a `scratch` image, `ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:<tag>` (`amd64` and `arm64`), tagged with the release version (e.g. `v1.0.0`). It runs as uid/gid `65532`. It is stateless, apart from the [signing keys](key-rotation.md).
+The server is a single static binary in a `scratch` image, `ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:<tag>` (`amd64` and `arm64`), tagged with the release version (e.g. `v1.1.0`). It runs as uid/gid `65532`. It is stateless, apart from the [signing keys](key-rotation.md).
 
 ## Helm chart
 
-Each release publishes the chart as an OCI artifact, `oci://ghcr.io/woehrl01/aws-auth-jwt/charts/aws-auth-jwt` (Helm 3.8 or newer). Its version is the release version without the `v` (chart `1.0.0` runs image `v1.0.0`); the source is in [`chart/`](../chart/). Install it into a **dedicated namespace** (the key rotation Role covers every secret in its namespace, see [Permissions](key-rotation.md#permissions-and-namespace)), with your policy:
+Each release publishes the chart as an OCI artifact, `oci://ghcr.io/woehrl01/aws-auth-jwt/charts/aws-auth-jwt` (Helm 3.8 or newer). Its version is the release version without the `v` (chart `1.1.0` runs image `v1.1.0`); the source is in [`chart/`](../chart/). Install it into a **dedicated namespace** (the key rotation Role covers every secret in its namespace, see [Permissions](key-rotation.md#permissions-and-namespace)), with your policy:
 
 ```bash
 cat > values.yaml <<'EOF'
@@ -24,7 +24,7 @@ opa:
 EOF
 
 helm install aws-auth-jwt oci://ghcr.io/woehrl01/aws-auth-jwt/charts/aws-auth-jwt \
-  --version 1.0.0 --namespace aws-auth-jwt --create-namespace -f values.yaml
+  --version 1.1.0 --namespace aws-auth-jwt --create-namespace -f values.yaml
 ```
 
 That's all you need for signing keys: the chart enables [key rotation](key-rotation.md), so keys are created, rotated and cleaned up automatically. No cert-manager and no mounted secret.

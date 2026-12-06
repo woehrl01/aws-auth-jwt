@@ -122,7 +122,7 @@ allow if {
 }
 EOF
 docker run --rm -p 8081:8081 -v "$PWD/policy:/policy:ro" -e OPA_POLICY_FOLDER=/policy/ \
-  ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:v1.0.0
+  ghcr.io/woehrl01/aws-auth-jwt/aws-auth-jwt:v1.1.0
 ```
 
 In a second terminal with the same AWS credentials, get a token with the CLI from a clone of this repository (needs Go, see [`go.mod`](go.mod); prebuilt [CLI binaries](docs/clients.md#cli) are Linux only), and fetch the public keys to verify it:
@@ -139,7 +139,7 @@ With no keys configured, the server generates a fresh key pair at startup, which
 
 ```bash
 helm install aws-auth-jwt oci://ghcr.io/woehrl01/aws-auth-jwt/charts/aws-auth-jwt \
-  --version 1.0.0 --namespace aws-auth-jwt --create-namespace -f values.yaml
+  --version 1.1.0 --namespace aws-auth-jwt --create-namespace -f values.yaml
 ```
 
 Put your policy into `opa.policyInline` and the server's https URL into `jwt.issuer` in `values.yaml`; the chart's default policy denies every login. Use a dedicated namespace, and terminate TLS in front of the server, as the chart has no Ingress: see [Deployment](docs/deployment.md).

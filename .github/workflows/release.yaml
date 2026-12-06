@@ -30,15 +30,6 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
           persist-credentials: false
 
-      # helm install ./chart pulls the image tagged with the chart's appVersion
-      - name: Check the chart's appVersion
-        run: |
-          app_version=$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' chart/Chart.yaml)
-          if [ "$app_version" != "$TAG" ]; then
-            echo "::error file=chart/Chart.yaml::appVersion is '$app_version', but the release tag is '$TAG'"
-            exit 1
-          fi
-
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
@@ -76,7 +67,8 @@ jobs:
       - name: Install helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
 
-      # the chart is versioned in lockstep with the app: chart 1.2.3 runs image v1.2.3
+      # the chart is versioned in lockstep with the app: chart 1.2.3 runs image v1.2.3. The version
+      # and appVersion in chart/Chart.yaml are overridden here, so they need no bump per release.
       - name: Package and push the chart
         env:
           GHCR_USER: ${{ github.repository_owner }}
