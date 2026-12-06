@@ -279,7 +279,7 @@ func TestLoginHandlerSigningFailure(t *testing.T) {
 	keys := newTestKeys(t)
 	// a private key without the private parts makes SignedString fail
 	broken := *keys
-	broken.private.key = &rsa.PrivateKey{PublicKey: *keys.public.key}
+	broken.private.key = &rsa.PrivateKey{PublicKey: *keys.public.key.(*rsa.PublicKey)}
 
 	h := &loginHandler{
 		upstream:  &mockUpstream{response: testUpstreamSuccess},
